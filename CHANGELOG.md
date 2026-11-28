@@ -6,6 +6,8 @@ the public API may change between previews, and such a change is listed here as 
 
 ## Unreleased
 
+## 0.1.0-preview.3 (2026-11-28)
+
 ### MqttWire and MqttWire.Server
 
 - **Both packages are built for .NET 11 as well as .NET 10** (#47): each carries a `net10.0` and

@@ -1,6 +1,6 @@
 # The part of MQTT 5 that MqttWire implements
 
-This is the stated scope of MqttWire `0.1.0-preview.2`: what its server and its client do with
+This is the stated scope of MqttWire `0.1.0-preview.3`: what its server and its client do with
 every packet and property of MQTT 5, the limits and deadlines they hold, and what is not
 implemented. A difference between this document and what MqttWire does on the wire is a bug in
 one of the two; please report it.
