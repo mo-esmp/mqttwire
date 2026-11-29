@@ -6,6 +6,8 @@ the public API may change between previews, and such a change is listed here as 
 
 ## Unreleased
 
+## 0.1.0-preview.4 (2026-11-29)
+
 ### MqttWire
 
 - **`TryPublish` publishes without keeping anything for the acknowledgement** (#53), on
