@@ -218,6 +218,12 @@ if (!ack.IsConnected)
 
 MqttRequestResult subscribed = await client.SubscribeAsync("some/topic", MqttQoS.AtMostOnce, cancellationToken);
 ValueTask<MqttRequestResult> done = client.PublishAsync("some/topic", payload, MqttQoS.AtLeastOnce);
+
+// When the acknowledgement does not matter: nothing is kept for it.
+if (!client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out MqttRequestStatus failure))
+{
+    // Nothing was sent; failure says why.
+}
 ```
 
 - `ConnectAsync` returns an `MqttConnectAck` for every outcome: connected, refused by the server,
@@ -229,8 +235,14 @@ ValueTask<MqttRequestResult> done = client.PublishAsync("some/topic", payload, M
   `SendQueueFull` means 1 MiB of publishes already waits for a slow link; trying again later may
   succeed.
   `ConnectionLost` means the connection ended first, so the server may or may not have received
-  it. `PublishAsync` has copied the payload before it returns, and a caller that does not care
-  about the acknowledgement does not await the result.
+  it. `PublishAsync` has copied the payload before it returns.
+- `TryPublish` is for a caller that does not care about the acknowledgement. It returns `true`
+  when the message was taken, and `false` with the reason (one of the statuses above that mean
+  "not sent") when it was not; the payload is copied before it returns, and the messages of both
+  methods go out in the order of the calls. A QoS 1 or 2 message is acknowledged as usual, but
+  nobody is told how the exchange ended, so a server's refusal is not reported. It allocates
+  nothing at any QoS. A `PublishAsync` at QoS 1 or 2 whose result is never read costs one small
+  object per publish instead.
 - An `MqttPublish` is valid only while `OnMessage` runs. Copy what must outlive the call. If
   `OnMessage` throws, the client ends the connection.
 - `MaxIncomingPacketBytes` (default 1 MiB) is the largest packet the client accepts.

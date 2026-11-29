@@ -6,8 +6,9 @@ Updated on 2026-11-22 to the server as built in step 3 (mo-esmp/mqttwire#6).
 Updated on 2026-11-23 to the rest of step 3: MQTT.js, the sample and the benchmark.
 Updated on 2026-11-23 to step 4, the preview package (mo-esmp/mqttwire#7).
 Amended by [the client writes its answers when it runs out of input](2026-11-24-client-acknowledgement-batching-design.md)
-(6.9), [the client's send path](2026-11-25-client-send-path-design.md) (6.5, 6.9) and
-[two target frameworks](2026-11-27-net11-target-design.md) (4; 10, item 12).
+(6.9), [the client's send path](2026-11-25-client-send-path-design.md) (6.5, 6.9),
+[two target frameworks](2026-11-27-net11-target-design.md) (4; 10, item 12) and
+[`TryPublish`](2026-11-29-client-try-publish-design.md) (6.3, 6.9).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.
@@ -297,6 +298,7 @@ MqttConnectAck ack = await client.ConnectAsync(cancellationToken);   // reason c
 MqttRequestResult subscribed = await client.SubscribeAsync("some/topic", MqttQoS.AtMostOnce, cancellationToken);
 MqttQoS? granted = subscribed.GrantedQoS;                            // null when the server refused
 ValueTask<MqttRequestResult> done = client.PublishAsync("some/topic", payload, MqttQoS.AtLeastOnce);   // completes on the acknowledgement
+bool taken = client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out MqttRequestStatus failure);   // nothing kept for the acknowledgement
 ```
 
 - **`ConnectAsync` reports every outcome in the `MqttConnectAck` it returns.** Connected;
@@ -323,7 +325,17 @@ ValueTask<MqttRequestResult> done = client.PublishAsync("some/topic", payload, M
 - `PublishAsync` hands the message over in the order of the calls. It encodes the whole packet
   before it returns, so the caller may reuse its payload at once. The task it returns
   completes when the exchange ends (at once for QoS 0), with the server's reason code; a caller
-  that does not care about the acknowledgement does not await it.
+  that does not care about the acknowledgement does not await it. At QoS 1 and 2 that costs one
+  object per publish, because the pooled completion behind the task goes back to its pool only
+  when the result is read; such a caller uses `TryPublish`.
+- **`TryPublish` reports only what is known at once and keeps nothing for the caller**
+  ([the design](2026-11-29-client-try-publish-design.md)). It returns `true` when the message
+  was taken and handed over, in the same order and with the same copy of the payload as
+  `PublishAsync`; `false` when nothing was sent, with the reason in `failure`, one of the
+  statuses of a request that failed at once. The acknowledgement of a QoS 1 or 2 message, or
+  the end of the connection, ends the exchange without anyone being told, so a server's refusal
+  is not reported. It allocates nothing in the steady state at every QoS. The payload is a
+  `ReadOnlySpan<byte>`. The reconnecting client has the same method.
 - A publish that has no room in the server's receive window, or is larger than the server's
   maximum packet size, fails at once and is not sent. So does a publish while 1 MiB of earlier
   publishes waits to be written, because the link is slower than the caller: it fails with
@@ -1128,7 +1140,10 @@ The inside of `MqttWireClient`.
   subscribe, an unsubscribe, a publish at QoS 1, a publish at QoS 2 waiting for PUBREC or for
   PUBCOMP), and when it entered that phase. The record is in place before the packet is handed
   to the link. An acknowledgement of the wrong kind for a known identifier is a protocol error
-  and the end of the connection. The rules:
+  and the end of the connection. A publish made with `TryPublish` has the same record and
+  follows the same rules; only the completion through which a caller is told is missing, so the
+  end of its exchange frees the record and tells nobody
+  ([`TryPublish`](2026-11-29-client-try-publish-design.md)). The rules:
   - a new identifier is the next one after the last, skipping any that is in use, wrapping from
     65535 to 1;
   - an identifier is in use until its exchange ends: SUBACK, UNSUBACK, PUBACK, or for QoS 2 the
@@ -1543,6 +1558,8 @@ Each step ends with every test green.
   pre-release and never published. `0.1.0-preview.2` (mo-esmp/mqttwire#30, 2026-11-26) is the
   first on nuget.org: CI's `publish` job pushes both packages through Trusted Publishing on a
   `v*` tag that matches `<Version>`, once the build and the interop pass.
+- The client gets `bool TryPublish(string, ReadOnlySpan<byte>, MqttQoS, out MqttRequestStatus)`,
+  a publish that keeps nothing for its acknowledgement (2026-11-29, mo-esmp/mqttwire#53; 6.3).
 
 ## 10. Proposed by Claude (owner to check)
 
