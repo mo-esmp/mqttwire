@@ -120,7 +120,9 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     private CancellationTokenSource? _connectCanceledByDispose;
 
     /// <summary>
-    /// Completes when <see cref="ConnectAsync"/> has returned or thrown; set once, when the connect starts.
+    /// Completes once the task <see cref="ConnectAsync"/> returned is complete; set once, when the connect starts.
+    /// It is completed by a continuation of that task and never from inside the connect, where the task it ends is
+    /// not yet complete.
     /// </summary>
     private TaskCompletionSource? _connectReturned;
 
@@ -406,16 +408,21 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// An exception from <see cref="MqttWireClientOptions.ConfigureWebSocket"/> propagates, and the client is
     /// finished.
     /// </remarks>
-    public async Task<MqttConnectAck> ConnectAsync(CancellationToken cancellationToken = default)
+    public Task<MqttConnectAck> ConnectAsync(CancellationToken cancellationToken = default)
     {
         CancellationTokenSource disposing = new();
         TaskCompletionSource returned = new(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_disposed)
+            {
+                return Task.FromException<MqttConnectAck>(new ObjectDisposedException(GetType().FullName));
+            }
+
             if (_phase != Phase.New)
             {
-                throw new InvalidOperationException("ConnectAsync can be called once: a client serves one connection.");
+                return Task.FromException<MqttConnectAck>(
+                    new InvalidOperationException("ConnectAsync can be called once: a client serves one connection."));
             }
 
             _phase = Phase.Connecting;
@@ -423,14 +430,13 @@ public sealed partial class MqttWireClient : IAsyncDisposable
             _connectReturned = returned;
         }
 
-        try
-        {
-            return await ConnectCoreAsync(disposing.Token, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            returned.TrySetResult();
-        }
+        // Not an async method: one would give the signal DisposeAsync waits for from inside itself, in a finally
+        // block, which runs before the task the caller holds is complete, so a dispose could complete first. A
+        // continuation of that task runs only once the task is complete. The signal runs the dispose's own
+        // continuation elsewhere (RunContinuationsAsynchronously), so the completing thread is not held up.
+        Task<MqttConnectAck> connect = ConnectCoreAsync(disposing.Token, cancellationToken);
+        connect.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(returned.SetResult);
+        return connect;
     }
 
     /// <summary>
@@ -441,14 +447,14 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// end.
     /// </summary>
     /// <returns>
-    /// A task that completes when <see cref="ConnectAsync"/> has returned, the read loop has finished,
-    /// <c>OnClosed</c>, if due, has returned, and every write handed to the send path before then has ended, so
-    /// every buffer those writes held is back in the pool. A write still in flight when the link was aborted is
-    /// waited for; the abort makes it end. A <see cref="PublishAsync"/> or keep-alive tick racing the dispose can
-    /// rent a buffer after the dispose's wait was handed to the send path; that buffer comes back at once, because
-    /// the send path refuses it. A write whose link refused the registration of its continuation, a fault of the
-    /// link, is not waited for: it returns its buffer if the link ever ends it. It does not throw, unless finishing
-    /// the connection failed through a bug in the client.
+    /// A task that completes when the task <see cref="ConnectAsync"/> returned is complete, the read loop has
+    /// finished, <c>OnClosed</c>, if due, has returned, and every write handed to the send path before then has
+    /// ended, so every buffer those writes held is back in the pool. A write still in flight when the link was
+    /// aborted is waited for; the abort makes it end. A <see cref="PublishAsync"/> or keep-alive tick racing the
+    /// dispose can rent a buffer after the dispose's wait was handed to the send path; that buffer comes back at
+    /// once, because the send path refuses it. A write whose link refused the registration of its continuation, a
+    /// fault of the link, is not waited for: it returns its buffer if the link ever ends it. It does not throw,
+    /// unless finishing the connection failed through a bug in the client.
     /// </returns>
     public async ValueTask DisposeAsync()
     {
@@ -510,12 +516,13 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// Waits until the connect has returned, the read loop has finished the connection, and every write handed to
-    /// the send path before then has ended and returned its buffer (<see cref="WhenWritesEndedAsync"/>). A write
+    /// Waits until the connect's task is complete, the read loop has finished the connection, and every write handed
+    /// to the send path before then has ended and returned its buffer (<see cref="WhenWritesEndedAsync"/>). A write
     /// handed over after this wait's marker is refused and returns its buffer at once.
     /// </summary>
     /// <param name="connectReturned">
-    /// Completes when <see cref="ConnectAsync"/> has returned, or <see langword="null"/> when it was never called.
+    /// Completes once the task <see cref="ConnectAsync"/> returned is complete, or <see langword="null"/> when it
+    /// was never called.
     /// </param>
     /// <param name="ended">
     /// Completes when the read loop has finished, or <see langword="null"/> when no link was opened.
