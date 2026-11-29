@@ -6,6 +6,13 @@ the public API may change between previews, and such a change is listed here as 
 
 ## Unreleased
 
+### MqttWire
+
+- **`DisposeAsync` no longer completes before the task of the `ConnectAsync` it ends** (#55).
+  Disposing a client while it connects makes `ConnectAsync` throw `ObjectDisposedException`, and
+  the dispose waits for that. It could complete a moment too early, while the task `ConnectAsync`
+  had returned was not yet complete; now that task is complete first.
+
 ## 0.1.0-preview.3 (2026-11-28)
 
 ### MqttWire and MqttWire.Server

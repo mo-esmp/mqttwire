@@ -311,6 +311,43 @@ public sealed class CloseTests
     }
 
     /// <summary>
+    /// Proves a dispose does not complete before the task <see cref="MqttWireClient.ConnectAsync"/> returned: one
+    /// started at the last moment before that task completes, on the thread that completes it, is still pending.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task DisposeAsync_JustBeforeTheConnectsTaskCompletes_IsStillPending()
+    {
+        // Arrange
+        ClientHarness harness = ClientHarness.Create();
+        harness.Connector.HoldConnects();
+        Task<MqttConnectAck> connect = harness.Client.ConnectAsync();
+        bool connectEndedAtTheHook = true;
+        bool disposeEndedAtTheHook = true;
+        Task? disposeAtTheHook = null;
+        using TaskCompletionHook hook = new(connect, () =>
+        {
+            Task dispose = harness.Client.DisposeAsync().AsTask();
+            disposeEndedAtTheHook = dispose.IsCompleted;
+            connectEndedAtTheHook = connect.IsCompleted;
+            disposeAtTheHook = dispose;
+        });
+
+        // Act
+        await harness.Client.DisposeAsync().AsTask().Within("the dispose that cancels the opening");
+        Exception? exception = await Record.ExceptionAsync(() => connect.Within("the connect"));
+        await disposeAtTheHook.ShouldNotBeNull().Within("the dispose started before the connect's task completed");
+
+        // Assert
+        hook.Ran.ShouldBeTrue();
+        connectEndedAtTheHook.ShouldBeFalse();
+        disposeEndedAtTheHook.ShouldBeFalse();
+        exception.ShouldBeOfType<ObjectDisposedException>();
+    }
+
+    /// <summary>
     /// Proves disposing while the client waits for CONNACK aborts the link, sends nothing more, waits for the
     /// connect to end, and makes the connect throw <see cref="ObjectDisposedException"/>.
     /// </summary>
