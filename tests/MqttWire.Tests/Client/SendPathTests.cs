@@ -501,6 +501,95 @@ public sealed class SendPathTests
     }
 
     /// <summary>
+    /// Proves a <c>TryPublish</c> that the send path refuses, because the end began between its check against the
+    /// connection and its hand-over, says that nothing was sent: it returns <see langword="false"/> with
+    /// <see cref="MqttRequestStatus.NotConnected"/>, holds no packet identifier when it returns, and the link gets
+    /// only the DISCONNECT.
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS of the publish.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(MqttQoS.AtMostOnce)]
+    [InlineData(MqttQoS.AtLeastOnce)]
+    [InlineData(MqttQoS.ExactlyOnce)]
+    public async Task TryPublish_RefusedAsTheEndBegins_ReturnsFalseWithNotConnected(MqttQoS qos)
+    {
+        // Arrange
+        CountingPool pool = new();
+        ClientHarness harness = await ConnectAsync(pool);
+        MqttWireClient client = harness.Client;
+        harness.NextPacket();
+        ValueTask dispose = default;
+
+        // The publish rents its buffer after its check against the connection, with its record in place: a dispose
+        // that begins then makes the send path refuse it.
+        pool.Renting = _ =>
+        {
+            pool.Renting = null;
+            dispose = client.DisposeAsync();
+        };
+
+        // Act
+        bool taken = client.TryPublish("a/b", s_hi, qos, out MqttRequestStatus failure);
+        int inFlightAfterTheCall = client.RequestsInFlight;
+        harness.Link.EndFromPeer();
+        await dispose.AsTask().Within("the dispose");
+
+        // Assert
+        taken.ShouldBeFalse();
+        failure.ShouldBe(MqttRequestStatus.NotConnected);
+        inFlightAfterTheCall.ShouldBe(0);
+        harness.NextPacket().ShouldBe(ClientPackets.Disconnect);
+        harness.Link.TakeWritten().ShouldBeEmpty();
+        harness.Closed.Select(static info => info.Reason).ShouldBe([MqttClientCloseReason.Disposed]);
+        pool.Outstanding.ShouldBe(0);
+        pool.FaultyReturns.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves a refused hand-over does not change what <c>PublishAsync</c> reports: when the end began between the
+    /// check against the connection and the hand-over, a QoS 1 publish still completes with
+    /// <see cref="MqttRequestStatus.ConnectionLost"/> once the connection has ended, and nothing but the DISCONNECT
+    /// is written.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task PublishAsync_QoS1RefusedAsTheEndBegins_CompletesWithConnectionLost()
+    {
+        // Arrange
+        CountingPool pool = new();
+        ClientHarness harness = await ConnectAsync(pool);
+        MqttWireClient client = harness.Client;
+        harness.NextPacket();
+        ValueTask dispose = default;
+        pool.Renting = _ =>
+        {
+            pool.Renting = null;
+            dispose = client.DisposeAsync();
+        };
+
+        // Act
+        ValueTask<MqttRequestResult> publish = client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+        bool completedAtOnce = publish.IsCompleted;
+        harness.Link.EndFromPeer();
+        MqttRequestResult result = await publish.AsTask().Within("the publish");
+        await dispose.AsTask().Within("the dispose");
+
+        // Assert
+        completedAtOnce.ShouldBeFalse();
+        result.Status.ShouldBe(MqttRequestStatus.ConnectionLost);
+        harness.NextPacket().ShouldBe(ClientPackets.Disconnect);
+        harness.Link.TakeWritten().ShouldBeEmpty();
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves an end the read loop records itself, for a PUBLISH with a Topic Alias, while writes wait behind a held
     /// one, writes once that write ends only the DISCONNECT 0x94 after it: the waiting publishes are dropped, the link
     /// is closed with 1000 after the DISCONNECT, and every buffer comes back exactly once.

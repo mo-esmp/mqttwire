@@ -6,6 +6,21 @@ the public API may change between previews, and such a change is listed here as 
 
 ## Unreleased
 
+### MqttWire
+
+- **`TryPublish` publishes without keeping anything for the acknowledgement** (#53), on
+  `MqttWireClient` and `MqttWireReconnectingClient`:
+  `bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, out MqttRequestStatus failure)`.
+  It returns `true` when the message was taken, and `false` with the reason when nothing was
+  sent. The payload is copied before it returns, and its messages go out in call order with
+  those of `PublishAsync`. A QoS 1 or 2 message is acknowledged as before and still counts
+  against the server's Receive Maximum and the acknowledgement deadline, but nobody is told how
+  its exchange ended. It allocates nothing in the steady state at every QoS. A `PublishAsync` at
+  QoS 1 or 2 whose result is never read keeps allocating one completion per publish, as its
+  documentation now says: the completion returns to its pool only when the result is read
+  ([the design](docs/specs/2026-11-29-client-try-publish-design.md),
+  [the measurement](docs/bench/2026-11-unread-publish.md)).
+
 ## 0.1.0-preview.3 (2026-11-28)
 
 ### MqttWire and MqttWire.Server

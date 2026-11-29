@@ -22,7 +22,9 @@ internal sealed class OutgoingRecord
     public long PhaseStartedAt { get; internal set; }
 
     /// <summary>
-    /// Gets the completion the caller awaits; it is never <see langword="null"/> while the record is in use.
+    /// Gets the completion the caller awaits, or <see langword="null"/> when nobody is told how the request ends: a
+    /// publish made with <c>TryPublish</c>, and a record that is idle in the pool. A subscribe or unsubscribe always
+    /// has one.
     /// </summary>
-    public RequestCompletion Completion { get; internal set; } = null!; // Set by OutgoingRecords.TryAdd before the record is handed out.
+    public RequestCompletion? Completion { get; internal set; }
 }

@@ -16,12 +16,13 @@ public sealed partial class MqttWireClient
     private static readonly TimerCallback s_closeTimedOut = static state => ((MqttWireClient)state!).AbortLink();
 
     /// <summary>
-    /// Completes a drained record's request with <see cref="MqttRequestStatus.ConnectionLost"/>; a static lambda,
-    /// so draining allocates no delegate.
+    /// Completes a drained record's request with <see cref="MqttRequestStatus.ConnectionLost"/>, when a caller
+    /// waits for it: a publish made with <c>TryPublish</c> has no completion, and only its record is freed. A static
+    /// lambda, so draining allocates no delegate.
     /// </summary>
     private static readonly Action<OutgoingRecord> s_completeConnectionLost =
         static record =>
-            record.Completion.Complete(result: new MqttRequestResult(Status: MqttRequestStatus.ConnectionLost,
+            record.Completion?.Complete(result: new MqttRequestResult(Status: MqttRequestStatus.ConnectionLost,
                 ReasonCode: MqttReasonCode.UnspecifiedError));
 
     /// <summary>
@@ -41,8 +42,9 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Completes every request still in flight with <see cref="MqttRequestStatus.ConnectionLost"/> and frees its
-    /// record. Called once, by the read loop after it has stopped and before <c>OnClosed</c>.
+    /// Completes every request still in flight with <see cref="MqttRequestStatus.ConnectionLost"/>, where a caller
+    /// waits for it, and frees its record. Called once, by the read loop after it has stopped and before
+    /// <c>OnClosed</c>.
     /// </summary>
     private void CompleteInFlightRequests()
     {
