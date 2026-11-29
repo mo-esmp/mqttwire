@@ -225,5 +225,5 @@ with the next packet identifier. Both fail when `TryPublish` is made to keep a c
 
 [The report](../bench/2026-11-unread-publish.md): a QoS 1 publish with its PUBACK, by
 `PublishAsync` with the task dropped and by `TryPublish`, on both runtimes; and `PublishAsync`
-itself before and after the change, since the two methods now share a private method with two
-more parameters.
+itself before and after the change, since the two methods now share the private methods that
+check, record, encode and hand over a publish.
