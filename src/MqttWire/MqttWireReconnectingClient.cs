@@ -474,8 +474,8 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <param name="failure">
     /// Why nothing was sent, when the result is <see langword="false"/>, as
     /// <see cref="MqttWireClient.TryPublish"/> reports it; <see cref="MqttRequestStatus.NotConnected"/> when there
-    /// is no connection: there is no queue. <see cref="MqttRequestStatus.Completed"/> when the result is
-    /// <see langword="true"/>.
+    /// is no connection, or the connection ends while the call runs: there is no queue.
+    /// <see cref="MqttRequestStatus.Completed"/> when the result is <see langword="true"/>.
     /// </param>
     /// <returns>
     /// <see langword="true"/> when the message was taken and handed to the connection's send path;

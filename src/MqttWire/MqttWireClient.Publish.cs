@@ -108,13 +108,16 @@ public sealed partial class MqttWireClient
     /// Size), <see cref="MqttRequestStatus.ReceiveMaximumReached"/> (as many QoS 1 and 2 publishes in flight as the
     /// server's Receive Maximum allows, and never more than 1,024), <see cref="MqttRequestStatus.SendQueueFull"/>
     /// (1 MiB of publishes already waiting to be written, while the link is slower than the caller) or
-    /// <see cref="MqttRequestStatus.NoFreePacketIdentifier"/>. <see cref="MqttRequestStatus.Completed"/> when the
-    /// result is <see langword="true"/>, which then says only that the message was taken.
+    /// <see cref="MqttRequestStatus.NoFreePacketIdentifier"/>. It is <see cref="MqttRequestStatus.NotConnected"/>
+    /// too when the connection ends while the call runs, before the message reaches the send path.
+    /// <see cref="MqttRequestStatus.Completed"/> when the result is <see langword="true"/>, which then says only
+    /// that the message was taken.
     /// </param>
     /// <returns>
-    /// <see langword="true"/> when the message was taken and handed to the send path; it does not say that the
-    /// message was written, or that the server has it. <see langword="false"/> when nothing was sent, and no packet
-    /// identifier is used; <paramref name="failure"/> says why.
+    /// <see langword="true"/> when the send path took the message, to write it now or in its turn; it does not say
+    /// that the message was written, or that the server has it: a connection that ends drops what still waits to
+    /// be written. <see langword="false"/> when nothing was sent, and no packet identifier is used;
+    /// <paramref name="failure"/> says why.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="topic"/> is <see langword="null"/>.
@@ -201,8 +204,8 @@ public sealed partial class MqttWireClient
     };
 
     /// <summary>
-    /// Checks a publish against the connection and the server's limits. Called under <see cref="_gate"/>; it
-    /// changes nothing.
+    /// Checks a publish against the connection and the server's limits. Called under <see cref="_gate"/>, by
+    /// <see cref="ReservePublish"/>; it changes nothing.
     /// </summary>
     /// <param name="size">
     /// The encoded size of the PUBLISH.
@@ -241,6 +244,89 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
+    /// Takes a publish's place, in one hold of <see cref="_gate"/>: checks it against the connection and the
+    /// server's limits (<see cref="CheckPublishLocked"/>), puts the record of a QoS 1 or 2 publish in place, and
+    /// reserves its bytes among those waiting to be written. Nothing changes when it fails.
+    /// </summary>
+    /// <param name="size">
+    /// The encoded size of the PUBLISH.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="reportsEnd">
+    /// Whether a caller waits for the end of a QoS 1 or 2 exchange: only then does the record hold a completion.
+    /// </param>
+    /// <param name="completion">
+    /// The completion the record holds, when it has one; otherwise <see langword="null"/>.
+    /// </param>
+    /// <param name="record">
+    /// The record of a QoS 1 or 2 publish that was taken; otherwise <see langword="null"/>. It is this publish's only
+    /// while it is in the table, so it is not to be read outside the lock.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The record's packet identifier, or 0 when there is no record.
+    /// </param>
+    /// <returns>
+    /// <see cref="MqttRequestStatus.Completed"/> when the publish may be encoded and handed over; otherwise why it
+    /// fails at once, as <see cref="CheckPublishLocked"/> reports it, or
+    /// <see cref="MqttRequestStatus.ReceiveMaximumReached"/> or
+    /// <see cref="MqttRequestStatus.NoFreePacketIdentifier"/>.
+    /// </returns>
+    private MqttRequestStatus ReservePublish(
+        long size,
+        MqttQoS qos,
+        bool reportsEnd,
+        out RequestCompletion? completion,
+        out OutgoingRecord? record,
+        out ushort packetIdentifier)
+    {
+        completion = null;
+        record = null;
+        packetIdentifier = 0;
+        lock (_gate)
+        {
+            MqttRequestStatus refusal = CheckPublishLocked(size, qos);
+            if (refusal != MqttRequestStatus.Completed)
+            {
+                return refusal;
+            }
+
+            if (qos != MqttQoS.AtMostOnce)
+            {
+                // Not null: CheckPublishLocked found the client connected, and the lock is still held.
+                OutgoingRecords records = _records!;
+
+                // The record is in place, under the lock and while connected, before the packet reaches the send
+                // path (6.9): an acknowledgement finds it, and the end of the connection completes it. It holds a
+                // completion only when a caller will read the result.
+                RequestCompletion? rented = reportsEnd ? records.RentCompletion() : null;
+                RecordKind kind = qos == MqttQoS.AtLeastOnce
+                    ? RecordKind.PublishQoS1
+                    : RecordKind.PublishQoS2AwaitingPubRec;
+                if (!records.TryAdd(kind, _time.GetTimestamp(), rented, out record, out MqttRequestStatus failure))
+                {
+                    if (rented is not null)
+                    {
+                        // Never handed out, so it goes straight back for the next publish.
+                        records.ReturnCompletion(rented);
+                    }
+
+                    return failure;
+                }
+
+                completion = rented;
+                packetIdentifier = record.PacketIdentifier;
+            }
+
+            // Given back by the send path when the write ends, whatever the outcome.
+            Interlocked.Add(ref _pendingPublishBytes, size);
+        }
+
+        return MqttRequestStatus.Completed;
+    }
+
+    /// <summary>
     /// Checks the arguments of a publish, encodes its topic and publishes it: what <see cref="PublishAsync"/> and
     /// <see cref="TryPublish"/> share.
     /// </summary>
@@ -254,14 +340,15 @@ public sealed partial class MqttWireClient
     /// The quality of service.
     /// </param>
     /// <param name="reportsEnd">
-    /// Whether a caller waits for the end of a QoS 1 or 2 exchange.
+    /// Whether a caller waits for the end of a QoS 1 or 2 exchange; see the other overload.
     /// </param>
     /// <param name="completion">
     /// The completion the end of the exchange completes: for a QoS 1 or 2 publish that was taken, when
     /// <paramref name="reportsEnd"/> is <see langword="true"/>; otherwise <see langword="null"/>.
     /// </param>
     /// <returns>
-    /// <see cref="MqttRequestStatus.Completed"/> when the message was taken; otherwise why nothing was sent.
+    /// <see cref="MqttRequestStatus.Completed"/> when the message was taken; otherwise why nothing was sent, as the
+    /// other overload reports it.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="topic"/> is <see langword="null"/>.
@@ -321,7 +408,12 @@ public sealed partial class MqttWireClient
     /// </param>
     /// <param name="reportsEnd">
     /// Whether a caller waits for the end of a QoS 1 or 2 exchange. When not, the record holds no completion: the
-    /// acknowledgement, or the end of the connection, only frees it.
+    /// acknowledgement, or the end of the connection, only frees it. It also decides what a hand-over that the send
+    /// path refuses means, the end having begun after the check against the connection. With
+    /// <see langword="true"/> the outcome is <see cref="PublishAsync"/>'s: the publish counts as handed over, and
+    /// at QoS 1 and 2 the end of the connection completes it with <see cref="MqttRequestStatus.ConnectionLost"/>.
+    /// With <see langword="false"/> nobody would be told, so the record is removed again and the outcome is
+    /// <see cref="MqttRequestStatus.NotConnected"/>.
     /// </param>
     /// <param name="completion">
     /// The completion the end of the exchange completes: for a QoS 1 or 2 publish that was taken, when
@@ -329,7 +421,7 @@ public sealed partial class MqttWireClient
     /// </param>
     /// <returns>
     /// <see cref="MqttRequestStatus.Completed"/> when the message was taken and handed to the send path; otherwise
-    /// why nothing was sent, and nothing has changed.
+    /// why nothing was sent, and no packet identifier is in use for it.
     /// </returns>
     private MqttRequestStatus Publish(
         ReadOnlySpan<byte> topic,
@@ -338,47 +430,12 @@ public sealed partial class MqttWireClient
         bool reportsEnd,
         out RequestCompletion? completion)
     {
-        completion = null;
         long size = MeasurePublish(topic.Length, payload.Length, qos);
-        ushort packetIdentifier = 0;
-        lock (_gate)
+        MqttRequestStatus refusal = ReservePublish(size, qos, reportsEnd, out completion, out OutgoingRecord? added,
+            out ushort packetIdentifier);
+        if (refusal != MqttRequestStatus.Completed)
         {
-            MqttRequestStatus refusal = CheckPublishLocked(size, qos);
-            if (refusal != MqttRequestStatus.Completed)
-            {
-                return refusal;
-            }
-
-            if (qos != MqttQoS.AtMostOnce)
-            {
-                // Not null: CheckPublishLocked found the client connected, and the lock is still held.
-                OutgoingRecords records = _records!;
-
-                // The record is in place, under the lock and while connected, before the packet reaches the send
-                // path (6.9): an acknowledgement finds it, and the end of the connection completes it. It holds a
-                // completion only when a caller will read the result.
-                RequestCompletion? rented = reportsEnd ? records.RentCompletion() : null;
-                RecordKind kind = qos == MqttQoS.AtLeastOnce
-                    ? RecordKind.PublishQoS1
-                    : RecordKind.PublishQoS2AwaitingPubRec;
-                if (!records.TryAdd(kind, _time.GetTimestamp(), rented, out OutgoingRecord? record,
-                        out MqttRequestStatus failure))
-                {
-                    if (rented is not null)
-                    {
-                        // Never handed out, so it goes straight back for the next publish.
-                        records.ReturnCompletion(rented);
-                    }
-
-                    return failure;
-                }
-
-                completion = rented;
-                packetIdentifier = record.PacketIdentifier;
-            }
-
-            // Given back by the send path when the write ends, whatever the outcome.
-            Interlocked.Add(ref _pendingPublishBytes, size);
+            return refusal;
         }
 
         // Within the largest packet the server takes, which is never above the largest MQTT allows.
@@ -389,8 +446,47 @@ public sealed partial class MqttWireClient
 
         // The send path writes it now or queues it, in call order, and returns the buffer once the write has ended.
         // A failed write ends the connection, which completes the record with ConnectionLost.
-        Send(packet, length, SendKind.Publish);
-        return MqttRequestStatus.Completed;
+        if (Send(packet, length, SendKind.Publish) || reportsEnd)
+        {
+            // Taken; or refused for a caller of PublishAsync, whose outcome a refusal does not change: QoS 0 ends
+            // when it is handed over, and at QoS 1 and 2 the end of the connection completes the record.
+            return MqttRequestStatus.Completed;
+        }
+
+        // The end began after the check above, so the send path refused the packet and gave its buffer back. Nobody
+        // will be told how this publish ends, so it must not pass for taken.
+        if (added is not null)
+        {
+            ForgetRefusedPublish(added, packetIdentifier);
+        }
+
+        return MqttRequestStatus.NotConnected;
+    }
+
+    /// <summary>
+    /// Removes the record of a publish that the send path refused, so that a <see cref="TryPublish"/> that reports
+    /// nothing sent holds no packet identifier and no place in the Receive Maximum. Its packet was never written, so
+    /// no acknowledgement is due.
+    /// </summary>
+    /// <param name="record">
+    /// The record added for the publish. It may have left the table since: the end of the connection drains it.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The identifier the record was added under, read while it was certainly this publish's.
+    /// </param>
+    private void ForgetRefusedPublish(OutgoingRecord record, ushort packetIdentifier)
+    {
+        lock (_gate)
+        {
+            // Found by the identifier it was added under, not by the one the record holds now: a record that has
+            // left the table is in the pool, and may serve another request under another identifier.
+            if (_records is { } records
+                && records.TryGet(packetIdentifier, out OutgoingRecord? current)
+                && ReferenceEquals(current, record))
+            {
+                records.Remove(current);
+            }
+        }
     }
 
     /// <summary>

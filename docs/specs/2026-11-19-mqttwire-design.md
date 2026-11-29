@@ -297,8 +297,10 @@ await using MqttWireClient client = new(new MqttWireClientOptions
 MqttConnectAck ack = await client.ConnectAsync(cancellationToken);   // reason code, reason string, user properties
 MqttRequestResult subscribed = await client.SubscribeAsync("some/topic", MqttQoS.AtMostOnce, cancellationToken);
 MqttQoS? granted = subscribed.GrantedQoS;                            // null when the server refused
-ValueTask<MqttRequestResult> done = client.PublishAsync("some/topic", payload, MqttQoS.AtLeastOnce);   // completes on the acknowledgement
-bool taken = client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out MqttRequestStatus failure);   // nothing kept for the acknowledgement
+MqttRequestResult published = await client.PublishAsync("some/topic", payload, MqttQoS.AtLeastOnce);   // completes on the acknowledgement
+
+// Or, when the acknowledgement does not matter; nothing is kept for it:
+bool taken = client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out MqttRequestStatus failure);
 ```
 
 - **`ConnectAsync` reports every outcome in the `MqttConnectAck` it returns.** Connected;
@@ -332,7 +334,8 @@ bool taken = client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out M
   ([the design](2026-11-29-client-try-publish-design.md)). It returns `true` when the message
   was taken and handed over, in the same order and with the same copy of the payload as
   `PublishAsync`; `false` when nothing was sent, with the reason in `failure`, one of the
-  statuses of a request that failed at once. The acknowledgement of a QoS 1 or 2 message, or
+  statuses of a request that failed at once (`NotConnected` also when the connection ends while
+  the call runs, before the message reaches the send path). The acknowledgement of a QoS 1 or 2 message, or
   the end of the connection, ends the exchange without anyone being told, so a server's refusal
   is not reported. It allocates nothing in the steady state at every QoS. The payload is a
   `ReadOnlySpan<byte>`. The reconnecting client has the same method.

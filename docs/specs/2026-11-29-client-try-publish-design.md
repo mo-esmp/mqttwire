@@ -108,12 +108,22 @@ public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, ou
 on `MqttWireClient`, and the same on `MqttWireReconnectingClient`, which passes it to the
 current connection.
 
-- **`true`:** the message was taken and handed to the send path. It does not say that the
-  message was written, or that the server has it. `failure` is `Completed`.
+- **`true`:** the send path took the message, to write it now or in its turn. It does not say
+  that the message was written, or that the server has it: a connection that ends drops what
+  still waits to be written. `failure` is `Completed`.
 - **`false`:** nothing was sent and no packet identifier is used. `failure` says why, with the
   statuses `PublishAsync` fails at once with: `NotConnected`, `QoSNotSupported`,
   `PacketTooLarge`, `ReceiveMaximumReached`, `SendQueueFull`, `NoFreePacketIdentifier`. On the
   reconnecting client it is `NotConnected` while there is no connection: there is no queue.
+- **A hand-over the send path refuses is a `false`.** The check against the connection and the
+  hand-over to the send path are two steps, and the end of the connection can begin between
+  them, a dispose for one. The send path then refuses the packet and gives its buffer back.
+  `TryPublish` reports that as `false` with `NotConnected`, and removes the record it had put
+  in place, so that the identifier and the place in the Receive Maximum are free when it
+  returns. `PublishAsync` keeps its contract for the same case: a QoS 0 publish counts as handed
+  over, and a QoS 1 or 2 publish completes with `ConnectionLost` when the connection has ended.
+  Its caller is told either way; a caller of `TryPublish` would never be, which is why the two
+  differ (amended in the pull request's review).
 - **It throws** what `PublishAsync` throws, for a caller's bug only: `ArgumentNullException`
   for a null topic, `ArgumentException` for a topic MQTT cannot carry, and
   `ArgumentOutOfRangeException` for a QoS above 2. The reconnecting client throws them whether
@@ -138,6 +148,7 @@ current connection.
 for a record idle in the pool. `OutgoingRecords.TryAdd` takes a null completion. The private
 `Publish` returns the immediate status and, through an `out` parameter, the completion when
 one was asked for; `PublishAsync` turns that into its task and `TryPublish` into its `bool`.
+The send path's `Send` returns whether it took the packet, which only this path reads.
 `HandlePublishAck` and the drain at the end of a connection complete a record's completion
 only when it has one. A subscribe or unsubscribe always has one.
 
@@ -197,6 +208,10 @@ Unit tests over the in-memory link (`PublishTests`, `KeepAliveTests`,
   the awaited one is completed.
 - The end of the connection with such publishes in flight, one of them after its PUBREC:
   nothing is left in flight, the end is reported once, every buffer comes back.
+- A dispose that begins between the check and the hand-over (`SendPathTests`): at each QoS
+  `TryPublish` returns `false` with `NotConnected`, nothing is in flight when it returns, and
+  only the DISCONNECT is written; a QoS 1 `PublishAsync` in the same place still completes with
+  `ConnectionLost`.
 - A PUBACK for a QoS 2 `TryPublish` is still a protocol error.
 - The acknowledgement deadline ends the connection for an unacknowledged `TryPublish`.
 - The reconnecting client: `NotConnected` before the start and during a back-off, the message
