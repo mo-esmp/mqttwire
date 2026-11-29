@@ -300,8 +300,8 @@ codec inside it, so pack the two together and give each pack a new version, abov
 on nuget.org so that the local one wins:
 
 ```
-dotnet pack src/MqttWire -c Release -o artifacts/packages -p:Version=0.1.0-preview.4.dev.1
-dotnet pack src/MqttWire.Server -c Release -o artifacts/packages -p:Version=0.1.0-preview.4.dev.1
+dotnet pack src/MqttWire -c Release -o artifacts/packages -p:Version=0.1.0-preview.5.dev.1
+dotnet pack src/MqttWire.Server -c Release -o artifacts/packages -p:Version=0.1.0-preview.5.dev.1
 ```
 
 `artifacts/` is not committed.
