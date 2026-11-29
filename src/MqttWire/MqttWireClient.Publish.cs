@@ -5,7 +5,8 @@ using MqttWire.Codec;
 namespace MqttWire;
 
 /// <content>
-/// Publishing: <see cref="PublishAsync"/>, and the PUBACK, PUBREC and PUBCOMP that end its exchanges.
+/// Publishing: <see cref="PublishAsync"/> and <see cref="TryPublish"/>, and the PUBACK, PUBREC and PUBCOMP that end
+/// their exchanges.
 /// </content>
 public sealed partial class MqttWireClient
 {
@@ -51,7 +52,7 @@ public sealed partial class MqttWireClient
     /// <see cref="MqttRequestStatus.NoFreePacketIdentifier"/>. A QoS 1 or 2 publish still in flight when the
     /// connection ends completes with <see cref="MqttRequestStatus.ConnectionLost"/>: the server may or may not
     /// have it, and it is not sent again. The task must be awaited at most once; a caller that does not care about
-    /// the acknowledgement need not await it.
+    /// the acknowledgement need not await it, and is better served by <see cref="TryPublish"/>.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="topic"/> is <see langword="null"/>.
@@ -65,35 +66,78 @@ public sealed partial class MqttWireClient
     /// </exception>
     /// <remarks>
     /// A QoS 0 publish allocates nothing in the steady state, also when it waits behind another write or its write
-    /// does not complete at once (always in the browser).
+    /// does not complete at once (always in the browser). A QoS 1 or 2 publish takes a pooled completion, which goes
+    /// back to the pool only when its result is read: a publish whose task is dropped therefore leaves its completion
+    /// to the garbage collector, one object per publish. <see cref="TryPublish"/> keeps none.
     /// </remarks>
     public ValueTask<MqttRequestResult> PublishAsync(string topic, ReadOnlyMemory<byte> payload, MqttQoS qos)
     {
-        ArgumentNullException.ThrowIfNull(topic);
-        if (qos > MqttQoS.ExactlyOnce)
+        MqttRequestStatus status = Publish(topic, payload.Span, qos, reportsEnd: true, out RequestCompletion? completion);
+        if (completion is not null)
         {
-            // Not ThrowIfGreaterThan: an enum is not IComparable<T>, and a cast would name "(byte)qos".
-            throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
+            // Completed by the acknowledgement, or by the end of the connection.
+            return completion.Task;
         }
 
-        int topicLength = TopicChecks.MeasureTopicName(topic);
-        byte[]? rentedTopic = topicLength <= TopicChecks.StackTopicBytes ? null : _pool.Rent(topicLength);
-        Span<byte> utf8Topic = rentedTopic ?? stackalloc byte[TopicChecks.StackTopicBytes];
+        // QoS 0 ends when the message is handed over.
+        return status == MqttRequestStatus.Completed
+            ? new ValueTask<MqttRequestResult>(new MqttRequestResult(MqttRequestStatus.Completed, MqttReasonCode.Success))
+            : FailPublish(status);
+    }
 
-        try
-        {
-            utf8Topic = utf8Topic[..FieldSize.StrictUtf8.GetBytes(topic, utf8Topic)];
-            TopicChecks.CheckTopicName(utf8Topic);
-
-            return Publish(utf8Topic, payload.Span, qos);
-        }
-        finally
-        {
-            if (rentedTopic is not null)
-            {
-                _pool.Return(rentedTopic);
-            }
-        }
+    /// <summary>
+    /// Publishes a message and reports only what is known at once: whether it was taken. Nothing is kept for the
+    /// caller, so the server's acknowledgement of a QoS 1 or 2 message, or the end of the connection, ends the
+    /// exchange without anyone being told. The topic and payload are checked and encoded before this returns, so the
+    /// caller may reuse the payload at once, and the message goes out after every message of an earlier call, of
+    /// this method or of <see cref="PublishAsync"/>.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; copied before this returns.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="failure">
+    /// Why nothing was sent, when the result is <see langword="false"/>:
+    /// <see cref="MqttRequestStatus.NotConnected"/>, <see cref="MqttRequestStatus.QoSNotSupported"/> (above the
+    /// server's Maximum QoS), <see cref="MqttRequestStatus.PacketTooLarge"/> (over the server's Maximum Packet
+    /// Size), <see cref="MqttRequestStatus.ReceiveMaximumReached"/> (as many QoS 1 and 2 publishes in flight as the
+    /// server's Receive Maximum allows, and never more than 1,024), <see cref="MqttRequestStatus.SendQueueFull"/>
+    /// (1 MiB of publishes already waiting to be written, while the link is slower than the caller) or
+    /// <see cref="MqttRequestStatus.NoFreePacketIdentifier"/>. <see cref="MqttRequestStatus.Completed"/> when the
+    /// result is <see langword="true"/>, which then says only that the message was taken.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the message was taken and handed to the send path; it does not say that the
+    /// message was written, or that the server has it. <see langword="false"/> when nothing was sent, and no packet
+    /// identifier is used; <paramref name="failure"/> says why.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> is empty, holds <c>+</c>, <c>#</c> or U+0000, has an unpaired surrogate, or is over
+    /// 65,535 UTF-8 bytes. Nothing is sent and no packet identifier is used.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2. Nothing is sent and no packet identifier is used.
+    /// </exception>
+    /// <remarks>
+    /// It allocates nothing in the steady state at every QoS, also when it waits behind another write or its write
+    /// does not complete at once (always in the browser). A QoS 1 or 2 message still holds its packet identifier
+    /// and its place in the server's Receive Maximum until it is acknowledged, and one left unacknowledged for
+    /// twice the keep-alive still ends the connection (<see cref="MqttClientCloseReason.AcknowledgementTimedOut"/>).
+    /// A server's refusal in a PUBACK or PUBREC (a reason code of 0x80 or more) is not reported: a caller that needs
+    /// it uses <see cref="PublishAsync"/>.
+    /// </remarks>
+    public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, out MqttRequestStatus failure)
+    {
+        failure = Publish(topic, payload, qos, reportsEnd: false, out _);
+        return failure == MqttRequestStatus.Completed;
     }
 
     /// <summary>
@@ -123,7 +167,7 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Makes the result of a publish that fails at once, sending nothing.
+    /// Makes the result of a publish, subscribe or unsubscribe that fails at once, sending nothing.
     /// </summary>
     /// <param name="status">
     /// Why it failed.
@@ -197,6 +241,72 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
+    /// Checks the arguments of a publish, encodes its topic and publishes it: what <see cref="PublishAsync"/> and
+    /// <see cref="TryPublish"/> share.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; copied before this returns.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="reportsEnd">
+    /// Whether a caller waits for the end of a QoS 1 or 2 exchange.
+    /// </param>
+    /// <param name="completion">
+    /// The completion the end of the exchange completes: for a QoS 1 or 2 publish that was taken, when
+    /// <paramref name="reportsEnd"/> is <see langword="true"/>; otherwise <see langword="null"/>.
+    /// </param>
+    /// <returns>
+    /// <see cref="MqttRequestStatus.Completed"/> when the message was taken; otherwise why nothing was sent.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> cannot be a topic name. Nothing is sent and no packet identifier is used.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2. Nothing is sent and no packet identifier is used.
+    /// </exception>
+    private MqttRequestStatus Publish(
+        string topic,
+        ReadOnlySpan<byte> payload,
+        MqttQoS qos,
+        bool reportsEnd,
+        out RequestCompletion? completion)
+    {
+        ArgumentNullException.ThrowIfNull(topic);
+        if (qos > MqttQoS.ExactlyOnce)
+        {
+            // Not ThrowIfGreaterThan: an enum is not IComparable<T>, and a cast would name "(byte)qos".
+            throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
+        }
+
+        int topicLength = TopicChecks.MeasureTopicName(topic);
+        byte[]? rentedTopic = topicLength <= TopicChecks.StackTopicBytes ? null : _pool.Rent(topicLength);
+        Span<byte> utf8Topic = rentedTopic ?? stackalloc byte[TopicChecks.StackTopicBytes];
+
+        try
+        {
+            utf8Topic = utf8Topic[..FieldSize.StrictUtf8.GetBytes(topic, utf8Topic)];
+            TopicChecks.CheckTopicName(utf8Topic);
+
+            return Publish(utf8Topic, payload, qos, reportsEnd, out completion);
+        }
+        finally
+        {
+            if (rentedTopic is not null)
+            {
+                _pool.Return(rentedTopic);
+            }
+        }
+    }
+
+    /// <summary>
     /// Checks a publish against the connection, puts its record in place, encodes it and hands it to the send
     /// path, in one call so that its place in the send order is the order of the calls.
     /// </summary>
@@ -209,20 +319,34 @@ public sealed partial class MqttWireClient
     /// <param name="qos">
     /// The quality of service.
     /// </param>
+    /// <param name="reportsEnd">
+    /// Whether a caller waits for the end of a QoS 1 or 2 exchange. When not, the record holds no completion: the
+    /// acknowledgement, or the end of the connection, only frees it.
+    /// </param>
+    /// <param name="completion">
+    /// The completion the end of the exchange completes: for a QoS 1 or 2 publish that was taken, when
+    /// <paramref name="reportsEnd"/> is <see langword="true"/>; otherwise <see langword="null"/>.
+    /// </param>
     /// <returns>
-    /// The outcome, as <see cref="PublishAsync"/> reports it.
+    /// <see cref="MqttRequestStatus.Completed"/> when the message was taken and handed to the send path; otherwise
+    /// why nothing was sent, and nothing has changed.
     /// </returns>
-    private ValueTask<MqttRequestResult> Publish(ReadOnlySpan<byte> topic, ReadOnlySpan<byte> payload, MqttQoS qos)
+    private MqttRequestStatus Publish(
+        ReadOnlySpan<byte> topic,
+        ReadOnlySpan<byte> payload,
+        MqttQoS qos,
+        bool reportsEnd,
+        out RequestCompletion? completion)
     {
+        completion = null;
         long size = MeasurePublish(topic.Length, payload.Length, qos);
-        RequestCompletion? completion = null;
         ushort packetIdentifier = 0;
         lock (_gate)
         {
             MqttRequestStatus refusal = CheckPublishLocked(size, qos);
             if (refusal != MqttRequestStatus.Completed)
             {
-                return FailPublish(refusal);
+                return refusal;
             }
 
             if (qos != MqttQoS.AtMostOnce)
@@ -231,19 +355,25 @@ public sealed partial class MqttWireClient
                 OutgoingRecords records = _records!;
 
                 // The record is in place, under the lock and while connected, before the packet reaches the send
-                // path (6.9): an acknowledgement finds it, and the end of the connection completes it.
-                completion = records.RentCompletion();
+                // path (6.9): an acknowledgement finds it, and the end of the connection completes it. It holds a
+                // completion only when a caller will read the result.
+                RequestCompletion? rented = reportsEnd ? records.RentCompletion() : null;
                 RecordKind kind = qos == MqttQoS.AtLeastOnce
                     ? RecordKind.PublishQoS1
                     : RecordKind.PublishQoS2AwaitingPubRec;
-                if (!records.TryAdd(kind, _time.GetTimestamp(), completion, out OutgoingRecord? record,
+                if (!records.TryAdd(kind, _time.GetTimestamp(), rented, out OutgoingRecord? record,
                         out MqttRequestStatus failure))
                 {
-                    // Never handed out, so it goes straight back for the next publish.
-                    records.ReturnCompletion(completion);
-                    return FailPublish(failure);
+                    if (rented is not null)
+                    {
+                        // Never handed out, so it goes straight back for the next publish.
+                        records.ReturnCompletion(rented);
+                    }
+
+                    return failure;
                 }
 
+                completion = rented;
                 packetIdentifier = record.PacketIdentifier;
             }
 
@@ -260,19 +390,13 @@ public sealed partial class MqttWireClient
         // The send path writes it now or queues it, in call order, and returns the buffer once the write has ended.
         // A failed write ends the connection, which completes the record with ConnectionLost.
         Send(packet, length, SendKind.Publish);
-        if (completion is null)
-        {
-            // QoS 0 ends when the message is handed over.
-            return new ValueTask<MqttRequestResult>(new MqttRequestResult(MqttRequestStatus.Completed,
-                MqttReasonCode.Success));
-        }
-
-        return completion.Task;
+        return MqttRequestStatus.Completed;
     }
 
     /// <summary>
-    /// Handles a PUBACK, PUBREC or PUBCOMP from the server. The acknowledgement a publish waits for completes it
-    /// with the server's reason code; a PUBREC under 0x80 is answered with PUBREL and the publish waits for
+    /// Handles a PUBACK, PUBREC or PUBCOMP from the server. The acknowledgement a publish waits for frees its record
+    /// and completes it with the server's reason code, when a caller waits for it (<see cref="PublishAsync"/>, not
+    /// <see cref="TryPublish"/>); a PUBREC under 0x80 is answered with PUBREL and the publish waits for
     /// PUBCOMP. For an identifier not in use, a PUBACK, a PUBCOMP and a PUBREC of 0x80 or more are ignored, and a
     /// PUBREC under 0x80 is answered with PUBREL 0x92.
     /// </summary>
@@ -295,7 +419,7 @@ public sealed partial class MqttWireClient
             return EndStep.DisconnectAndClose;
         }
 
-        RequestCompletion completion;
+        RequestCompletion? completion;
         lock (_gate)
         {
             // There are no records before an accepting CONNACK, so no acknowledgement can be due.
@@ -331,8 +455,9 @@ public sealed partial class MqttWireClient
             records.Remove(record);
         }
 
-        // Its continuation runs asynchronously (decision 6), so no caller code runs on the read loop.
-        completion.Complete(new MqttRequestResult(MqttRequestStatus.Completed, ack.ReasonCode));
+        // A publish made with TryPublish has no completion: its exchange ends here, with nobody to tell. Otherwise the
+        // continuation runs asynchronously (decision 6), so no caller code runs on the read loop.
+        completion?.Complete(new MqttRequestResult(MqttRequestStatus.Completed, ack.ReasonCode));
         return EndStep.None;
     }
 }

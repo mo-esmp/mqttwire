@@ -133,7 +133,8 @@ internal sealed class OutgoingRecords(int publishLimit)
     /// The current <see cref="TimeProvider.GetTimestamp"/> value.
     /// </param>
     /// <param name="completion">
-    /// The completion the caller awaits.
+    /// The completion the caller awaits, or <see langword="null"/> for a publish whose caller is told nothing more:
+    /// its acknowledgement, or the end of the connection, then only frees the record.
     /// </param>
     /// <param name="record">
     /// The new record when the call succeeds.
@@ -148,7 +149,7 @@ internal sealed class OutgoingRecords(int publishLimit)
     public bool TryAdd(
         RecordKind kind,
         long now,
-        RequestCompletion completion,
+        RequestCompletion? completion,
         [NotNullWhen(returnValue: true)] out OutgoingRecord? record,
         out MqttRequestStatus failure)
     {
@@ -209,7 +210,7 @@ internal sealed class OutgoingRecords(int publishLimit)
 
     /// <summary>
     /// Removes a record, frees its identifier and publish slot, and keeps the record for reuse. The caller
-    /// reads the record's completion before calling this and must not touch the record afterwards. Removing a
+    /// reads the record's completion, if it has one, before calling this and must not touch the record afterwards. Removing a
     /// record that is not in the table does nothing, also when its identifier now belongs to another record.
     /// </summary>
     /// <param name="record">
@@ -278,7 +279,8 @@ internal sealed class OutgoingRecords(int publishLimit)
             PublishesInFlight--;
         }
 
-        record.Completion = null!; // The record is idle in the pool; TryAdd sets it again before it is handed out.
+        // An idle record holds no completion, so the pool keeps none alive; TryAdd sets it again.
+        record.Completion = null;
         _recordPool.Push(item: record);
     }
 }

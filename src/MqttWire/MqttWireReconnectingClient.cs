@@ -459,6 +459,60 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Publishes a message on the current connection and reports only whether it was taken; nothing is kept for the
+    /// caller, as with <see cref="MqttWireClient.TryPublish"/>.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; copied before this returns.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="failure">
+    /// Why nothing was sent, when the result is <see langword="false"/>, as
+    /// <see cref="MqttWireClient.TryPublish"/> reports it; <see cref="MqttRequestStatus.NotConnected"/> when there
+    /// is no connection: there is no queue. <see cref="MqttRequestStatus.Completed"/> when the result is
+    /// <see langword="true"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the message was taken and handed to the connection's send path;
+    /// <see langword="false"/> when nothing was sent. A QoS 1 or 2 message in flight when the connection is lost is
+    /// not sent again, and nobody is told: the server may or may not have it.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> is empty, holds <c>+</c>, <c>#</c> or U+0000, has an unpaired surrogate, or is over
+    /// 65,535 UTF-8 bytes. Thrown whether connected or not; nothing is sent.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2.
+    /// </exception>
+    public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, out MqttRequestStatus failure)
+    {
+        ArgumentNullException.ThrowIfNull(topic);
+        if (qos > MqttQoS.ExactlyOnce)
+        {
+            // Not ThrowIfGreaterThan: an enum is not IComparable<T>, and a cast would name "(byte)qos".
+            throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
+        }
+
+        if (_current is MqttWireClient client)
+        {
+            return client.TryPublish(topic, payload, qos, out failure);
+        }
+
+        // Checked here too, so that a caller's bug does not depend on the network.
+        TopicChecks.ThrowIfInvalidTopicName(topic, ArrayPool<byte>.Shared);
+        failure = MqttRequestStatus.NotConnected;
+        return false;
+    }
+
+    /// <summary>
     /// Stops everything at once, whether the client is waiting out a back-off, making an attempt or connected, and
     /// waits until it has stopped. A connection is ended as <see cref="MqttWireClient.DisposeAsync"/> ends it, and
     /// <c>OnDisconnected</c> reports it if <c>OnConnected</c> did. Calling it again only waits for that end.

@@ -221,6 +221,31 @@ public sealed class OutgoingRecordsTests
     }
 
     /// <summary>
+    /// Proves a record can be added without a completion, for a publish whose caller reads no result: it takes an
+    /// identifier and a publish slot like any other, and a recycled record that held a completion holds none.
+    /// </summary>
+    [Fact]
+    public void TryAdd_NoCompletion_AddsARecordThatHoldsNone()
+    {
+        // Arrange
+        OutgoingRecords records = new(10);
+        records.TryAdd(RecordKind.PublishQoS1, 0, records.RentCompletion(), out OutgoingRecord? first, out _);
+        records.Remove(first!);
+
+        // Act
+        bool added = records.TryAdd(RecordKind.PublishQoS1, 5, null, out OutgoingRecord? record, out _);
+
+        // Assert
+        added.ShouldBeTrue();
+        record.ShouldNotBeNull();
+        record.ShouldBeSameAs(first);
+        record.Completion.ShouldBeNull();
+        record.PacketIdentifier.ShouldBe((ushort)2);
+        records.PublishesInFlight.ShouldBe(1);
+        records.OldestPhaseStartedAt.ShouldBe(5);
+    }
+
+    /// <summary>
     /// Proves DrainAll hands every record on and leaves the table empty.
     /// </summary>
     [Fact]

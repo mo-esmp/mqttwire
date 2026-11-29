@@ -760,6 +760,86 @@ public sealed class ReconnectingClientTests
     }
 
     /// <summary>
+    /// Proves <c>TryPublish</c> goes to the current connection: while there is none, before the start or during a
+    /// back-off, it returns <see langword="false"/> with <see cref="MqttRequestStatus.NotConnected"/> and queues
+    /// nothing, and once connected it writes the message.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TryPublish_ConnectedOrNot_SendsOnlyWhileConnected()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create();
+        bool beforeStart = harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtLeastOnce, out MqttRequestStatus beforeStartFailure);
+        MemoryLink first = await harness.StartConnectedAsync();
+        first.EndFromPeer();
+        await harness.Log.WhenAsync("disconnected");
+
+        // Act
+        bool duringBackoff = harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtLeastOnce, out MqttRequestStatus duringBackoffFailure);
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+        second.Deliver(ClientPackets.ConnAckAccepted);
+        await harness.Log.WhenAsync("connected again");
+        bool connected = harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtLeastOnce, out MqttRequestStatus connectedFailure);
+        await second.WhenWrittenAsync(2);
+
+        // Assert
+        beforeStart.ShouldBeFalse();
+        beforeStartFailure.ShouldBe(MqttRequestStatus.NotConnected);
+        duringBackoff.ShouldBeFalse();
+        duringBackoffFailure.ShouldBe(MqttRequestStatus.NotConnected);
+        connected.ShouldBeTrue();
+        connectedFailure.ShouldBe(MqttRequestStatus.Completed);
+        ReconnectHarness.Packets(first.TakeWritten()).ShouldBe([ClientPackets.Connect]);
+        ReconnectHarness.Packets(second.TakeWritten()).ShouldBe([ClientPackets.Connect, ClientPackets.PublishQoS1]);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves <c>TryPublish</c> throws for a caller's bug whatever the network does: a topic that cannot be
+    /// published to throws <see cref="ArgumentException"/> for the parameter <c>topic</c> before the start and while
+    /// connected, and so do a null topic and a QoS above 2 while there is no connection.
+    /// </summary>
+    /// <param name="index">
+    /// The index of the topic in <see cref="s_topicsThatCannotBeSent"/>.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public async Task TryPublish_CallersBug_ThrowsConnectedOrNot(int index)
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create();
+        string topic = s_topicsThatCannotBeSent[index];
+
+        // Act
+        Exception? beforeStart = Record.Exception(() => { harness.Client.TryPublish(topic, s_hi, MqttQoS.AtLeastOnce, out _); });
+        Exception? nullTopic = Record.Exception(() => { harness.Client.TryPublish(null!, s_hi, MqttQoS.AtLeastOnce, out _); }); // The null is the point of the test.
+        Exception? qosAbove2 = Record.Exception(() => { harness.Client.TryPublish("a/b", s_hi, (MqttQoS)3, out _); });
+        MemoryLink link = await harness.StartConnectedAsync();
+        Exception? connected = Record.Exception(() => { harness.Client.TryPublish(topic, s_hi, MqttQoS.AtLeastOnce, out _); });
+
+        // Assert
+        beforeStart.ShouldBeOfType<ArgumentException>().ParamName.ShouldBe("topic");
+        nullTopic.ShouldBeOfType<ArgumentNullException>().ParamName.ShouldBe("topic");
+        qosAbove2.ShouldBeOfType<ArgumentOutOfRangeException>().ParamName.ShouldBe("qos");
+        connected.ShouldBeOfType<ArgumentException>().ParamName.ShouldBe("topic");
+        ReconnectHarness.Packets(link.TakeWritten()).ShouldBe([ClientPackets.Connect]);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
     /// Proves a QoS 1 publish in flight when the connection is lost completes with
     /// <see cref="MqttRequestStatus.ConnectionLost"/> and is not sent again on the next connection.
     /// </summary>
