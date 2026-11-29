@@ -278,8 +278,9 @@ public sealed partial class MqttWireClient
                 return EndStep.DisconnectAndClose;
             }
 
-            // Read before Remove recycles the record.
-            completion = record.Completion;
+            // Read before Remove recycles the record. Not null: IsAwaited found a subscribe or an unsubscribe, and
+            // Request gives each of those a completion; only a publish made with TryPublish has none.
+            completion = record.Completion!;
             records.Remove(record);
         }
 

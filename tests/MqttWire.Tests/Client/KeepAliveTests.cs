@@ -297,6 +297,42 @@ public sealed class KeepAliveTests
     }
 
     /// <summary>
+    /// Proves the acknowledgement deadline holds for a publish whose result nobody reads: a <c>TryPublish</c> at
+    /// QoS 1 left unacknowledged for twice the interval ends the connection with
+    /// <see cref="MqttClientCloseReason.AcknowledgementTimedOut"/> at that tick and not before, and its record goes
+    /// with the connection.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Tick_TryPublishUnacknowledgedForTwiceTheInterval_EndsWithAcknowledgementTimedOut()
+    {
+        // Arrange
+        CountingPool pool = new();
+        TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ClientHarness harness = ClientHarness.Create(TimeSpan.FromSeconds(10), pool, onClosed: _ => closed.TrySetResult());
+        await harness.ConnectAsync(ClientPackets.ConnAckServerKeepAlive0);
+        harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtLeastOnce, out _);
+        harness.Time.Advance(TimeSpan.FromSeconds(20) - TimeSpan.FromTicks(1));
+        bool connectedJustBefore = harness.Client.IsConnected;
+        int inFlightJustBefore = harness.Client.RequestsInFlight;
+
+        // Act
+        harness.Time.Advance(TimeSpan.FromTicks(1));
+        await closed.Task.Within("the end of the connection");
+
+        // Assert
+        connectedJustBefore.ShouldBeTrue();
+        inFlightJustBefore.ShouldBe(1);
+        harness.Client.IsConnected.ShouldBeFalse();
+        harness.Client.RequestsInFlight.ShouldBe(0);
+        harness.Link.IsAborted.ShouldBeTrue();
+        harness.Closed.ShouldBe([new MqttClientCloseInfo(MqttClientCloseReason.AcknowledgementTimedOut, MqttReasonCode.Success, null, null)]);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves the acknowledgement deadline counts from the record's latest phase: a QoS 2 publish whose PUBREC
     /// came at 15 s is not ended at 20 s, but is at 35 s when its PUBCOMP never came.
     /// </summary>

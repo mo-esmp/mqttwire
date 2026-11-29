@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Reflection;
 using MqttWire.Tests.Link;
@@ -6,7 +7,8 @@ namespace MqttWire.Tests.Client;
 
 /// <summary>
 /// Proves the client's hot paths allocate nothing in steady state (AGENTS "Hot Paths"): the read loop receiving at
-/// QoS 0, 1 and 2 and sending its acknowledgements, a QoS 0 publish, and the keep-alive's PINGREQ and PINGRESP.
+/// QoS 0, 1 and 2 and sending its acknowledgements, a QoS 0 publish, a QoS 1 and a QoS 2 publish whose result nobody
+/// reads (<c>TryPublish</c>) with their acknowledgements, and the keep-alive's PINGREQ and PINGRESP.
 /// Each test runs its work once as a warm-up, so that every buffer and pool has reached its size, then measures
 /// <see cref="Iterations"/> more as the difference of two readings of the allocated bytes of the current thread.
 /// All measured work runs on the test thread: the in-memory link runs the read loop inline, and no request
@@ -226,6 +228,73 @@ public sealed class ClientAllocationTests
     }
 
     /// <summary>
+    /// Proves a QoS 1 <c>TryPublish</c> and its PUBACK allocate nothing in an optimized build: the record comes from
+    /// the table's pool and goes back on the PUBACK, and no completion is kept for a result nobody reads. Each
+    /// publish takes the next packet identifier, as in a long-lived connection.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TryPublish_QoS1AndPubAck_AllocatesNothing()
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync(null);
+        MqttWireClient client = harness.Client;
+        MemoryLink link = harness.Link;
+        link.DiscardsWritten = true;
+        byte[] pubAck = [0x40, 0x02, 0x00, 0x00];
+        int taken = PublishAndAcknowledgeEach(client, link, pubAck, null, MqttQoS.AtLeastOnce, 1);
+        int writesBefore = link.WriteCount;
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        taken += PublishAndAcknowledgeEach(client, link, pubAck, null, MqttQoS.AtLeastOnce, 1 + Iterations);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        taken.ShouldBe(2 * Iterations);
+        link.WriteCount.ShouldBe(writesBefore + Iterations);
+        client.RequestsInFlight.ShouldBe(0);
+        client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves a QoS 2 <c>TryPublish</c> and its exchange allocate nothing in an optimized build: the PUBREC moves the
+    /// pooled record on and is answered with PUBREL from the answer buffer, and the PUBCOMP puts the record back,
+    /// with no completion kept for a result nobody reads.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TryPublish_QoS2Exchange_AllocatesNothing()
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync(null);
+        MqttWireClient client = harness.Client;
+        MemoryLink link = harness.Link;
+        link.DiscardsWritten = true;
+        byte[] pubRec = [0x50, 0x02, 0x00, 0x00];
+        byte[] pubComp = [0x70, 0x02, 0x00, 0x00];
+        int taken = PublishAndAcknowledgeEach(client, link, pubRec, pubComp, MqttQoS.ExactlyOnce, 1);
+        int writesBefore = link.WriteCount;
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        taken += PublishAndAcknowledgeEach(client, link, pubRec, pubComp, MqttQoS.ExactlyOnce, 1 + Iterations);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        taken.ShouldBe(2 * Iterations);
+        link.WriteCount.ShouldBe(writesBefore + (2 * Iterations));
+        client.RequestsInFlight.ShouldBe(0);
+        client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Proves receiving a QoS 1 PUBLISH while a caller's write is pending allocates nothing in an optimized build: the
     /// read loop hands its PUBACK to the send path, where it waits behind the caller's write and is counted against
     /// the cap of waiting answers, and the two writes then end one after the other, each carried on by the kept
@@ -350,6 +419,60 @@ public sealed class ClientAllocationTests
         {
             _ = client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce);
         }
+    }
+
+    /// <summary>
+    /// Publishes "hi" to "a/b" with <c>TryPublish</c> <see cref="Iterations"/> times, each followed by the server's
+    /// acknowledgements for its packet identifier: a PUBACK at QoS 1, a PUBREC and then a PUBCOMP at QoS 2.
+    /// </summary>
+    /// <param name="client">
+    /// The connected client, with no other request in flight, so the identifiers are given in order.
+    /// </param>
+    /// <param name="link">
+    /// The connected client's link, taken from the harness beforehand.
+    /// </param>
+    /// <param name="firstAck">
+    /// A PUBACK or PUBREC of four bytes; its packet identifier is overwritten for each publish.
+    /// </param>
+    /// <param name="secondAck">
+    /// A PUBCOMP of four bytes, overwritten likewise, or <see langword="null"/> at QoS 1.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS of the publishes, 1 or 2.
+    /// </param>
+    /// <param name="firstIdentifier">
+    /// The packet identifier the first publish will get.
+    /// </param>
+    /// <returns>
+    /// How many publishes the client took.
+    /// </returns>
+    private static int PublishAndAcknowledgeEach(
+        MqttWireClient client,
+        MemoryLink link,
+        byte[] firstAck,
+        byte[]? secondAck,
+        MqttQoS qos,
+        int firstIdentifier)
+    {
+        int taken = 0;
+        for (int i = 0; i < Iterations; i++)
+        {
+            if (client.TryPublish("a/b", s_hi, qos, out _))
+            {
+                taken++;
+            }
+
+            ushort identifier = (ushort)(firstIdentifier + i);
+            BinaryPrimitives.WriteUInt16BigEndian(firstAck.AsSpan(2), identifier);
+            link.Deliver(firstAck);
+            if (secondAck is not null)
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(secondAck.AsSpan(2), identifier);
+                link.Deliver(secondAck);
+            }
+        }
+
+        return taken;
     }
 
     /// <summary>

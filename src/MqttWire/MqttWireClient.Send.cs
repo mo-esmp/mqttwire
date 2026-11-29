@@ -142,14 +142,19 @@ public sealed partial class MqttWireClient
     /// deadline when its write begins; a PUBLISH gives back its reserved queued bytes, and a CONNECT has its
     /// credentials cleared, when its write ends or it is dropped.
     /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the send path refused the packet and gave it back: nothing of it is written.
+    /// <see langword="true"/> when the path took it, to write it now or in its turn; that does not promise that it
+    /// is written, since the end of the connection drops what still waits.
+    /// </returns>
     /// <remarks>
     /// It never throws, but for a bug of the client. A failed write is nobody's error here: it ends the connection
     /// with <see cref="MqttClientCloseReason.WriteFailed"/> and aborts the link. It allocates nothing in the steady
     /// state, also when the packet has to wait or its write does not complete at once; what allocates is the first
     /// use of the queue and of <see cref="SendPathContinuation"/>, which the client keeps, and the growth of the queue.
     /// </remarks>
-    private void Send(byte[] packet, int length, SendKind kind) =>
-        _ = HandOver(new QueuedWrite(packet, length, kind, answers: 0));
+    private bool Send(byte[] packet, int length, SendKind kind) =>
+        HandOver(new QueuedWrite(packet, length, kind, answers: 0), out _);
 
     /// <summary>
     /// Hands the read loop's answers to the send path, as <see cref="Send"/> does, and counts them among the answers
@@ -172,8 +177,11 @@ public sealed partial class MqttWireClient
     /// or below the cap, or the connection ends; it may have completed already, when the answers' write, made on
     /// this thread, ended at once.
     /// </returns>
-    private TaskCompletionSource? SendAnswers(byte[] packet, int length, int answers) =>
-        HandOver(new QueuedWrite(packet, length, SendKind.Answers, answers));
+    private TaskCompletionSource? SendAnswers(byte[] packet, int length, int answers)
+    {
+        HandOver(new QueuedWrite(packet, length, SendKind.Answers, answers), out TaskCompletionSource? room);
+        return room;
+    }
 
     /// <summary>
     /// Hands the DISCONNECT to the send path, behind every write handed over before it. Called once in a client's
@@ -256,25 +264,29 @@ public sealed partial class MqttWireClient
     /// <param name="write">
     /// The write handed over; its buffer belongs to the send path from now on.
     /// </param>
-    /// <returns>
+    /// <param name="room">
     /// <see cref="_answerRoom"/> when this write took the waiting answers past the cap; <see langword="null"/>
-    /// otherwise, and always for a write that is not answers.
+    /// otherwise, and always for a write that is not answers or was refused.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the write was refused and given back; <see langword="true"/> when the send path
+    /// took it, also when a fault then made this caller give the path up.
     /// </returns>
-    private TaskCompletionSource? HandOver(in QueuedWrite write)
+    private bool HandOver(in QueuedWrite write, out TaskCompletionSource? room)
     {
-        switch (DecideHandOver(write, out TaskCompletionSource? room))
+        switch (DecideHandOver(write, out room))
         {
             case HandOverStep.Refused:
                 // Not GiveBack: a pool that throws must not reach a caller's PublishAsync or the keep-alive timer.
                 TryGiveBack(write);
-                return null;
+                return false;
             case HandOverStep.Queued:
-                return room;
+                return true;
             case HandOverStep.Appended:
                 // Its answers now travel, and are counted, with the write they were appended to, and the buffer is
                 // spare. Not null: TryAppendAnswers appends only from an answers write that has a buffer.
                 _pool.Return(write.Buffer!);
-                return room;
+                return true;
         }
 
         try
@@ -288,7 +300,7 @@ public sealed partial class MqttWireClient
             GiveUpFaultedSendPath(exception);
         }
 
-        return room;
+        return true;
     }
 
     /// <summary>

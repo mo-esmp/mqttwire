@@ -14,7 +14,10 @@ namespace MqttWire.Microbench;
 /// connector that hands itself to the client. A wait that is pending completes on the thread that supplies the
 /// data, with its continuation run inline, so the read loop runs on that thread; writes complete at once. A PUBACK
 /// is not handed over inside the write, as a real server's answer never is: a thread-pool work item hands it to
-/// the read loop, so a publish awaits its acknowledgement for real. In steady state it allocates nothing.
+/// the read loop, so a publish awaits its acknowledgement for real. With
+/// <see cref="LeavesPublishesUnacknowledged"/> it writes no PUBACK at all: it keeps the identifier of the PUBLISH
+/// it received (<see cref="TakeUnacknowledgedIdentifier"/>), and the benchmark plays the PUBACK back through
+/// <see cref="Deliver"/>. In steady state it allocates nothing.
 /// </summary>
 internal sealed class LoopbackLink : IMqttLink, IMqttLinkConnector, IValueTaskSource, IThreadPoolWorkItem
 {
@@ -72,6 +75,40 @@ internal sealed class LoopbackLink : IMqttLink, IMqttLinkConnector, IValueTaskSo
     /// Whether this link is queued on the thread pool to hand buffered PUBACKs to the read loop.
     /// </summary>
     private bool _handOverQueued;
+
+    /// <summary>
+    /// The packet identifier of the QoS 1 PUBLISH received last and not yet taken by
+    /// <see cref="TakeUnacknowledgedIdentifier"/>, with <see cref="LeavesPublishesUnacknowledged"/>; 0 when there is
+    /// none, which no PUBLISH carries.
+    /// </summary>
+    private int _unacknowledgedIdentifier;
+
+    /// <summary>
+    /// Gets a value indicating whether a QoS 1 PUBLISH gets no PUBACK from this link, for a benchmark that plays
+    /// the PUBACK back itself, on its own thread, through <see cref="Deliver"/>; <see langword="false"/> by default.
+    /// </summary>
+    public bool LeavesPublishesUnacknowledged { get; init; }
+
+    /// <summary>
+    /// Takes the packet identifier of the QoS 1 PUBLISH this link received last, with
+    /// <see cref="LeavesPublishesUnacknowledged"/>, so that a benchmark acknowledges what the client really wrote and
+    /// not what it expects the client to have written. Each identifier is given once.
+    /// </summary>
+    /// <returns>
+    /// The identifier, 1 to 65,535.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// No QoS 1 PUBLISH was received since the last call: the client refused the publish, or did not write it on the
+    /// caller's thread before returning. The benchmark's iteration fails, so a publish that was never sent cannot
+    /// pass for a measurement.
+    /// </exception>
+    public ushort TakeUnacknowledgedIdentifier()
+    {
+        int identifier = Interlocked.Exchange(ref _unacknowledgedIdentifier, 0);
+        return identifier != 0
+            ? (ushort)identifier
+            : throw new InvalidOperationException("The client wrote no QoS 1 PUBLISH to acknowledge.");
+    }
 
     /// <summary>
     /// Plays back a packet from the server; a pending wait completes now, on the calling thread, so the client's
@@ -180,7 +217,9 @@ internal sealed class LoopbackLink : IMqttLink, IMqttLinkConnector, IValueTaskSo
 
     /// <summary>
     /// Takes a packet the client writes, and answers it as a server would: CONNACK for CONNECT, PUBACK for a QoS 1
-    /// PUBLISH, PINGRESP for PINGREQ. The answer is handled by the read loop before this returns.
+    /// PUBLISH (with <see cref="LeavesPublishesUnacknowledged"/>, its identifier is kept instead), PINGRESP for
+    /// PINGREQ. A CONNACK or PINGRESP is handled by the read loop before this returns; a PUBACK is handed over from
+    /// the thread pool.
     /// </summary>
     /// <param name="packet">
     /// The whole packet.
@@ -209,6 +248,13 @@ internal sealed class LoopbackLink : IMqttLink, IMqttLinkConnector, IValueTaskSo
                 // The identifier follows the topic: its two-byte length, then its bytes.
                 int topicLength = BinaryPrimitives.ReadUInt16BigEndian(bytes[header.HeaderLength..]);
                 ushort packetIdentifier = BinaryPrimitives.ReadUInt16BigEndian(bytes[(header.HeaderLength + 2 + topicLength)..]);
+                if (LeavesPublishesUnacknowledged)
+                {
+                    // Kept for the benchmark, which plays the PUBACK back itself.
+                    Volatile.Write(ref _unacknowledgedIdentifier, packetIdentifier);
+                    break;
+                }
+
                 Span<byte> pubAck = [0x40, 0x02, (byte)(packetIdentifier >> 8), (byte)packetIdentifier];
                 DeliverLater(pubAck);
                 break;

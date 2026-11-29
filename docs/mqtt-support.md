@@ -184,7 +184,9 @@ The client (`MqttWireClient`) follows the same rules from its side: it announces
 Maximum of 1,024, honours the server's (a publish past it fails at once with
 `ReceiveMaximumReached` and is not sent), never has more than 1,024 publishes in flight, and
 treats the connection as lost when an acknowledgement is outstanding for longer than twice the
-keep-alive interval.
+keep-alive interval. That holds for a publish made with `TryPublish` as for one made with
+`PublishAsync`: the packets are the same, and `TryPublish` only keeps nothing through which the
+caller could be told how the exchange ended, so a refusal in a PUBACK or PUBREC is not reported.
 
 ## 5. Properties
 
