@@ -1,8 +1,9 @@
 # The part of MQTT 5 that MqttWire implements
 
-This is the stated scope of MqttWire `0.1.0-preview.4`: what its server and its client do with
-every packet and property of MQTT 5, the limits and deadlines they hold, and what is not
-implemented. A difference between this document and what MqttWire does on the wire is a bug in
+This is the stated scope of MqttWire: what its server and its client do with every packet and
+property of MQTT 5, the limits and deadlines they hold, and what is not implemented. It is kept
+in step with the code, so the copy at a release's tag (`v0.1.0-preview.4`, say) is the scope of
+that release. A difference between this document and what MqttWire does on the wire is a bug in
 one of the two; please report it.
 
 MqttWire speaks **MQTT 5.0 over WebSockets only**: binary messages, WebSocket sub-protocol

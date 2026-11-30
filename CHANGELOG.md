@@ -4,9 +4,13 @@ What changed in each release of the packages `MqttWire` and `MqttWire.Server`. T
 carry the same version. Versions follow [semantic versioning](https://semver.org); until 1.0
 the public API may change between previews, and such a change is listed here as breaking.
 
-## Unreleased
+The newest heading is the next release until its tag is pushed: a change goes under it, and
+pushing the tag `v` and its version (`v0.1.0-preview.4` for `## 0.1.0-preview.4`) publishes
+both packages to nuget.org. CI refuses a tag that does not name the newest heading. Once that
+tag is pushed, the next change starts a new heading above it. A heading's date, where it has
+one, is the day the release was tagged; nuget.org and the tag also record it.
 
-## 0.1.0-preview.4 (2026-11-29)
+## 0.1.0-preview.4
 
 ### MqttWire
 
