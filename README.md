@@ -297,11 +297,12 @@ dotnet test -c Release
 To try a change as a package, pack both projects into a folder and add the folder as a package
 source. `MqttWire.Server` depends on exactly its own version of `MqttWire`, because it uses the
 codec inside it, so pack the two together and give each pack a new version, above the latest
-on nuget.org so that the local one wins:
+on nuget.org so that the local one wins (`99.0.0-local.1` stays above every release; without
+`-p:Version`, a local build is `0.0.0-dev`):
 
 ```
-dotnet pack src/MqttWire -c Release -o artifacts/packages -p:Version=0.1.0-preview.5.dev.1
-dotnet pack src/MqttWire.Server -c Release -o artifacts/packages -p:Version=0.1.0-preview.5.dev.1
+dotnet pack src/MqttWire -c Release -o artifacts/packages -p:Version=99.0.0-local.1
+dotnet pack src/MqttWire.Server -c Release -o artifacts/packages -p:Version=99.0.0-local.1
 ```
 
 `artifacts/` is not committed.

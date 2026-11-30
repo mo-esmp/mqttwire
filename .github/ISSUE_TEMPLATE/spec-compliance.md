@@ -41,4 +41,4 @@ The files that would change, if you know.
 - [ ] The interop tests pass (`tests/MqttWire.Interop.Tests`, `tests/interop-js`)
 - [ ] docs/mqtt-support.md updated
 - [ ] The design in docs/specs amended, if it is changed
-- [ ] CHANGELOG.md entry under `## Unreleased`
+- [ ] CHANGELOG.md entry under the newest heading, the next release

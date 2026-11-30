@@ -11,8 +11,19 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
+  <!--
+    The version is the tag's: a run of GitHub Actions for the tag v0.1.0-preview.4 builds, tests and packs
+    0.1.0-preview.4, so a release is the tag alone and nothing in the repository names the version. GitHub sets
+    GITHUB_REF_TYPE and GITHUB_REF_NAME for every step, and MSBuild reads environment variables as properties, so
+    every command of the run gets it: restore, build, test, pack and the interop's test host. Every other build,
+    a local one or CI on a branch, is 0.0.0-dev. A -p:Version on the command line overrides both.
+  -->
   <PropertyGroup>
-    <Version>0.1.0-preview.4</Version>
+    <Version>0.0.0-dev</Version>
+    <Version Condition="'$(GITHUB_REF_TYPE)' == 'tag' And $(GITHUB_REF_NAME.StartsWith('v'))">$(GITHUB_REF_NAME.Substring(1))</Version>
+  </PropertyGroup>
+
+  <PropertyGroup>
     <Authors>Mohsen Esmailpour</Authors>
     <Copyright>Copyright (c) 2026 Mohsen Esmailpour</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
