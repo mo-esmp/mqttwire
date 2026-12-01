@@ -81,7 +81,8 @@ public class RouterBenchmarks
         // A table that did not reach every subscriber would pass for a fast one.
         if (LockedTable_Publish() != Subscribers || SnapshotTable_Publish() != Subscribers
             || Router_Publish() != Subscribers || SnapshotTable_CheckAndPublish() != Subscribers
-            || Router_CheckAndPublish() != Subscribers)
+            || Router_CheckAndPublish() != Subscribers || Router_PublishFrom() != Subscribers
+            || Router_RetainThenPublishFrom() != Subscribers)
         {
             throw new InvalidOperationException("A table did not send the message to every subscriber.");
         }
@@ -153,6 +154,32 @@ public class RouterBenchmarks
     {
         MqttPublish publish = new(s_topic, _payload, MqttQoS.AtMostOnce, retain: false);
         return _router.IsSubscribed(_publisher, publish.Topic) ? _router.Publish(publish) : 0;
+    }
+
+    /// <summary>
+    /// The router's publish that honours No Local: every subscriber's options are looked at, and the publisher,
+    /// which did not ask for No Local, gets its message as the others do.
+    /// </summary>
+    /// <returns>
+    /// The number of connections that took the message.
+    /// </returns>
+    [Benchmark]
+    public int Router_PublishFrom() =>
+        _router.PublishFrom(_publisher, new MqttPublish(s_topic, _payload, MqttQoS.AtMostOnce, retain: false));
+
+    /// <summary>
+    /// What a host that keeps retained messages does for every publish, here for one without the retain flag: the
+    /// router is asked to keep it, which it does not, and the publish is sent on.
+    /// </summary>
+    /// <returns>
+    /// The number of connections that took the message.
+    /// </returns>
+    [Benchmark]
+    public int Router_RetainThenPublishFrom()
+    {
+        MqttPublish publish = new(s_topic, _payload, MqttQoS.AtMostOnce, retain: false);
+        _router.Retain(publish);
+        return _router.PublishFrom(_publisher, publish);
     }
 
     /// <summary>
