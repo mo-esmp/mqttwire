@@ -229,7 +229,7 @@ public sealed class MqttWireServer
 
     /// <summary>
     /// Looks up the connection that has a client identifier: the one admitted last for it, from its admission until
-    /// it has closed. So it may be closing already, in which case its <see cref="MqttWireConnection.TrySend"/>
+    /// it has closed. So it may be closing already, in which case its <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>
     /// answers <see cref="MqttSendResult.NotOpen"/>; it is found until just before its
     /// <see cref="IMqttWireHandler.OnClosed"/>.
     /// </summary>

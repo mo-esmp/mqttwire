@@ -36,7 +36,7 @@ public sealed class MqttWireServerOptions
     /// has taken and not yet written, the UTF-8 bytes of the topic and the bytes of the payload (for each message,
     /// also when several share one topic or one payload), and the bytes of the acknowledgements and other control
     /// packets that wait. A client that falls further behind is disconnected with 0x97 (quota exceeded). A single
-    /// message whose topic and payload are together larger is never sent: <see cref="MqttWireConnection.TrySend"/>
+    /// message whose topic and payload are together larger is never sent: <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>
     /// answers <see cref="MqttSendResult.TooLarge"/> and the connection is closed with 0x95 (packet too large).
     /// </summary>
     public int MaxOutgoingBytes { get; set; } = 1_048_576;

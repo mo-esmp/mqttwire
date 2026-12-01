@@ -22,13 +22,13 @@ namespace MqttWire.Server;
 /// Every member may be called from any thread. <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>,
 /// <see cref="Publish(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, MqttWireConnection?)"/>, <see cref="IsSubscribed"/>
 /// and <see cref="CountSubscribers"/> take no lock of the router's: finding a topic's subscribers never waits for
-/// another publish or for a subscription that is changing, and <see cref="MqttWireConnection.TrySend"/> is never
+/// another publish or for a subscription that is changing, and <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> is never
 /// called under a lock of the router's. <see cref="Subscribe"/>, <see cref="Unsubscribe"/> and
 /// <see cref="Remove"/> take one lock, for a few field updates.
 /// </para>
 /// <para>
 /// That is the table's contention, and the only one the router removes. Every
-/// <see cref="MqttWireConnection.TrySend"/> takes the lock of its connection's own send path for a moment, so two
+/// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> takes the lock of its connection's own send path for a moment, so two
 /// publishes that have a recipient in common still take turns at that connection, as any two sends to one
 /// connection do. Publishes whose recipients differ do not meet at all.
 /// </para>
@@ -52,7 +52,7 @@ public sealed partial class MqttTopicRouter
     /// <summary>
     /// Guards every change of the table: <see cref="Subscribe"/>, <see cref="Unsubscribe"/> and <see cref="Remove"/>
     /// hold it, the readers do not. It is never held across a call of
-    /// <see cref="MqttWireConnection.TrySend"/> or of the host's code.
+    /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> or of the host's code.
     /// </summary>
     private readonly Lock _gate = new();
 
@@ -110,7 +110,7 @@ public sealed partial class MqttTopicRouter
     /// The number of connections that took the message (<see cref="MqttSendResult.Taken"/>), which means accepted,
     /// not delivered; 0 when nobody is subscribed. A subscriber that could not take it is skipped and the others
     /// still get it: one that has ended is not counted, and one for which the message is too large or that has
-    /// fallen too far behind is closed by <see cref="MqttWireConnection.TrySend"/>, as that method describes. No
+    /// fallen too far behind is closed by <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, as that method describes. No
     /// subscriber waits for another: the call returns without waiting for the network.
     /// </returns>
     public int Publish(in MqttPublish publish, MqttWireConnection? except = null) =>
@@ -126,7 +126,7 @@ public sealed partial class MqttTopicRouter
     /// The topic.
     /// </param>
     /// <param name="payload">
-    /// The payload. It is referenced, not copied, as by <see cref="MqttWireConnection.TrySend"/>: the caller must
+    /// The payload. It is referenced, not copied, as by <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>: the caller must
     /// not change it afterwards.
     /// </param>
     /// <param name="qos">

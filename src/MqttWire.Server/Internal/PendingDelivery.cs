@@ -3,7 +3,7 @@
 namespace MqttWire.Server.Internal;
 
 /// <summary>
-/// A message the host handed to <see cref="MqttWireConnection.TrySend"/>, kept until it has been written. The topic
+/// A message the host handed to <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, kept until it has been written. The topic
 /// and the payload are the host's memory (design 6.8 rule 2): they are referenced, never copied into a pool and
 /// never changed.
 /// </summary>
@@ -16,5 +16,10 @@ namespace MqttWire.Server.Internal;
 /// <param name="QoS">
 /// The QoS to deliver with, already lowered to <see cref="MqttWireServerOptions.MaxQoS"/>.
 /// </param>
+/// <param name="Retain">
+/// The retain flag the PUBLISH is written with, as the host gave it. It lies beside <paramref name="QoS"/> in bytes
+/// the value had spare, so a waiting message is no larger for it.
+/// </param>
 [StructLayout(LayoutKind.Auto)]
-internal readonly record struct PendingDelivery(MqttTopic Topic, ReadOnlyMemory<byte> Payload, MqttQoS QoS);
+internal readonly record struct PendingDelivery(MqttTopic Topic, ReadOnlyMemory<byte> Payload, MqttQoS QoS,
+    bool Retain = false);

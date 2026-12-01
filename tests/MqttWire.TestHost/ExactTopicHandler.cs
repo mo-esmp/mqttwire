@@ -71,15 +71,16 @@ public sealed class ExactTopicHandler : IMqttWireHandler
     /// <param name="topicFilter">
     /// The filter, which must be an exact topic.
     /// </param>
-    /// <param name="requested">
-    /// The QoS asked for.
+    /// <param name="options">
+    /// What the client asked for the filter.
     /// </param>
     /// <returns>
-    /// The grant at <paramref name="requested"/>, or the refusal.
+    /// The grant at the QoS asked for, or the refusal.
     /// </returns>
-    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
-        _router.Subscribe(connection, topicFilter, requested)
-            ? MqttSubscribeResult.Granted(requested)
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+        MqttSubscribeOptions options) =>
+        _router.Subscribe(connection, topicFilter, options.QoS)
+            ? MqttSubscribeResult.Granted(options.QoS)
             : MqttSubscribeResult.Refuse(MqttReasonCode.WildcardSubscriptionsNotSupported,
                 "Only exact topics can be subscribed to.");
 

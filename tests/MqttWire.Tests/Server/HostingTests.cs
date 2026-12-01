@@ -560,14 +560,14 @@ public sealed class HostingTests
         /// <param name="topicFilter">
         /// The topic filter.
         /// </param>
-        /// <param name="requested">
-        /// The QoS asked for.
+        /// <param name="options">
+        /// What the client asked for the filter.
         /// </param>
         /// <returns>
-        /// A grant of <paramref name="requested"/>.
+        /// A grant of the QoS asked for.
         /// </returns>
-        public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
-            MqttSubscribeResult.Granted(requested);
+        public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+            MqttSubscribeOptions options) => MqttSubscribeResult.Granted(options.QoS);
 
         /// <summary>
         /// Does nothing.

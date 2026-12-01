@@ -117,7 +117,7 @@ public sealed partial class MqttWireConnection
             return _state == ConnectionState.Active;
         }
 
-        MqttPublish message = new(publish.Topic, publish.Payload, publish.QoS, publish.Retain);
+        MqttPublish message = new(publish.Topic, publish.Payload, publish.QoS, publish.Retain, publish.Properties);
         MqttPublishResult result;
         try
         {
@@ -146,7 +146,7 @@ public sealed partial class MqttWireConnection
     /// Handles a SUBSCRIBE: a subscription identifier ends the connection with 0xA1, and a SUBACK that could not
     /// fit the client's Maximum Packet Size even without a reason string ends it with 0x95, both before the host is
     /// called. Otherwise each filter in order is either invalid (0x8F, without the host) or handed to the host's
-    /// <see cref="IMqttWireHandler.OnSubscribe"/> with the QoS the client asked for; a granted QoS above what the
+    /// <see cref="IMqttWireHandler.OnSubscribe"/> with the QoS and the options the client asked for; a granted QoS above what the
     /// client asked for that filter, or above <see cref="MqttWireServerOptions.MaxQoS"/>, is lowered to the lower of
     /// the two. One SUBACK answers, with one code per filter and the reason string of the host's first refusal. The
     /// codes are collected on the stack up to <see cref="MaxStackReasonCodes"/>, and in a rented buffer above that,
@@ -214,7 +214,8 @@ public sealed partial class MqttWireConnection
     /// without the host; otherwise the host's answer, with a grant lowered to the lowest of what the host granted,
     /// what the client asked for that filter and <see cref="MqttWireServerOptions.MaxQoS"/>: a SUBACK never grants
     /// more than the SUBSCRIBE asked for (MQTT 5, 3.9.3), whatever the host answers. The filter is handed over as a
-    /// string, which the interface asks for.
+    /// string, which the interface asks for, and the filter's options as the client sent them: the server does
+    /// nothing with No Local, Retain As Published and Retain Handling itself.
     /// </summary>
     /// <param name="subscribe">
     /// The decoded SUBSCRIBE, a view of the read buffer.
@@ -251,11 +252,13 @@ public sealed partial class MqttWireConnection
                 continue;
             }
 
+            // The codec refused a QoS and a Retain Handling of 3 as it decoded the packet, so this never throws.
+            MqttSubscribeOptions options = new(subscription.MaximumQoS, subscription.NoLocal,
+                subscription.RetainAsPublished, (MqttRetainHandling)subscription.RetainHandling);
             MqttSubscribeResult result;
             try
             {
-                result = _server.Handler.OnSubscribe(this, Encoding.UTF8.GetString(subscription.TopicFilter),
-                    subscription.MaximumQoS);
+                result = _server.Handler.OnSubscribe(this, Encoding.UTF8.GetString(subscription.TopicFilter), options);
             }
             catch (Exception exception)
             {

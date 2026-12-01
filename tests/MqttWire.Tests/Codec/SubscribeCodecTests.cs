@@ -476,7 +476,8 @@ public sealed class SubscribeCodecTests
                     QualityOfServiceLevel = MqttQualityOfServiceLevel.ExactlyOnce,
                     NoLocal = true,
                     RetainAsPublished = true,
-                    RetainHandling = MqttRetainHandling.DoNotSendOnSubscribe,
+                    // MQTTnet's enum of that name, not MqttWire's, which this namespace would otherwise find first.
+                    RetainHandling = MQTTnet.Protocol.MqttRetainHandling.DoNotSendOnSubscribe,
                 },
             ],
         });

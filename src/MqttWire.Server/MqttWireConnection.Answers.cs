@@ -349,7 +349,8 @@ public sealed partial class MqttWireConnection
     /// The delivery, which <see cref="TakeDelivery"/> found small enough to send. Its topic was validated when the
     /// host created it (<see cref="MqttTopic.Create(string)"/>) and is the topic's own array, so the codec is told
     /// not to scan it again (<see cref="PublishFields.IsTopicValidated"/>): the size and the encoding of a delivery
-    /// cost the same whatever the topic's length, apart from the copy of the topic itself.
+    /// cost the same whatever the topic's length, apart from the copy of the topic itself. Its retain flag is
+    /// written as the host gave it.
     /// </param>
     /// <param name="packetIdentifier">
     /// The packet identifier its exchange record took, at QoS 1 and 2; 0 at QoS 0. DUP is never set: nothing is sent
@@ -372,6 +373,7 @@ public sealed partial class MqttWireConnection
         {
             Topic = delivery.Topic.Utf8,
             QoS = delivery.QoS,
+            Retain = delivery.Retain,
             PacketIdentifier = packetIdentifier,
             IsTopicValidated = true,
         };

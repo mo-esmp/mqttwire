@@ -20,7 +20,7 @@ public sealed partial class MqttWireConnection
 {
     /// <summary>
     /// How many packets a caller writes on its own thread, while the writes complete at once, before it hands the
-    /// send path to the thread pool, so that a host's <see cref="TrySend"/>, or the read loop, never writes for ever
+    /// send path to the thread pool, so that a host's <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, or the read loop, never writes for ever
     /// for the callers that keep adding behind it. The pieces of one PUBLISH count as one packet.
     /// </summary>
     private const int InlineWrites = 16;
@@ -79,20 +79,23 @@ public sealed partial class MqttWireConnection
     /// <param name="qos">
     /// The QoS to deliver with, already lowered to <see cref="MqttWireServerOptions.MaxQoS"/>.
     /// </param>
+    /// <param name="retain">
+    /// The retain flag the PUBLISH is written with.
+    /// </param>
     /// <returns>
     /// <see cref="MqttSendResult.Taken"/> when the message was written or waits; otherwise why it was not taken. A
     /// message that was not taken is held nowhere. A fault inside MqttWire while the message is decided on or encoded
     /// (an object pool or the buffer pool throws, <see cref="FaultSendPath"/>) is not thrown: it ends the connection,
     /// and the result is <see cref="MqttSendResult.NotOpen"/>.
     /// </returns>
-    private MqttSendResult TakeDelivery(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos)
+    private MqttSendResult TakeDelivery(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain)
     {
         MqttWireServerOptions options = _server.Options;
         int payloadLength = payload.Length;
         bool tooLarge = IsTooLargeToSend(topic.Utf8.Length, payloadLength, qos, options.MaxOutgoingBytes,
             _clientMaxPacketSize);
         long now = qos == MqttQoS.AtMostOnce ? 0 : _server.Time.GetTimestamp();
-        PendingDelivery delivery = new(topic, payload, qos);
+        PendingDelivery delivery = new(topic, payload, qos, retain);
         MqttSendResult result;
         bool write;
         ushort packetIdentifier;

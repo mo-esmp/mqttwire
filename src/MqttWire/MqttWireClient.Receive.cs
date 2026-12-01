@@ -102,7 +102,7 @@ public sealed partial class MqttWireClient
             return true;
         }
 
-        MqttPublish message = new(publish.Topic, publish.Payload, publish.QoS, publish.Retain);
+        MqttPublish message = new(publish.Topic, publish.Payload, publish.QoS, publish.Retain, publish.Properties);
         try
         {
             handler(in message);

@@ -134,14 +134,14 @@ internal sealed class ServerConnections
         /// <param name="topicFilter">
         /// The filter.
         /// </param>
-        /// <param name="requested">
-        /// The QoS asked for.
+        /// <param name="options">
+        /// What the client asked for the filter.
         /// </param>
         /// <returns>
         /// <see cref="MqttSubscribeResult.NotAuthorized"/>.
         /// </returns>
-        public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
-            MqttSubscribeResult.NotAuthorized;
+        public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+            MqttSubscribeOptions options) => MqttSubscribeResult.NotAuthorized;
 
         /// <summary>
         /// Does nothing.

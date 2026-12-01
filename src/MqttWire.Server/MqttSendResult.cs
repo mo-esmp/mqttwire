@@ -1,7 +1,7 @@
 ﻿namespace MqttWire.Server;
 
 /// <summary>
-/// What became of a message handed to <see cref="MqttWireConnection.TrySend"/>.
+/// What became of a message handed to <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>.
 /// </summary>
 public enum MqttSendResult
 {

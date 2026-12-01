@@ -40,6 +40,110 @@ public sealed class SendTests
     }
 
     /// <summary>
+    /// Proves that a message sent with the retain flag is written as a PUBLISH whose first byte has bit 0 set, at
+    /// each QoS, and is otherwise the packet of a message sent without it.
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS to send at.
+    /// </param>
+    /// <param name="expected">
+    /// The packet the client is written.
+    /// </param>
+    [Theory]
+    [InlineData(MqttQoS.AtMostOnce, "31 08 00 03 61 2F 62 00 68 69")]
+    [InlineData(MqttQoS.AtLeastOnce, "33 0A 00 03 61 2F 62 00 01 00 68 69")]
+    [InlineData(MqttQoS.ExactlyOnce, "35 0A 00 03 61 2F 62 00 01 00 68 69")]
+    public void TrySend_WithRetain_SetsTheRetainFlag(MqttQoS qos, string expected)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), qos, retain: true);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(Hex.Parse(expected));
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with the retain flag off is the packet the overload without the flag writes.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithRetainOff_WritesWhatTheOverloadWithoutItWrites()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce, retain: false);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(ServerPackets.Delivery("hi"u8));
+    }
+
+    /// <summary>
+    /// Proves that the retain flag stays with its own message while it waits behind a write: of the messages that
+    /// wait, only the one sent with the flag is written with it.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithRetainWhileAWriteIsHeld_KeepsTheFlagWithItsMessage()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        byte[] retained = ServerPackets.Delivery("m3"u8);
+        retained[0] |= 0x01;
+
+        // Act
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce);
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce, retain: false);
+        server.TrySend(ServerHarness.Topic, "m3"u8.ToArray(), MqttQoS.AtMostOnce, retain: true);
+        server.TrySend(ServerHarness.Topic, "m4"u8.ToArray(), MqttQoS.AtMostOnce);
+        connection.CompleteHeldWrites();
+
+        // Assert
+        connection.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.Delivery("m1"u8), .. ServerPackets.Delivery("m2"u8), .. retained,
+            .. ServerPackets.Delivery("m4"u8),
+        ]);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message too large to be copied whole, whose payload is written from the host's memory, carries
+    /// the retain flag in its header as a small one does.
+    /// </summary>
+    [Fact]
+    public void TrySend_LargePayloadWithRetain_SetsTheRetainFlag()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        byte[] payload = new byte[20_000];
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, payload, MqttQoS.AtMostOnce, retain: true);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        byte[] written = connection.TakeWritten();
+        written[0].ShouldBe((byte)0x31);
+        written.Length.ShouldBeGreaterThan(payload.Length);
+    }
+
+    /// <summary>
     /// Proves that <c>TrySend</c> returns at once while a write is held by the link, that what it took waits, and
     /// that it is written in the order of the calls once the link takes the write.
     /// </summary>

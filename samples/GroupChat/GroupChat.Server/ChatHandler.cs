@@ -75,22 +75,23 @@ internal sealed class ChatHandler(ILogger<ChatHandler> logger) : IMqttWireHandle
     /// <param name="topicFilter">
     /// The filter the client asked for.
     /// </param>
-    /// <param name="requested">
-    /// The QoS the client asked for. The server lowers a grant above its own highest QoS, and lowers the QoS of
-    /// every delivery the same way, so the router can remember what was asked.
+    /// <param name="options">
+    /// What the client asked for the filter. The server lowers a grant above its own highest QoS, and lowers the
+    /// QoS of every delivery the same way, so the router can remember the QoS that was asked.
     /// </param>
     /// <returns>
     /// The grant, or <see cref="MqttSubscribeResult.NotAuthorized"/> for a filter that is not a group's topic.
     /// </returns>
-    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested)
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+        MqttSubscribeOptions options)
     {
-        if (!IsGroupTopic(topicFilter) || !_groups.Subscribe(connection, topicFilter, requested))
+        if (!IsGroupTopic(topicFilter) || !_groups.Subscribe(connection, topicFilter, options.QoS))
         {
             return MqttSubscribeResult.NotAuthorized;
         }
 
         logger.LogInformation("{Name} joined {Group}.", GetName(connection), topicFilter);
-        return MqttSubscribeResult.Granted(requested);
+        return MqttSubscribeResult.Granted(options.QoS);
     }
 
     /// <summary>
