@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+﻿using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Reflection;
 using MqttWire.Tests.Link;
@@ -67,6 +67,37 @@ public sealed class ClientAllocationTests
         AssertNothingAllocated(after - before);
         messages.ShouldBe(2 * Iterations);
         link.TakeWritten().ShouldBeEmpty();
+        harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves receiving a PUBLISH with a Message Expiry Interval and reading the interval in <c>OnMessage</c>
+    /// allocates nothing in an optimized build: the interval is read from the packet's bytes when it is asked for.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Receive_PublishWithAMessageExpiryInterval_AllocatesNothing()
+    {
+        // Arrange
+        double seconds = 0;
+        ClientHarness harness = await ConnectAsync((in message) =>
+            seconds += message.MessageExpiryInterval?.TotalSeconds ?? 0);
+        MemoryLink link = harness.Link;
+
+        // Topic "a/b", the Message Expiry Interval of 5 seconds, payload "hi".
+        byte[] packet = [0x30, 0x0D, 0x00, 0x03, 0x61, 0x2F, 0x62, 0x05, 0x02, 0x00, 0x00, 0x00, 0x05, 0x68, 0x69];
+        DeliverEach(link, packet);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, packet);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        seconds.ShouldBe(2 * Iterations * 5);
         harness.Client.IsConnected.ShouldBeTrue();
     }
 
