@@ -9,7 +9,7 @@ namespace MqttWire.Server.Internal;
 /// <remarks>
 /// As with <see cref="RouteMember"/>, an entry is filled once, <see cref="Slot"/> first and <see cref="Route"/> last
 /// with a volatile write, emptied by clearing <see cref="Route"/> alone, and never filled again. A reader with no
-/// lock reads only <see cref="Route"/>.
+/// lock reads only <see cref="Route"/>, with a volatile read.
 /// </remarks>
 [StructLayout(LayoutKind.Auto)]
 internal struct RouteEntry

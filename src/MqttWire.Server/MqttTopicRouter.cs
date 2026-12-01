@@ -172,9 +172,11 @@ public sealed partial class MqttTopicRouter
             return false;
         }
 
-        foreach (ref readonly RouteEntry entry in routes.Entries.AsSpan())
+        // A volatile read, as the entry's route is written: an entry appended in place by another thread is seen
+        // as soon as it is there, on every processor.
+        foreach (ref RouteEntry entry in routes.Entries.AsSpan())
         {
-            if (ReferenceEquals(entry.Route, route))
+            if (ReferenceEquals(Volatile.Read(ref entry.Route), route))
             {
                 return true;
             }

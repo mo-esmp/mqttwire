@@ -127,6 +127,15 @@ of the snapshot table are the string of the 16-character topic; the further 56 o
 the second string; and the locked table's further 40 are the second encoding of the topic, an
 array of 16 bytes.
 
+**After the review.** `IsSubscribed` now reads each entry of the connection with a volatile
+read, as the entry is written (the commit after ef22771). The publish behind the check, with
+one subscriber, was measured once more, between 09:50 and 09:55, with the filter
+`*RouterBenchmarks.Router_CheckAndPublish *RouterBenchmarks.Router_Publish`: 54.91 ns
+(standard deviation 0.22) on .NET 10 and 53.99 ns (0.20) on .NET 11, against 54.94 and 55.95,
+and 54.52 and 54.22, before; the publish without the check measured 48.59 and 49.15 ns in the
+same run. The publisher of the benchmark holds one subscription, so this is one such read; a
+connection with many subscriptions makes one for each, which was not measured.
+
 **Ten subscribers**
 
 | Run | Method | Runtime | Mean | Error | StdDev | Allocated |
