@@ -12,7 +12,8 @@ behaves as before for a host that does not use the router.
 
 Status: written on 2026-12-01 with the change itself. The owner chose the shape, exact topics
 only, and no retained messages that day (section 6); the rest is for the owner to check in the
-pull request.
+pull request. Amended in the pull request's review, the same day: section 11 lists what
+changed.
 
 ## 1. Intent
 
@@ -187,11 +188,20 @@ public void OnClosed(MqttWireConnection connection, MqttCloseReason reason) => _
   and `Remove` take the same lock, and a connection moves to Closing before its `OnClosed` and
   never back. So whichever of a `Subscribe` and the host's `Remove` takes the lock second finds
   the other's work, and a host that subscribes from another thread just as a connection ends
-  leaves nothing behind. A host may subscribe a connection of its own accord from `OnAdmit` on;
-  a connection that `OnAdmit` then refuses gets no `OnClosed`, so that host removes it itself.
+  leaves nothing behind.
+- **A host that subscribes inside `OnAdmit` does so only once it has decided to accept.** A host
+  may subscribe a connection of its own accord from `OnAdmit` on. But `OnClosed` is called only
+  for a connection that `OnAdmit` accepted: when the handler subscribes and then refuses, or
+  throws, nothing removes that connection, and the router keeps it and sends to it for as long
+  as the router lives. So the handler subscribes as the last thing before it returns the
+  acceptance, or calls `Remove` itself on the path that refuses or throws. The same is in the
+  remarks of the class and of `Subscribe`.
 - **A publish that runs while a subscription changes may or may not see the change.** A
   connection can get a message that was published just as it unsubscribed, and can miss one
   published just as it subscribed. A connection that stays subscribed gets every message once.
+- **No connection gets one publish twice,** also when it unsubscribes and subscribes again while
+  that publish is being sent: the subscription it makes then is not part of that fan-out
+  ("Inside", below).
 - **A subscriber that cannot take a message does not stop the others.** One that has fallen too
   far behind, or for which the message is too large, is closed by `TrySend` (design 6.6), and
   the fan-out goes on.
@@ -204,10 +214,14 @@ public void OnClosed(MqttWireConnection connection, MqttCloseReason reason) => _
 
 **Threads and locks**
 
-- `Publish`, `IsSubscribed` and `CountSubscribers` take no lock.
+- `Publish`, `IsSubscribed` and `CountSubscribers` take no lock of the router's.
 - `Subscribe`, `Unsubscribe` and `Remove` take one lock of the router, for a few field updates
   and, now and then, the copy of one array. It is never held across `TrySend` or any code of
   the host's.
+- **What the router removes is the contention of the table, and no other.** `TrySend` takes the
+  lock of its connection's own send path for a moment (design 6.6). Two publishes with a
+  recipient in common therefore still take turns at that connection, as any two sends to one
+  connection do, whatever table found it. Publishes whose recipients differ do not meet.
 - So the router adds nothing to the lock-order rule of design 6.2: it takes no lock of the
   server and calls no host code.
 
@@ -225,21 +239,35 @@ public void OnClosed(MqttWireConnection connection, MqttCloseReason reason) => _
   slot in it. So removing a subscription, or a whole connection, searches no topic's
   subscribers.
 - **How an array changes**, which is what makes reading it without a lock safe:
-  - a new slot is written behind the last one used: its other fields first, and the reference a
-    reader looks for last, with a volatile write. A reader that finds the reference finds the
-    rest;
-  - a slot is emptied by clearing that reference, and is never filled again. So a reader never
+  - a new slot is written behind the last one used, and only then made visible, with a volatile
+    write: in a topic's array by counting it (below), in a connection's array by the reference
+    a reader looks for, written last. A reader that sees the slot sees all of it;
+  - a slot is emptied by clearing its reference, and is never filled again. So a reader never
     pairs one subscriber's connection with another's QoS;
   - when the array is full, or at most a quarter of it is still in use (for arrays of 8 slots
     and more), what is left is copied to a new array of twice its number, which then replaces
     the old one. The slot numbers the two sides keep of each other are corrected in the same
     step, under the lock. A reader that holds the old array goes on over it;
   - subscribing again replaces the QoS in place: one byte.
-- **The first array of each has one slot**, so a topic with one subscriber and a connection with
-  one subscription, an inbox, hold no spare slot.
+- **A publish walks a fixed part of a topic's array.** The first slot of a topic's array is a
+  header that holds no subscriber: it holds the number of slots filled so far in that array. A
+  publish reads the array and then that number, once, and walks only that many slots. The
+  number is in the array, not in a field beside it, so that it is always the number of the
+  array the reader holds. A slot filled after the publish began lies behind what it walks, or
+  in a newer array, so the publish does not see it. This is what keeps a connection that leaves
+  and subscribes again during a fan-out from getting the message twice: its old slot may have
+  been sent to already, and its new one is not walked. No set of the recipients of one publish
+  is kept for it. `IsSubscribed` walks a connection's whole array instead: it stops at the first
+  entry of the route, so an entry added meanwhile changes nothing but the answer to a question
+  that was asked just as it changed.
+- **The first array of each has room for one**, so a topic with one subscriber and a connection
+  with one subscription, an inbox, hold no spare slot; a topic's array has its header beside it.
 - **A filter is encoded on the stack** when it is at most 85 characters, and into a rented
-  buffer otherwise. Subscribing to a topic that already has a route makes no array for the
-  topic.
+  buffer otherwise: of three bytes for each character, but never of more than 65,526 bytes, the
+  longest topic that is kept, so that the largest buffer comes from the pool's 64 KiB arrays and
+  not, for a filter of 65,526 characters, from its 256 KiB ones. A filter that would encode to
+  more does not fit and is not a topic the router keeps. Subscribing to a topic that already has
+  a route makes no array for the topic.
 - `MqttTopic` gains two internal members for this: `TryEncode`, which says without throwing
   what `Create(string)` says with an exception, and `CopyValidated`.
 
@@ -250,12 +278,14 @@ public void OnClosed(MqttWireConnection connection, MqttCloseReason reason) => _
 - **For a connection that subscribed to nothing:** nothing in the router.
 - **Memory for a subscription**, measured over 2,000 connections
   ([the report](../bench/2026-12-topic-router.md)): 163 to 192 bytes for a connection's one
-  subscription to a topic many share, and 342 to 401 bytes for a connection's one subscription
+  subscription to a topic many share, and 358 to 416 bytes for a connection's one subscription
   to a topic of its own, the topic's entry included. Every further subscription of a connection
   and every further subscriber of a topic is one 16-byte entry and one 16-byte slot, in arrays
   that are at most twice, and after many removals four times, what is in use.
 - **Time for a publish:** one hash of the topic's bytes, one lookup, and a walk over the
-  topic's slots. The report has the figures against the two tables it replaces.
+  topic's filled slots. The report has the figures against the two tables it replaces: less
+  than either with one subscriber, and with a hundred possibly about 1 ns more for each
+  recipient than a table of immutable snapshots, which the runs point to and do not settle.
 - **A rebuild** of a topic's array looks up each subscriber's connection once. It happens when
   the number of subscribers has doubled or fallen to a quarter, so it is constant when averaged,
   but one `Subscribe` to a topic with very many subscribers can hold the router's lock for the
@@ -355,9 +385,37 @@ shared topic costs at most 256 bytes; one each to a topic of its own at most 512
 The tests that were there cover it too: `SharedTopicTests`, the interop tests and the MQTT.js
 tests run through `ExactTopicHandler`, which is now the router's.
 
+Added in the review:
+
+- three and four subscribers, of which the first leaves and subscribes again from inside the
+  write to the second, so between two sends of one publish: it gets the message once, `Publish`
+  returns the number of subscribers, and the next message reaches all. With three, the new
+  subscription takes an unused slot of the array being walked, and the test fails when the walk
+  covers the whole array; with four, a new array is made;
+- the stress test also reads what each connection got whose subscription came and went: the
+  sequence numbers from each publisher rise strictly, so none came twice. It fails, too, when
+  the walk covers the whole array. And a publisher that fails now still counts as done, so the
+  other threads end and the test reports what was thrown instead of a timeout.
+
 ## 10. Measurement
 
 [The report](../bench/2026-12-topic-router.md): a publish to 1, 10 and 100 subscribers through
 the router and through the two tables it replaces, with and without the check that the
 publisher is subscribed; four threads publishing at once; and the memory of a subscription. On
 both runtimes.
+
+## 11. Changed in the review
+
+1. **`IsSubscribed` reads each entry with a volatile read** (794f558), as the entry is written.
+2. **A topic's array carries the number of its filled slots, and a publish walks only those**
+   (533e5c1). Before, a publish walked the whole array, unused slots included, and a connection
+   that left and subscribed again during a fan-out could be appended into a slot the publish
+   had not reached yet and get the message a second time. The owner found and reproduced it.
+3. **The buffer a filter is encoded into is capped at 65,526 bytes** (533e5c1). Before, a filter
+   of 65,526 characters asked the shared pool for 196,578 bytes and got one of its 256 KiB
+   arrays.
+4. **The documentation says which contention the router removes** (the table's, not that of a
+   connection's send path), and **what a host that subscribes inside `OnAdmit` must do** when it
+   then refuses or throws.
+5. **The benchmark's baseline for the sample's former handler makes one string of the topic,**
+   as the sample did, not two. The report has the figures of the corrected baseline.

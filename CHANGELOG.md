@@ -21,8 +21,9 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   ask it. It keeps exact topics only: a filter with `+` or `#` and a shared subscription are not
   added, and it stores no retained message. A publish copies the payload once for all
   recipients, sends to each at the lower of the message's QoS and the QoS granted, takes no lock
-  and makes no string for the topic. The server itself does not use it, so a host that does not
-  use it pays nothing, and a connection that subscribed to nothing costs it nothing
+  of the router's and makes no string for the topic. The server itself does not use it, so a
+  host that does not use it pays nothing, and a connection that subscribed to nothing costs it
+  nothing
   ([the design](docs/specs/2026-12-01-topic-router-design.md),
   [the measurement](docs/bench/2026-12-topic-router.md)).
 - The `GroupChat` sample routes with `MqttTopicRouter`; its own table is gone.

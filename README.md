@@ -219,15 +219,21 @@ public sealed class ChatHandler : IMqttWireHandler
   connections took the message. Pass `except: connection` to leave the publisher out. A second
   `Publish(MqttTopic, ReadOnlyMemory<byte>, MqttQoS)` sends a message of your own, and copies
   nothing.
-- **A publish takes no lock and makes no string.** It finds the subscribers by the topic's
-  bytes, so publishes on different connections never wait for each other, and a subscriber that
+- **Finding the subscribers takes no lock and makes no string.** A publish finds them by the
+  topic's bytes, so publishes never wait for each other at the table, and a subscriber that
   cannot take a message is closed by `TrySend` without stopping the others. `Subscribe`,
-  `Unsubscribe` and `Remove` take one lock for a moment. A publish that runs while a
-  subscription changes may or may not see the change.
-- **Call `Remove` from `OnClosed`.** Every member is safe to call from any thread.
+  `Unsubscribe` and `Remove` take one lock for a moment. That is the table's contention, and the
+  only one the router removes: every `TrySend` still takes the lock of its own connection's send
+  path for a moment, so two publishes with a recipient in common take turns at that connection.
+- **A publish that runs while a subscription changes may or may not see the change,** but no
+  connection gets one publish twice, also when it unsubscribes and subscribes again meanwhile.
+- **Call `Remove` from `OnClosed`.** The router keeps a subscriber, and sends to it, until then.
+  `OnClosed` is called only for a connection `OnAdmit` accepted: if you subscribe a connection
+  inside `OnAdmit`, do it only once you have decided to accept, and call `Remove` yourself when
+  you refuse or throw after subscribing. Every member is safe to call from any thread.
 - **It costs nothing when it is not used:** the server does not know it, and a connection that
   subscribed to nothing is not in it. A connection's one subscription to a topic others share
-  takes 165 to 190 bytes, and one to a topic of its own 345 to 400
+  takes 165 to 190 bytes, and one to a topic of its own 360 to 415
   ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-topic-router.md)).
 
 ### Sample: a group chat
