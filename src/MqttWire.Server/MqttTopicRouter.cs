@@ -21,16 +21,30 @@ namespace MqttWire.Server;
 /// <para>
 /// Every member may be called from any thread. <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>,
 /// <see cref="Publish(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, MqttWireConnection?)"/>, <see cref="IsSubscribed"/>
-/// and <see cref="CountSubscribers"/> take no lock, so publishes never wait for each other or for a subscription
-/// that is changing, and <see cref="MqttWireConnection.TrySend"/> is never called under a lock.
-/// <see cref="Subscribe"/>, <see cref="Unsubscribe"/> and <see cref="Remove"/> take one lock, for a few field
-/// updates. A publish that runs while a subscription changes may or may not see the change: a connection can get a
-/// message that was published just as it unsubscribed, and can miss one published just as it subscribed.
+/// and <see cref="CountSubscribers"/> take no lock of the router's: finding a topic's subscribers never waits for
+/// another publish or for a subscription that is changing, and <see cref="MqttWireConnection.TrySend"/> is never
+/// called under a lock of the router's. <see cref="Subscribe"/>, <see cref="Unsubscribe"/> and
+/// <see cref="Remove"/> take one lock, for a few field updates.
+/// </para>
+/// <para>
+/// That is the table's contention, and the only one the router removes. Every
+/// <see cref="MqttWireConnection.TrySend"/> takes the lock of its connection's own send path for a moment, so two
+/// publishes that have a recipient in common still take turns at that connection, as any two sends to one
+/// connection do. Publishes whose recipients differ do not meet at all.
+/// </para>
+/// <para>
+/// A publish that runs while a subscription changes may or may not see the change: a connection can get a message
+/// that was published just as it unsubscribed, and can miss one published just as it subscribed. No connection
+/// gets one publish twice, also when it unsubscribes and subscribes again while that publish is being sent.
 /// </para>
 /// <para>
 /// A connection that has no subscription costs the router nothing. The router keeps a subscribed connection alive
 /// until <see cref="Remove"/> is called for it, so a host that calls <see cref="Subscribe"/> calls
-/// <see cref="Remove"/> from its <see cref="IMqttWireHandler.OnClosed"/>.
+/// <see cref="Remove"/> from its <see cref="IMqttWireHandler.OnClosed"/>. The server calls
+/// <see cref="IMqttWireHandler.OnClosed"/> only for a connection that <see cref="IMqttWireHandler.OnAdmit"/>
+/// accepted: a host that subscribes a connection inside <see cref="IMqttWireHandler.OnAdmit"/> does so only once it
+/// has decided to accept, and calls <see cref="Remove"/> itself when it refuses or throws after subscribing, since
+/// nothing else will remove that connection.
 /// </para>
 /// </remarks>
 public sealed partial class MqttTopicRouter
@@ -228,9 +242,11 @@ public sealed partial class MqttTopicRouter
     {
         MqttTopic topic = route.Topic;
         int taken = 0;
-        // The array as it is now. A member that joins or leaves meanwhile changes this array in place or a newer
-        // one; either way every slot read here is a whole member or none.
-        foreach (ref RouteMember member in route.Members.AsSpan())
+        // The members as they are now. One that joins meanwhile takes a slot behind these or a slot of a newer
+        // array, and is not sent this message, also when it is a connection that left a slot of these a moment
+        // ago: nobody gets one publish twice. One that leaves meanwhile has its slot cleared, here or in a newer
+        // array; either way every slot read here is a whole member or none.
+        foreach (ref RouteMember member in route.Members)
         {
             MqttWireConnection? connection = Volatile.Read(ref member.Connection);
             if (connection is null || ReferenceEquals(connection, except))

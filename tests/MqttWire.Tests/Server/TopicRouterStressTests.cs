@@ -51,8 +51,9 @@ public sealed class TopicRouterStressTests
 
     /// <summary>
     /// Proves that a publish with no lock reaches every connection that is subscribed throughout exactly once, in
-    /// each publisher's order, while two threads keep changing who else is subscribed; and that, when the threads
-    /// have stopped, the table holds exactly the subscriptions each of them left.
+    /// each publisher's order, while two threads keep changing who else is subscribed; that a connection whose
+    /// subscription comes and goes meanwhile gets no message twice; and that, when the threads have stopped, the
+    /// table holds exactly the subscriptions each of them left.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -77,12 +78,15 @@ public sealed class TopicRouterStressTests
         }
 
         MqttWireConnection[][] churned = new MqttWireConnection[Churners][];
+        List<TestConnection> churnedLinks = [];
         for (int c = 0; c < Churners; c++)
         {
             churned[c] = new MqttWireConnection[ConnectionsPerChurner];
             for (int i = 0; i < ConnectionsPerChurner; i++)
             {
-                churned[c][i] = harness.Connect($"churn{c}-{i}").Connection.ShouldNotBeNull();
+                TestConnection link = harness.Connect($"churn{c}-{i}");
+                churnedLinks.Add(link);
+                churned[c][i] = link.Connection.ShouldNotBeNull();
             }
         }
 
@@ -98,17 +102,24 @@ public sealed class TopicRouterStressTests
             int publisher = p;
             threads.Add(new Thread(() => Guard(failures, () =>
             {
-                Gate.Wait(ref ready, Publishers + Churners);
-                for (int sequence = 0; sequence < MessagesPerPublisher; sequence++)
+                try
                 {
-                    // A payload of its own for every message: the router references what it is given.
-                    byte[] payload = new byte[PayloadLength];
-                    BinaryPrimitives.WriteInt32BigEndian(payload, publisher);
-                    BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(4), sequence);
-                    Interlocked.Add(ref taken, router.Publish(ServerHarness.Topic, payload, MqttQoS.AtMostOnce));
+                    Gate.Wait(ref ready, Publishers + Churners);
+                    for (int sequence = 0; sequence < MessagesPerPublisher; sequence++)
+                    {
+                        // A payload of its own for every message: the router references what it is given.
+                        byte[] payload = new byte[PayloadLength];
+                        BinaryPrimitives.WriteInt32BigEndian(payload, publisher);
+                        BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(4), sequence);
+                        Interlocked.Add(ref taken, router.Publish(ServerHarness.Topic, payload, MqttQoS.AtMostOnce));
+                    }
                 }
-
-                Interlocked.Increment(ref publishersDone);
+                finally
+                {
+                    // Also when a publish threw: the threads that change subscriptions run until every publisher
+                    // is done, and must end for the test to report what was thrown.
+                    Interlocked.Increment(ref publishersDone);
+                }
             })));
         }
 
@@ -146,6 +157,21 @@ public sealed class TopicRouterStressTests
             }
 
             subscriber.Run.IsCompleted.ShouldBeFalse();
+        }
+
+        // A connection that left and joined again got some of the messages, and none of them twice: what it got
+        // from each publisher rises strictly.
+        foreach (TestConnection link in churnedLinks)
+        {
+            await link.WhenSendPathIdleAsync();
+            List<int>[] sequences = ReadSequences(link.TakeWritten());
+            for (int p = 0; p < Publishers; p++)
+            {
+                for (int i = 1; i < sequences[p].Count; i++)
+                {
+                    sequences[p][i].ShouldBeGreaterThan(sequences[p][i - 1], $"publisher {p}");
+                }
+            }
         }
 
         int left = StableSubscribers;

@@ -463,6 +463,67 @@ public sealed class TopicRouterTests
     }
 
     /// <summary>
+    /// Proves that a subscriber that leaves and joins again while a message is being sent to the topic's
+    /// subscribers gets that message once: the subscription it makes during the fan-out is not part of it. The
+    /// second subscriber's link does the leaving and joining for the first when it is written to, so it happens
+    /// between two sends of the one publish. With three subscribers the new subscription takes an unused slot of
+    /// the array the publish is walking; with four the array is full and a new one is made.
+    /// </summary>
+    /// <param name="subscribers">
+    /// The number of subscribers.
+    /// </param>
+    [Theory]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void Publish_SubscriberLeavesAndJoinsAgainDuringTheFanOut_GetsTheMessageOnce(int subscribers)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        List<(TestConnection Link, MqttWireConnection Connection)> all = [];
+        for (int i = 0; i < subscribers; i++)
+        {
+            all.Add(Open(harness, $"c{i}"));
+            router.Subscribe(all[i].Connection, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        }
+
+        MqttWireConnection first = all[0].Connection;
+        bool left = false;
+        bool joinedAgain = false;
+        all[1].Link.Link.Writing = _ =>
+        {
+            if (!left)
+            {
+                left = router.Unsubscribe(first, Topic);
+                joinedAgain = router.Subscribe(first, Topic, MqttQoS.AtMostOnce);
+            }
+        };
+        byte[] delivery = ServerPackets.Delivery(s_hi);
+
+        // Act
+        int taken = router.Publish(Publish(MqttQoS.AtMostOnce));
+        byte[][] written = [.. all.Select(static subscriber => subscriber.Link.TakeWritten())];
+        int takenNext = router.Publish(Publish(MqttQoS.AtMostOnce));
+
+        // Assert
+        left.ShouldBeTrue();
+        joinedAgain.ShouldBeTrue();
+        taken.ShouldBe(subscribers);
+        for (int i = 0; i < subscribers; i++)
+        {
+            written[i].ShouldBe(delivery, $"subscriber {i}");
+        }
+
+        // The subscription made during the fan-out counts from the next message on.
+        router.CountSubscribers("a/b"u8).ShouldBe(subscribers);
+        takenNext.ShouldBe(subscribers);
+        foreach ((TestConnection link, _) in all)
+        {
+            link.TakeWritten().ShouldBe(delivery);
+        }
+    }
+
+    /// <summary>
     /// Proves that a topic's subscribers stay right while their array grows and shrinks: 200 connections subscribe,
     /// all get a message; 190 of them leave, from the middle outwards, and only the 10 that are left get the next
     /// one; and when 50 come back, the 60 subscribers each get one copy.

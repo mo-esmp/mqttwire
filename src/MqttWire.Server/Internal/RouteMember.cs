@@ -7,10 +7,17 @@ namespace MqttWire.Server.Internal;
 /// held. A mutable struct changed in place, 16 bytes.
 /// </summary>
 /// <remarks>
-/// A slot is filled once: <see cref="QoS"/> and <see cref="EntryIndex"/> are written first and
-/// <see cref="Connection"/> last, with a volatile write, so a reader that finds a connection finds its QoS. A slot is
-/// emptied by clearing <see cref="Connection"/> alone and is never filled again; the members that are left move to
-/// a new array instead. So no reader ever pairs one member's connection with another member's QoS.
+/// <para>
+/// A slot is filled once, and only then counted in its array's header, with a volatile write: a reader walks the
+/// slots the header counts, so every slot it reads is whole. A slot is emptied by clearing <see cref="Connection"/>
+/// alone and is never filled again; the members that are left move to a new array instead. So no reader ever
+/// pairs one member's connection with another member's QoS.
+/// </para>
+/// <para>
+/// The first slot of an array is its header and holds no member: its <see cref="Connection"/> stays
+/// <see langword="null"/>, and its <see cref="EntryIndex"/> is the number of member slots filled in that array
+/// (<see cref="TopicRoute"/>).
+/// </para>
 /// </remarks>
 [StructLayout(LayoutKind.Auto)]
 internal struct RouteMember
@@ -22,9 +29,10 @@ internal struct RouteMember
     public MqttWireConnection? Connection;
 
     /// <summary>
-    /// Where the connection's own <see cref="ConnectionRoutes"/> keeps its entry for this topic, so that the entry
-    /// is found without a search when the member moves to a new array. Read and written only under the router's
-    /// lock.
+    /// In a member's slot: where the connection's own <see cref="ConnectionRoutes"/> keeps its entry for this
+    /// topic, so that the entry is found without a search when the member moves to a new array; read and written
+    /// only under the router's lock. In the header: the number of member slots filled in the array, which a publish
+    /// reads with no lock.
     /// </summary>
     public int EntryIndex;
 

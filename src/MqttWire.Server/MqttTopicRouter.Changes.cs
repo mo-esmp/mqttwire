@@ -20,6 +20,15 @@ public sealed partial class MqttTopicRouter
     /// <see cref="IMqttWireHandler.OnSubscribe"/>, after the host's own check; a host may also call it of its own
     /// accord, from <see cref="IMqttWireHandler.OnAdmit"/> on.
     /// </summary>
+    /// <remarks>
+    /// The subscription stays until <see cref="Unsubscribe"/> or <see cref="Remove"/> takes it away, and the host
+    /// calls <see cref="Remove"/> from <see cref="IMqttWireHandler.OnClosed"/>. A connection that
+    /// <see cref="IMqttWireHandler.OnAdmit"/> does not accept gets no <see cref="IMqttWireHandler.OnClosed"/>. So a
+    /// host that calls this inside <see cref="IMqttWireHandler.OnAdmit"/> calls it only after it has decided to
+    /// accept, as the last thing before it returns the acceptance; and when it refuses the connection, or throws,
+    /// after it has subscribed, it calls <see cref="Remove"/> on that path itself. Otherwise the router keeps the
+    /// connection and its subscriptions, and goes on sending to it, for as long as the router lives.
+    /// </remarks>
     /// <param name="connection">
     /// The subscribing connection.
     /// </param>
@@ -60,8 +69,7 @@ public sealed partial class MqttTopicRouter
             return false;
         }
 
-        int capacity = topicFilter.Length * MaxUtf8BytesPerChar;
-        byte[]? rented = capacity > TopicChecks.StackTopicBytes ? ArrayPool<byte>.Shared.Rent(capacity) : null;
+        byte[]? rented = RentForFilter(topicFilter);
         try
         {
             Span<byte> utf8 = rented is null ? stackalloc byte[TopicChecks.StackTopicBytes] : rented;
@@ -101,8 +109,7 @@ public sealed partial class MqttTopicRouter
             return false;
         }
 
-        int capacity = topicFilter.Length * MaxUtf8BytesPerChar;
-        byte[]? rented = capacity > TopicChecks.StackTopicBytes ? ArrayPool<byte>.Shared.Rent(capacity) : null;
+        byte[]? rented = RentForFilter(topicFilter);
         try
         {
             Span<byte> utf8 = rented is null ? stackalloc byte[TopicChecks.StackTopicBytes] : rented;
@@ -158,6 +165,25 @@ public sealed partial class MqttTopicRouter
     }
 
     /// <summary>
+    /// Rents the buffer a filter is encoded into when it may not fit the one on the stack.
+    /// </summary>
+    /// <param name="topicFilter">
+    /// The filter, of at most <see cref="ServerLimits.MaxTopicBytes"/> characters.
+    /// </param>
+    /// <returns>
+    /// <see langword="null"/> when three bytes for each character fit <see cref="TopicChecks.StackTopicBytes"/>.
+    /// Otherwise a buffer from the shared pool, which the caller returns: of three bytes for each character, but
+    /// never of more than <see cref="ServerLimits.MaxTopicBytes"/>, the longest topic that is kept. A filter that
+    /// would encode to more does not fit and is refused by the encoding. So the largest buffer asked for is one
+    /// of the pool's 64 KiB, not one of 256 KiB for a filter of 65,526 characters.
+    /// </returns>
+    private static byte[]? RentForFilter(string topicFilter)
+    {
+        int capacity = Math.Min(topicFilter.Length * MaxUtf8BytesPerChar, ServerLimits.MaxTopicBytes);
+        return capacity > TopicChecks.StackTopicBytes ? ArrayPool<byte>.Shared.Rent(capacity) : null;
+    }
+
+    /// <summary>
     /// Encodes a filter and tells whether it is an exact topic the router can keep: a topic a message can be sent
     /// to, and not a shared subscription, whose filter a publish would never match as a topic.
     /// </summary>
@@ -165,7 +191,9 @@ public sealed partial class MqttTopicRouter
     /// The filter.
     /// </param>
     /// <param name="destination">
-    /// Where the UTF-8 bytes are written: at least three bytes for each character of the filter.
+    /// Where the UTF-8 bytes are written: three bytes for each character of the filter, or
+    /// <see cref="ServerLimits.MaxTopicBytes"/> when that is less; a filter that does not fit is not a topic the
+    /// router keeps.
     /// </param>
     /// <param name="written">
     /// The number of bytes written; meaningless when the result is <see langword="false"/>.

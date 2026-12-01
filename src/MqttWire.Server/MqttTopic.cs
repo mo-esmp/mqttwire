@@ -51,7 +51,8 @@ public readonly struct MqttTopic
     /// The topic name.
     /// </param>
     /// <param name="destination">
-    /// Where the UTF-8 bytes are written: at least three bytes for each character of <paramref name="topic"/>.
+    /// Where the UTF-8 bytes are written: three bytes for each character of <paramref name="topic"/>, or 65,526
+    /// bytes when that is less.
     /// </param>
     /// <param name="written">
     /// The number of bytes written; meaningless when the result is <see langword="false"/>.

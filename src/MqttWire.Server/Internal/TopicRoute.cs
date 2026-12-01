@@ -9,6 +9,7 @@ namespace MqttWire.Server.Internal;
 /// subscriber.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Every method that changes the route is called under the router's lock; <see cref="Members"/> and
 /// <see cref="Live"/> may be read from any thread. The array is only ever appended to and tombstoned in place: a new
 /// member takes the next unused slot, and a member that leaves has its slot cleared. When the array is full, or when
@@ -16,6 +17,15 @@ namespace MqttWire.Server.Internal;
 /// (<see cref="Rebuild"/>), which then replaces the old one. So adding and removing a member cost a constant amount
 /// of work and memory when averaged over many, whatever the number of subscribers, and a publish that is walking
 /// the old array goes on over what it holds.
+/// </para>
+/// <para>
+/// The first slot of every array is its header: it holds no member, and its <see cref="RouteMember.EntryIndex"/>
+/// is the number of member slots filled so far in that array. The count is in the array, and not beside it in a
+/// field of the route, so that a reader gets the two together: an array and the count of another array would let
+/// it walk slots that are filled later. A publish reads the count once and walks only that many slots, so a
+/// connection that leaves and subscribes again while the publish runs, and so takes a slot behind the count or a
+/// slot of a new array, is not sent the same message a second time.
+/// </para>
 /// </remarks>
 /// <param name="topic">
 /// The topic, which every delivery of the route is sent with.
@@ -23,21 +33,21 @@ namespace MqttWire.Server.Internal;
 internal sealed class TopicRoute(MqttTopic topic)
 {
     /// <summary>
-    /// The smallest array that is ever replaced by a smaller one: below it there is nothing worth giving back.
+    /// The index of the header in every array; the member slots follow it.
     /// </summary>
-    private const int SmallestArrayToShrink = 8;
+    private const int Header = 0;
 
     /// <summary>
-    /// The members and the slots of those that left. Replaced as a whole by <see cref="Rebuild"/>, with a volatile
-    /// write; a slot is written in place.
+    /// The smallest number of member slots that is ever replaced by a smaller one: below it there is nothing worth
+    /// giving back.
     /// </summary>
-    private RouteMember[] _members = new RouteMember[1];
+    private const int SmallestCapacityToShrink = 8;
 
     /// <summary>
-    /// The number of slots that were ever filled in <see cref="_members"/>, tombstones included: the next member
-    /// takes the slot at this index.
+    /// The header, then the members and the slots of those that left. Replaced as a whole by
+    /// <see cref="Rebuild"/>, with a volatile write; a slot is written in place.
     /// </summary>
-    private int _used;
+    private RouteMember[] _slots = new RouteMember[Header + 2];
 
     /// <summary>
     /// The number of members.
@@ -50,12 +60,21 @@ internal sealed class TopicRoute(MqttTopic topic)
     public MqttTopic Topic { get; } = topic;
 
     /// <summary>
-    /// Gets the array as it is now, for a reader with no lock: every slot of it may be read, and a slot whose
-    /// <see cref="RouteMember.Connection"/> is <see langword="null"/> holds no member. The array may be replaced
-    /// right after it is read; what the reader holds stays valid and is then no longer changed, except that a
-    /// member that leaves is still cleared from the newest array only.
+    /// Gets the member slots filled so far, for a reader with no lock: every slot of the span may be read, and a
+    /// slot whose <see cref="RouteMember.Connection"/> is <see langword="null"/> holds no member. The span never
+    /// grows: a member added after it was taken is not in it. A member that leaves meanwhile is cleared from it
+    /// only while its array is still the route's.
     /// </summary>
-    public RouteMember[] Members => Volatile.Read(ref _members);
+    public Span<RouteMember> Members
+    {
+        get
+        {
+            RouteMember[] slots = Volatile.Read(ref _slots);
+
+            // The count is this array's own, written after the slot it counts: every slot below it is whole.
+            return slots.AsSpan(Header + 1, Volatile.Read(ref slots[Header].EntryIndex));
+        }
+    }
 
     /// <summary>
     /// Gets the number of members; it may be read with no lock, and may change right after.
@@ -63,10 +82,10 @@ internal sealed class TopicRoute(MqttTopic topic)
     public int Live => Volatile.Read(ref _live);
 
     /// <summary>
-    /// Gets a value indicating whether every slot was used, so that <see cref="Rebuild"/> must run before
+    /// Gets a value indicating whether every member slot was used, so that <see cref="Rebuild"/> must run before
     /// <see cref="Add"/>.
     /// </summary>
-    public bool IsFull => _used == _members.Length;
+    public bool IsFull => _slots[Header].EntryIndex == _slots.Length - 1;
 
     /// <summary>
     /// Adds a member in the next unused slot. The caller has made room (<see cref="IsFull"/>) and knows that the
@@ -82,18 +101,21 @@ internal sealed class TopicRoute(MqttTopic topic)
     /// The QoS granted.
     /// </param>
     /// <returns>
-    /// The slot the member took.
+    /// The slot the member took: its index in the array, which is at least 1.
     /// </returns>
     public int Add(MqttWireConnection connection, int entryIndex, MqttQoS qos)
     {
         Debug.Assert(!IsFull, "The caller makes room before it adds a member.");
-        int slot = _used;
-        ref RouteMember member = ref _members[slot];
+        RouteMember[] slots = _slots;
+        int slot = slots[Header].EntryIndex + 1;
+        ref RouteMember member = ref slots[slot];
         member.EntryIndex = entryIndex;
         member.QoS = qos;
-        // Last, and volatile: a publish that finds the connection finds its QoS.
-        Volatile.Write(ref member.Connection, connection);
-        _used = slot + 1;
+        member.Connection = connection;
+
+        // Last, and volatile: a publish that counts the slot finds it whole, and one that read the count before
+        // does not walk it.
+        Volatile.Write(ref slots[Header].EntryIndex, slot);
         Volatile.Write(ref _live, _live + 1);
         return slot;
     }
@@ -107,7 +129,7 @@ internal sealed class TopicRoute(MqttTopic topic)
     /// <param name="qos">
     /// The QoS granted now.
     /// </param>
-    public void SetQoS(int slot, MqttQoS qos) => _members[slot].QoS = qos;
+    public void SetQoS(int slot, MqttQoS qos) => _slots[slot].QoS = qos;
 
     /// <summary>
     /// Notes that a member's connection now keeps its entry for this route at another index.
@@ -118,11 +140,15 @@ internal sealed class TopicRoute(MqttTopic topic)
     /// <param name="entryIndex">
     /// The new index of the entry.
     /// </param>
-    public void SetEntryIndex(int slot, int entryIndex) => _members[slot].EntryIndex = entryIndex;
+    public void SetEntryIndex(int slot, int entryIndex)
+    {
+        Debug.Assert(slot != Header, "The header is not a member.");
+        _slots[slot].EntryIndex = entryIndex;
+    }
 
     /// <summary>
-    /// Removes a member by clearing its slot, and replaces the array by a smaller one when at most a quarter of it
-    /// still holds members.
+    /// Removes a member by clearing its slot, and replaces the array by a smaller one when at most a quarter of its
+    /// member slots still hold members.
     /// </summary>
     /// <param name="slot">
     /// The member's slot.
@@ -135,8 +161,8 @@ internal sealed class TopicRoute(MqttTopic topic)
     /// </returns>
     public bool RemoveAt(int slot, ConcurrentDictionary<MqttWireConnection, ConnectionRoutes> connections)
     {
-        Debug.Assert(_members[slot].Connection is not null, "The slot holds a member.");
-        Volatile.Write(ref _members[slot].Connection, value: null);
+        Debug.Assert(slot != Header && _slots[slot].Connection is not null, "The slot holds a member.");
+        Volatile.Write(ref _slots[slot].Connection, value: null);
         int live = _live - 1;
         Volatile.Write(ref _live, live);
         if (live == 0)
@@ -144,7 +170,8 @@ internal sealed class TopicRoute(MqttTopic topic)
             return true;
         }
 
-        if (_members.Length >= SmallestArrayToShrink && live * 4 <= _members.Length)
+        int capacity = _slots.Length - 1;
+        if (capacity >= SmallestCapacityToShrink && live * 4 <= capacity)
         {
             Rebuild(connections);
         }
@@ -153,18 +180,19 @@ internal sealed class TopicRoute(MqttTopic topic)
     }
 
     /// <summary>
-    /// Moves the members to a new array of twice their number, without the tombstones, and makes it the route's
-    /// array. Each member's connection is told the member's new slot.
+    /// Moves the members to a new array with room for twice their number, without the tombstones, and makes it the
+    /// route's array. Each member's connection is told the member's new slot.
     /// </summary>
     /// <param name="connections">
     /// The router's table of connections: every member's connection is in it.
     /// </param>
     public void Rebuild(ConcurrentDictionary<MqttWireConnection, ConnectionRoutes> connections)
     {
-        RouteMember[] current = _members;
-        RouteMember[] fresh = new RouteMember[Math.Max(1, _live * 2)];
-        int next = 0;
-        for (int i = 0; i < _used; i++)
+        RouteMember[] current = _slots;
+        RouteMember[] fresh = new RouteMember[Header + 1 + Math.Max(1, _live * 2)];
+        int used = current[Header].EntryIndex;
+        int next = Header;
+        for (int i = Header + 1; i <= used; i++)
         {
             MqttWireConnection? connection = current[i].Connection;
             if (connection is null)
@@ -172,16 +200,17 @@ internal sealed class TopicRoute(MqttTopic topic)
                 continue;
             }
 
+            next++;
             fresh[next] = current[i];
             bool found = connections.TryGetValue(connection, out ConnectionRoutes? routes);
             Debug.Assert(found, "A member's connection is in the router's table.");
             routes?.SetSlot(current[i].EntryIndex, next);
-            next++;
         }
 
         Debug.Assert(next == _live, "The members that were moved are the live ones.");
-        _used = next;
-        // The new array is complete before a reader can find it.
-        Volatile.Write(ref _members, fresh);
+        fresh[Header].EntryIndex = next;
+
+        // The new array is complete, its count included, before a reader can find it.
+        Volatile.Write(ref _slots, fresh);
     }
 }

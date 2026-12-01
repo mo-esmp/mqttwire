@@ -126,8 +126,9 @@ public class RouterBenchmarks
         _router.Publish(new MqttPublish(s_topic, _payload, MqttQoS.AtMostOnce, retain: false));
 
     /// <summary>
-    /// The sample's former handler with its check that the publisher has joined the group: a string for the topic,
-    /// looked up in the publisher's own set, and then the publish above with a second string.
+    /// The sample's former handler with its check that the publisher has joined the group: one string for the
+    /// topic, looked up in the publisher's own set and then in the table, as the sample's <c>OnPublish</c> did at
+    /// 8d3eb56.
     /// </summary>
     /// <returns>
     /// The number of connections that took the message.
@@ -136,7 +137,8 @@ public class RouterBenchmarks
     public int SnapshotTable_CheckAndPublish()
     {
         MqttPublish publish = new(s_topic, _payload, MqttQoS.AtMostOnce, retain: false);
-        return _snapshots.IsMember(_publisher, publish.GetTopic()) ? _snapshots.Publish(publish) : 0;
+        string topic = publish.GetTopic();
+        return _snapshots.IsMember(_publisher, topic) ? _snapshots.Publish(topic, publish) : 0;
     }
 
     /// <summary>
@@ -326,7 +328,8 @@ public class RouterBenchmarks
             _joined.TryGetValue(connection, out HashSet<string>? topics) && topics.Contains(topic);
 
         /// <summary>
-        /// Sends a message to the members of its topic, as the sample's <c>OnPublish</c> did.
+        /// Sends a message to the members of its topic, as the sample's <c>OnPublish</c> did: with the one string
+        /// it made of the topic.
         /// </summary>
         /// <param name="publish">
         /// The message.
@@ -334,9 +337,23 @@ public class RouterBenchmarks
         /// <returns>
         /// The number of connections that took the message.
         /// </returns>
-        public int Publish(in MqttPublish publish)
+        public int Publish(in MqttPublish publish) => Publish(publish.GetTopic(), publish);
+
+        /// <summary>
+        /// Sends a message to the members of its topic, which the caller has already made a string of.
+        /// </summary>
+        /// <param name="topic">
+        /// The message's topic, as the string the sample's <c>OnPublish</c> made once and used for both of its
+        /// lookups.
+        /// </param>
+        /// <param name="publish">
+        /// The message.
+        /// </param>
+        /// <returns>
+        /// The number of connections that took the message.
+        /// </returns>
+        public int Publish(string topic, in MqttPublish publish)
         {
-            string topic = publish.GetTopic();
             Group? found;
             lock (_gate)
             {
