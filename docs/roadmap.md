@@ -1,6 +1,6 @@
 # Roadmap
 
-Last updated: 2026-11-28
+Last updated: 2026-12-01
 
 Which release delivers what, for GrainWire and for MqttWire, the MQTT library it will run on.
 It records decisions that have been made; it has no dates, and the version numbers after the
@@ -12,7 +12,7 @@ first preview are proposals. The designs behind it:
 Both designs were approved by the owner on 2026-11-19. Of the work below, GrainWire 0.1.0-preview.1
 exists, and steps 0 to 4 of the order of work are done: MqttWire is finished for its first
 preview, and `MqttWire` and `MqttWire.Server` are on nuget.org since 2026-11-26; the latest is
-0.1.0-preview.3, published on 2026-11-28. Step 5, the first of GrainWire's, is next. On
+0.1.0-preview.4, published on 2026-11-30. Step 5, the first of GrainWire's, is next. On
 2026-11-21 the owner decided that MqttWire is finished first, and GrainWire moves to it afterwards.
 
 ## MqttWire
@@ -24,7 +24,9 @@ MqttWire lives in this repository; its design moved here from GrainWire on 2026-
 | **0.1.0-preview.1** (tagged `v0.1.0-preview.1` on 2026-11-25; never published on nuget.org; [what changed](../CHANGELOG.md#010-preview1-2026-11-23)) | The codec (internal). The client: one connection per instance, any QoS. The opt-in reconnecting client. The connection server, driven by the host through a six-method handler and a state slot per connection. QoS 0, 1 and 2 inside a connection, in both directions. The two outgoing limits, the deadlines, and a bounded shutdown. Shared topics through the host, with the `GroupChat` sample. Interop tests with MQTTnet and MQTT.js. The benchmark, and the document that lists the part of MQTT 5 that is implemented. .NET 10 only. |
 | **0.1.0-preview.2** (published on nuget.org on 2026-11-26, by CI from the tag `v0.1.0-preview.2` through Trusted Publishing; [what changed](../CHANGELOG.md#010-preview2-2026-11-26)) | The first release on nuget.org: everything in 0.1.0-preview.1, and a client that writes the acknowledgements it owes together in one WebSocket message (#12) and whose sends no longer hold up its reading or allocate while they wait for another write (#13). |
 | **0.1.0-preview.3** (published on nuget.org on 2026-11-28, by CI from the tag `v0.1.0-preview.3`; [what changed](../CHANGELOG.md#010-preview3-2026-11-28)) | Everything in 0.1.0-preview.2, with both packages built for .NET 11 as well as .NET 10: each carries a `net10.0` and a `net11.0` assembly from the same source (#47). A package icon (#32). |
-| **Later, each needing its own design** | A routing helper: a topic table and fan-out on top of the handler (#36). Retained messages, through the host or that helper (#37). The properties of a PUBLISH, passed to the host and the client (#38). Metrics (#39). Limits across connections (#40). |
+| **0.1.0-preview.4** (published on nuget.org on 2026-11-30, by CI from the tag `v0.1.0-preview.4`; [what changed](../CHANGELOG.md#010-preview4-2026-11-30)) | Everything in 0.1.0-preview.3, and `TryPublish`, a publish that keeps nothing for its acknowledgement (#53). `DisposeAsync` no longer completes before the task of the `ConnectAsync` it ends (#55). |
+| **0.1.0-preview.5** (not released yet; [what changed](../CHANGELOG.md#010-preview5)) | Everything in 0.1.0-preview.4, and `MqttTopicRouter`: an optional table of exact topics and the fan-out on top of the handler, which a host calls after its own checks (#36, [its design](specs/2026-12-01-topic-router-design.md)). |
+| **Later, each needing its own design** | Retained messages, through the host or the router (#37). The properties of a PUBLISH, passed to the host and the client (#38). Metrics (#39). Limits across connections (#40). Wildcards in the router, if a host comes to need them. |
 | **Only if a measurement asks for it** | Own WebSocket framing, if what Kestrel and .NET's WebSocket cost per connection turns out to be most of the total (#41). |
 | **After Unity 7** | A .NET Standard 2.1 build of the client (#42). |
 | **1.0** | The public API is frozen. Not before GrainWire has run on MqttWire and the memory target is met. |

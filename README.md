@@ -47,8 +47,9 @@ top of what a bare ASP.NET Core WebSocket costs, which is about 10,800 bytes on 
 
 What it does not do:
 
-- **No routing between clients.** No subscription table, no wildcard matching, no fan-out. Your
-  handler can do all of that on top.
+- **No routing between clients in the server.** It keeps no subscription table, matches no
+  wildcard and does no fan-out. Your handler does that on top, by itself or with
+  `MqttTopicRouter`, an optional table for exact topics ([below](#routing-between-clients)).
 - **No sessions that survive a reconnect.** Nothing is stored for a client that is away, and
   nothing is sent a second time. QoS 1 and 2 are complete exchanges inside one connection.
 - No retained messages (the retain flag is passed to your handler), no Will messages, topic
@@ -123,8 +124,8 @@ public sealed class EchoHandler : IMqttWireHandler
   closes its connection with reason code `0x83`.
 - The result types fail closed: only `Accept`, `Accepted` and `Granted` accept, and `default` is
   a refusal with `0x87` (not authorized).
-- MqttWire keeps no record of subscriptions: remembering them, and sending at no higher QoS than
-  you granted, is the handler's.
+- The server keeps no record of subscriptions: remembering them, and sending at no higher QoS
+  than you granted, is the handler's, or the router's when the handler uses one.
 - `TrySend` returns at once, whatever the network does: `Taken`, `NotOpen`, `TooLarge` or
   `Evicted`. It keeps the topic and the payload you give it and does not copy them when it takes
   the message, so one payload can be handed to any number of connections; do not change it
@@ -171,13 +172,71 @@ An invalid option throws `OptionsValidationException` when the server is first r
 start.
 The deadlines and the other bounds are fixed.
 
+### Routing between clients
+
+A host that wants clients to talk to each other needs a table of who is subscribed to which
+topic. `MqttTopicRouter` is that table, with the sending: create one, and call it from your
+handler after your own checks.
+
+```csharp
+public sealed class ChatHandler : IMqttWireHandler
+{
+    private readonly MqttTopicRouter _router = new();
+
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
+        MayJoin(connection, topicFilter) && _router.Subscribe(connection, topicFilter, requested)
+            ? MqttSubscribeResult.Granted(requested)
+            : MqttSubscribeResult.NotAuthorized;
+
+    public void OnUnsubscribe(MqttWireConnection connection, string topicFilter) =>
+        _router.Unsubscribe(connection, topicFilter);
+
+    public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
+    {
+        if (!_router.IsSubscribed(connection, publish.Topic))   // only a member may send to its group
+        {
+            return MqttPublishResult.Refuse(MqttReasonCode.NotAuthorized);
+        }
+
+        _router.Publish(publish);   // to every subscriber of the topic, the publisher included
+        return MqttPublishResult.Accepted;
+    }
+
+    public void OnClosed(MqttWireConnection connection, MqttCloseReason reason) =>
+        _router.Remove(connection);   // always: the router keeps a subscriber until it is removed
+
+    // OnConnectAsync, OnAdmit and MayJoin are yours, as above.
+}
+```
+
+- **Exact topics only.** `Subscribe` returns `false`, and adds nothing, for a filter with the
+  wildcard `+` or `#`, for a shared subscription (`$share/...`) and for a topic no message can
+  be sent to; your handler refuses it in the SUBACK. It also returns `false` for a connection
+  that is closing or has ended. It stores no retained message.
+- **`Publish` does the two things a handler most easily gets wrong.** It copies the payload
+  once, for all recipients, and only when the topic has a subscriber; and it sends to each at the
+  lower of the message's QoS and the QoS you passed to `Subscribe`. It returns how many
+  connections took the message. Pass `except: connection` to leave the publisher out. A second
+  `Publish(MqttTopic, ReadOnlyMemory<byte>, MqttQoS)` sends a message of your own, and copies
+  nothing.
+- **A publish takes no lock and makes no string.** It finds the subscribers by the topic's
+  bytes, so publishes on different connections never wait for each other, and a subscriber that
+  cannot take a message is closed by `TrySend` without stopping the others. `Subscribe`,
+  `Unsubscribe` and `Remove` take one lock for a moment. A publish that runs while a
+  subscription changes may or may not see the change.
+- **Call `Remove` from `OnClosed`.** Every member is safe to call from any thread.
+- **It costs nothing when it is not used:** the server does not know it, and a connection that
+  subscribed to nothing is not in it. A connection's one subscription to a topic others share
+  takes about 165 bytes, and one to a topic of its own about 345
+  ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-topic-router.md)).
+
 ### Sample: a group chat
 
 [`samples/GroupChat`](https://github.com/mo-esmp/mqttwire/tree/main/samples/GroupChat) is a chat with a topic per group and every member
 subscribed: an ASP.NET Core server whose handler is all of the chat's logic, and a Blazor
 WebAssembly client on the reconnecting client. It shows how a host puts many connections on one
-topic: one copy of a payload goes to every member, each at no higher QoS than it was granted,
-and a member that stops reading is disconnected without delaying the others.
+topic with `MqttTopicRouter`: one copy of a payload goes to every member, each at no higher QoS
+than it was granted, and a member that stops reading is disconnected without delaying the others.
 
 ```
 dotnet run --project samples/GroupChat/GroupChat.Server -f net11.0

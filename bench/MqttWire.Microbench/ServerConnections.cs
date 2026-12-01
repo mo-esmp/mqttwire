@@ -1,0 +1,346 @@
+﻿using System.Buffers;
+using System.Net.WebSockets;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging.Abstractions;
+using MqttWire.Link;
+using MqttWire.Server;
+
+namespace MqttWire.Microbench;
+
+/// <summary>
+/// A started MqttWire server with connected connections that take every write at once and throw the bytes away, for
+/// the benchmarks of what a host does with a message: sending to them costs what the server's send path costs and
+/// nothing of a network. The server's clock never moves, so no deadline passes however long a run takes.
+/// </summary>
+internal sealed class ServerConnections
+{
+    /// <summary>
+    /// The handler of the server, which keeps every connection it admitted.
+    /// </summary>
+    private readonly AcceptAll _handler = new();
+
+    /// <summary>
+    /// The server.
+    /// </summary>
+    private readonly MqttWireServer _server;
+
+    /// <summary>
+    /// The links of the connections, kept so that <see cref="Close"/> can end them.
+    /// </summary>
+    private readonly List<DiscardingLink> _links = [];
+
+    /// <summary>
+    /// Creates and starts the server.
+    /// </summary>
+    public ServerConnections()
+    {
+        _server = new MqttWireServer(_handler, new MqttWireServerOptions(), NullLogger<MqttWireServer>.Instance,
+            new FrozenTimeProvider(), ArrayPool<byte>.Shared);
+        _server.Start();
+    }
+
+    /// <summary>
+    /// Connects a client and returns the server's connection for it.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id, in ASCII and unique among the connections.
+    /// </param>
+    /// <returns>
+    /// The connection, open.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server did not admit the connection before the call returned.
+    /// </exception>
+    public MqttWireConnection Connect(string clientId)
+    {
+        // An MQTT 5 CONNECT with a clean start, no keep-alive and no properties.
+        byte[] connect =
+        [
+            0x10, (byte)(13 + clientId.Length), 0x00, 0x04, (byte)'M', (byte)'Q', (byte)'T', (byte)'T', 0x05, 0x02,
+            0x00, 0x00, 0x00, 0x00, (byte)clientId.Length, .. System.Text.Encoding.ASCII.GetBytes(clientId),
+        ];
+        DiscardingLink link = new(connect);
+        _links.Add(link);
+        int admitted = _handler.Admitted.Count;
+
+        // The link completes every read and write at once, so the connection is admitted before this returns.
+        _ = _server.RunConnectionAsync(new DefaultHttpContext(), link);
+        return _handler.Admitted.Count == admitted + 1
+            ? _handler.Admitted[admitted]
+            : throw new InvalidOperationException($"The server did not admit the connection {clientId}.");
+    }
+
+    /// <summary>
+    /// Ends every connection by aborting its link.
+    /// </summary>
+    public void Close()
+    {
+        foreach (DiscardingLink link in _links)
+        {
+            link.Abort();
+        }
+    }
+
+    /// <summary>
+    /// A handler that lets every client in, keeps the connections, and is never asked anything else: the benchmarks
+    /// call the tables themselves.
+    /// </summary>
+    private sealed class AcceptAll : IMqttWireHandler
+    {
+        /// <summary>
+        /// Gets the connections that were admitted, in order.
+        /// </summary>
+        public List<MqttWireConnection> Admitted { get; } = [];
+
+        /// <summary>
+        /// Accepts every client.
+        /// </summary>
+        /// <param name="request">
+        /// The CONNECT; not used.
+        /// </param>
+        /// <param name="cancellationToken">
+        /// Not used: the answer is immediate.
+        /// </param>
+        /// <returns>
+        /// The acceptance, completed.
+        /// </returns>
+        public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(MqttConnectResult.Accept());
+
+        /// <summary>
+        /// Lets the connection in and keeps it.
+        /// </summary>
+        /// <param name="connection">
+        /// The new connection.
+        /// </param>
+        /// <param name="replaces">
+        /// The connection that has the client id now; always <see langword="null"/> here.
+        /// </param>
+        /// <returns>
+        /// <see cref="MqttAdmitResult.Accepted"/>.
+        /// </returns>
+        public MqttAdmitResult OnAdmit(MqttWireConnection connection, MqttWireConnection? replaces)
+        {
+            Admitted.Add(connection);
+            return MqttAdmitResult.Accepted;
+        }
+
+        /// <summary>
+        /// Refuses: no connection of a benchmark subscribes through the server.
+        /// </summary>
+        /// <param name="connection">
+        /// The subscribing connection.
+        /// </param>
+        /// <param name="topicFilter">
+        /// The filter.
+        /// </param>
+        /// <param name="requested">
+        /// The QoS asked for.
+        /// </param>
+        /// <returns>
+        /// <see cref="MqttSubscribeResult.NotAuthorized"/>.
+        /// </returns>
+        public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
+            MqttSubscribeResult.NotAuthorized;
+
+        /// <summary>
+        /// Does nothing.
+        /// </summary>
+        /// <param name="connection">
+        /// The connection that unsubscribed.
+        /// </param>
+        /// <param name="topicFilter">
+        /// The filter.
+        /// </param>
+        public void OnUnsubscribe(MqttWireConnection connection, string topicFilter)
+        {
+        }
+
+        /// <summary>
+        /// Accepts and does nothing: no connection of a benchmark publishes through the server.
+        /// </summary>
+        /// <param name="connection">
+        /// The publishing connection.
+        /// </param>
+        /// <param name="publish">
+        /// The message.
+        /// </param>
+        /// <returns>
+        /// <see cref="MqttPublishResult.Accepted"/>.
+        /// </returns>
+        public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish) =>
+            MqttPublishResult.Accepted;
+
+        /// <summary>
+        /// Does nothing.
+        /// </summary>
+        /// <param name="connection">
+        /// The connection that ended.
+        /// </param>
+        /// <param name="reason">
+        /// Why it ended.
+        /// </param>
+        public void OnClosed(MqttWireConnection connection, MqttCloseReason reason)
+        {
+        }
+    }
+
+    /// <summary>
+    /// A link that hands the server one CONNECT, then has nothing more to read until it is aborted, and takes every
+    /// write at once without keeping it.
+    /// </summary>
+    /// <param name="connect">
+    /// The CONNECT the server reads first.
+    /// </param>
+    private sealed class DiscardingLink(byte[] connect) : IMqttLink
+    {
+        /// <summary>
+        /// Completes, cancelled, when the link is aborted: what a read waits on once the CONNECT was read.
+        /// </summary>
+        private readonly TaskCompletionSource _aborted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>
+        /// The CONNECT, until the server has read it.
+        /// </summary>
+        private byte[]? _connect = connect;
+
+        /// <summary>
+        /// Completes at once while the CONNECT waits to be read, and after that only when the link is aborted.
+        /// </summary>
+        /// <param name="cancellationToken">
+        /// Not used.
+        /// </param>
+        /// <returns>
+        /// A completed task, or one that ends cancelled with the abort.
+        /// </returns>
+        public ValueTask WaitForDataAsync(CancellationToken cancellationToken) =>
+            Volatile.Read(ref _connect) is null ? new ValueTask(_aborted.Task) : default;
+
+        /// <summary>
+        /// Hands over the CONNECT, once.
+        /// </summary>
+        /// <param name="buffer">
+        /// Where the bytes are copied; the server's first read buffer holds a CONNECT of this size.
+        /// </param>
+        /// <param name="cancellationToken">
+        /// Not used.
+        /// </param>
+        /// <returns>
+        /// The length of the CONNECT; 0, the end of the stream, for a read after it.
+        /// </returns>
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            byte[]? bytes = Interlocked.Exchange(ref _connect, value: null);
+            if (bytes is null)
+            {
+                return new ValueTask<int>(0);
+            }
+
+            bytes.CopyTo(buffer);
+            return new ValueTask<int>(bytes.Length);
+        }
+
+        /// <summary>
+        /// Takes the packet at once and throws it away.
+        /// </summary>
+        /// <param name="packet">
+        /// The bytes the server writes.
+        /// </param>
+        /// <param name="cancellationToken">
+        /// Not used.
+        /// </param>
+        /// <returns>
+        /// A completed task.
+        /// </returns>
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> packet, CancellationToken cancellationToken) => default;
+
+        /// <summary>
+        /// Does nothing: there is no peer to close with.
+        /// </summary>
+        /// <param name="status">
+        /// The close status.
+        /// </param>
+        /// <param name="cancellationToken">
+        /// Not used.
+        /// </param>
+        /// <returns>
+        /// A completed task.
+        /// </returns>
+        public ValueTask CloseAsync(WebSocketCloseStatus status, CancellationToken cancellationToken) => default;
+
+        /// <summary>
+        /// Ends the read that waits, so the server's run of the connection ends.
+        /// </summary>
+        public void Abort() => _aborted.TrySetCanceled();
+    }
+
+    /// <summary>
+    /// A clock that stands still and whose timers never fire: the server's sweep never runs and no deadline passes.
+    /// </summary>
+    private sealed class FrozenTimeProvider : TimeProvider
+    {
+        /// <summary>
+        /// Gets the one moment the clock shows.
+        /// </summary>
+        /// <returns>
+        /// 1, always: not 0, which the server reads as "not set".
+        /// </returns>
+        public override long GetTimestamp() => 1;
+
+        /// <summary>
+        /// Creates a timer that never fires.
+        /// </summary>
+        /// <param name="callback">
+        /// The callback, never called.
+        /// </param>
+        /// <param name="state">
+        /// The callback's state.
+        /// </param>
+        /// <param name="dueTime">
+        /// When the timer would first fire.
+        /// </param>
+        /// <param name="period">
+        /// How often it would fire after that.
+        /// </param>
+        /// <returns>
+        /// The timer.
+        /// </returns>
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            new NeverTimer();
+
+        /// <summary>
+        /// A timer that never fires.
+        /// </summary>
+        private sealed class NeverTimer : ITimer
+        {
+            /// <summary>
+            /// Changes nothing.
+            /// </summary>
+            /// <param name="dueTime">
+            /// When the timer would first fire.
+            /// </param>
+            /// <param name="period">
+            /// How often it would fire after that.
+            /// </param>
+            /// <returns>
+            /// <see langword="true"/>.
+            /// </returns>
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+
+            /// <summary>
+            /// Does nothing: the timer holds nothing.
+            /// </summary>
+            public void Dispose()
+            {
+            }
+
+            /// <summary>
+            /// Does nothing: the timer holds nothing.
+            /// </summary>
+            /// <returns>
+            /// A completed task.
+            /// </returns>
+            public ValueTask DisposeAsync() => default;
+        }
+    }
+}

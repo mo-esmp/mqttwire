@@ -37,6 +37,48 @@ public readonly struct MqttTopic
     internal bool IsDefault => _utf8 is null;
 
     /// <summary>
+    /// Gets the array the topic keeps, which is never changed; <see langword="null"/> for the default value. A
+    /// <see cref="MqttTopicRouter"/> uses it as the key of its table, so that the key and the topic are one array.
+    /// </summary>
+    internal byte[]? Array => _utf8;
+
+    /// <summary>
+    /// Encodes a string as UTF-8 and tells whether it is a topic a message can be sent to, without throwing: what
+    /// <see cref="Create(string)"/> accepts, this accepts, and what that refuses with an exception, this refuses with
+    /// <see langword="false"/>. For text that comes from a client, such as the filter of a SUBSCRIBE.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="destination">
+    /// Where the UTF-8 bytes are written: at least three bytes for each character of <paramref name="topic"/>.
+    /// </param>
+    /// <param name="written">
+    /// The number of bytes written; meaningless when the result is <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the topic is empty, holds <c>+</c>, <c>#</c> or U+0000, has an unpaired
+    /// surrogate, or is over 65,526 UTF-8 bytes; also when <paramref name="destination"/> is too small.
+    /// </returns>
+    internal static bool TryEncode(ReadOnlySpan<char> topic, Span<byte> destination, out int written) =>
+        System.Text.Unicode.Utf8.FromUtf16(source: topic, destination: destination, charsRead: out _,
+            bytesWritten: out written, replaceInvalidSequences: false) == OperationStatus.Done
+        && written <= ServerLimits.MaxTopicBytes
+        && Topics.IsValidName(utf8: destination[..written]);
+
+    /// <summary>
+    /// Creates a topic from UTF-8 bytes that the caller has checked with <see cref="TryEncode"/>; the bytes are
+    /// copied.
+    /// </summary>
+    /// <param name="utf8Topic">
+    /// The topic name as UTF-8, already validated.
+    /// </param>
+    /// <returns>
+    /// The topic.
+    /// </returns>
+    internal static MqttTopic CopyValidated(ReadOnlySpan<byte> utf8Topic) => new(utf8: utf8Topic.ToArray());
+
+    /// <summary>
     /// Creates a topic from a string.
     /// </summary>
     /// <param name="topic">

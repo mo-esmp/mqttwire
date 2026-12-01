@@ -67,6 +67,12 @@ public sealed class ServerAllocationTests
     private const int LargeDeliveryWrites = 5;
 
     /// <summary>
+    /// What an array of the two bytes of "hi" takes on the heap of a 64-bit runtime: 24 bytes for the object's header,
+    /// its type and its length, and the two bytes rounded up to eight.
+    /// </summary>
+    private const long PayloadCopyBytes = 32;
+
+    /// <summary>
     /// The payload of the messages the tests send, "hi".
     /// </summary>
     private static readonly byte[] s_hi = "hi"u8.ToArray();
@@ -500,6 +506,136 @@ public sealed class ServerAllocationTests
         AssertNothingAllocated(after - before);
         harness.Server.ConnectionCount.ShouldBe(Connections);
         harness.Handler.Admitted.ShouldAllBe(static connection => connection.GetCounts().DeliveryRecords == 1);
+    }
+
+    /// <summary>
+    /// Proves that a host that routes through an <see cref="MqttTopicRouter"/> allocates one thing for a client's
+    /// publish in an optimized build: the copy of the payload that its recipients share. Checking that the publisher
+    /// is subscribed, finding the topic's subscribers by the topic's bytes and sending to them allocate nothing: no
+    /// string for the topic, no encoded topic and no snapshot of the subscribers.
+    /// </summary>
+    [Fact]
+    public void RouterPublish_ClientMessageToItsSubscribers_AllocatesOnlyThePayloadCopy()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        TestConnection second = harness.Connect("c2");
+        router.Subscribe(server, "a/b", MqttQoS.AtMostOnce).ShouldBeTrue();
+        router.Subscribe(second.Connection.ShouldNotBeNull(), "a/b", MqttQoS.AtMostOnce).ShouldBeTrue();
+        int taken = 0;
+        harness.Handler.Publish = (publisher, in publish) =>
+        {
+            if (!router.IsSubscribed(publisher, publish.Topic))
+            {
+                return MqttPublishResult.Refuse(MqttReasonCode.NotAuthorized);
+            }
+
+            taken += router.Publish(publish);
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        link.TakeWritten();
+        second.Link.TakeWritten();
+        byte[] expected = Repeat(ClientPackets.PublishQoS0, Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        if (s_serverIsOptimized)
+        {
+            (after - before).ShouldBe(Iterations * PayloadCopyBytes);
+        }
+
+        taken.ShouldBe(2 * 2 * Iterations);
+        link.TakeWritten().ShouldBe(expected);
+        second.Link.TakeWritten().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that a client's publish to a topic nobody is subscribed to allocates nothing in an optimized build when
+    /// the host hands it to an <see cref="MqttTopicRouter"/>: the payload is copied only when there is a subscriber
+    /// to send it to.
+    /// </summary>
+    [Fact]
+    public void RouterPublish_ClientMessageNobodyIsSubscribedTo_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        router.Subscribe(server, "a/c", MqttQoS.AtMostOnce).ShouldBeTrue();
+        int taken = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            taken += router.Publish(publish);
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        DeliverEach(link, ClientPackets.PublishQoS0);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        taken.ShouldBe(0);
+        link.TakeWritten().ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// Proves that a message of the host's own, sent through an <see cref="MqttTopicRouter"/> to three subscribers,
+    /// allocates nothing in an optimized build: the payload is the host's memory, and the topic is the one the
+    /// router encoded when the topic got its first subscriber.
+    /// </summary>
+    [Fact]
+    public void RouterPublish_HostMessageToThreeSubscribers_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection first, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        TestConnection[] subscribers = [first, harness.Connect("c2"), harness.Connect("c3")];
+        foreach (TestConnection subscriber in subscribers)
+        {
+            router.Subscribe(subscriber.Connection.ShouldNotBeNull(), "a/b", MqttQoS.AtMostOnce).ShouldBeTrue();
+        }
+
+        int taken = 0;
+        for (int i = 0; i < Iterations; i++)
+        {
+            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+        }
+
+        foreach (TestConnection subscriber in subscribers)
+        {
+            subscriber.Link.TakeWritten();
+        }
+
+        byte[] expected = Repeat(ClientPackets.PublishQoS0, Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        taken.ShouldBe(2 * subscribers.Length * Iterations);
+        foreach (TestConnection subscriber in subscribers)
+        {
+            subscriber.Link.TakeWritten().ShouldBe(expected);
+        }
+
+        router.IsSubscribed(server, "a/b"u8).ShouldBeTrue();
     }
 
     /// <summary>
