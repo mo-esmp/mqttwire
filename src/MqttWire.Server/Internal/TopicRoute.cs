@@ -97,20 +97,21 @@ internal sealed class TopicRoute(MqttTopic topic)
     /// <param name="entryIndex">
     /// Where the connection's <see cref="ConnectionRoutes"/> will keep its entry for this route.
     /// </param>
-    /// <param name="qos">
-    /// The QoS granted.
+    /// <param name="options">
+    /// What the subscription keeps of its options: the QoS granted, No Local and Retain As Published
+    /// (<see cref="MqttSubscribeOptions.SubscriptionBits"/>).
     /// </param>
     /// <returns>
     /// The slot the member took: its index in the array, which is at least 1.
     /// </returns>
-    public int Add(MqttWireConnection connection, int entryIndex, MqttQoS qos)
+    public int Add(MqttWireConnection connection, int entryIndex, byte options)
     {
         Debug.Assert(!IsFull, "The caller makes room before it adds a member.");
         RouteMember[] slots = _slots;
         int slot = slots[Header].EntryIndex + 1;
         ref RouteMember member = ref slots[slot];
         member.EntryIndex = entryIndex;
-        member.QoS = qos;
+        member.Options = options;
         member.Connection = connection;
 
         // Last, and volatile: a publish that counts the slot finds it whole, and one that read the count before
@@ -121,15 +122,16 @@ internal sealed class TopicRoute(MqttTopic topic)
     }
 
     /// <summary>
-    /// Replaces the QoS of a member in place.
+    /// Replaces the options of a member in place: one byte, so a publish that reads it meanwhile sees the old
+    /// options or the new ones.
     /// </summary>
     /// <param name="slot">
     /// The member's slot.
     /// </param>
-    /// <param name="qos">
-    /// The QoS granted now.
+    /// <param name="options">
+    /// What the subscription keeps of its options now.
     /// </param>
-    public void SetQoS(int slot, MqttQoS qos) => _slots[slot].QoS = qos;
+    public void SetOptions(int slot, byte options) => _slots[slot].Options = options;
 
     /// <summary>
     /// Notes that a member's connection now keeps its entry for this route at another index.

@@ -1,57 +1,71 @@
 ﻿using System.Collections.Concurrent;
+using MqttWire.Codec;
 using MqttWire.Server.Internal;
 
 namespace MqttWire.Server;
 
 /// <summary>
-/// An optional table of who is subscribed to which topic, with the fan-out of a message to a topic's subscribers. A
-/// host creates one, calls it from its own <see cref="IMqttWireHandler"/> after its own checks, and so keeps only
-/// its authorization: <see cref="Subscribe"/> from <see cref="IMqttWireHandler.OnSubscribe"/>,
-/// <see cref="Unsubscribe"/> from <see cref="IMqttWireHandler.OnUnsubscribe"/>,
-/// <see cref="Publish(in MqttPublish, MqttWireConnection?)"/> from <see cref="IMqttWireHandler.OnPublish"/> and
-/// <see cref="Remove"/> from <see cref="IMqttWireHandler.OnClosed"/>. The server itself knows nothing of it: a host
-/// that does not use one pays nothing for it.
+/// An optional table of who is subscribed to which topic, with the fan-out of a message to a topic's subscribers
+/// and the retained message of each topic. A host creates one, calls it from its own <see cref="IMqttWireHandler"/>
+/// after its own checks, and so keeps only its authorization:
+/// <see cref="Subscribe(MqttWireConnection, string, MqttSubscribeOptions)"/> from
+/// <see cref="IMqttWireHandler.OnSubscribe"/>, <see cref="Unsubscribe"/> from
+/// <see cref="IMqttWireHandler.OnUnsubscribe"/>, <see cref="Retain(in MqttPublish)"/> and then
+/// <see cref="PublishFrom"/> from <see cref="IMqttWireHandler.OnPublish"/>, and <see cref="Remove"/> from
+/// <see cref="IMqttWireHandler.OnClosed"/>. The server itself knows nothing of it: a host that does not use one pays
+/// nothing for it.
 /// </summary>
 /// <remarks>
 /// <para>
 /// It matches exact topics only. A filter with the wildcard <c>+</c> or <c>#</c>, and a shared subscription
-/// (<c>$share/...</c>), is not added; the host refuses it in the SUBACK. It keeps no retained message and no
-/// subscription of a connection that has ended.
+/// (<c>$share/...</c>), is not added; the host refuses it in the SUBACK. It keeps no subscription of a connection
+/// that has ended.
 /// </para>
 /// <para>
-/// Every member may be called from any thread. <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>,
-/// <see cref="Publish(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, MqttWireConnection?)"/>, <see cref="IsSubscribed"/>
-/// and <see cref="CountSubscribers"/> take no lock of the router's: finding a topic's subscribers never waits for
-/// another publish or for a subscription that is changing, and <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> is never
-/// called under a lock of the router's. <see cref="Subscribe"/>, <see cref="Unsubscribe"/> and
-/// <see cref="Remove"/> take one lock, for a few field updates.
+/// It keeps one retained message for a topic, in memory, when the host calls <see cref="Retain(in MqttPublish)"/>,
+/// up to the limits of its <see cref="MqttTopicRouterOptions"/>, and sends it to a connection that subscribes, as
+/// the subscription's Retain Handling says. A host that never calls <see cref="Retain(in MqttPublish)"/> keeps
+/// none, and nothing is sent at a subscribe.
+/// </para>
+/// <para>
+/// Every member may be called from any thread. The publishes, <see cref="IsSubscribed"/> and
+/// <see cref="CountSubscribers"/> take no lock of the router's: finding a topic's subscribers never waits for
+/// another publish or for a subscription that is changing, and
+/// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> is never called under a lock
+/// of the router's. <see cref="Subscribe(MqttWireConnection, string, MqttSubscribeOptions)"/>,
+/// <see cref="Unsubscribe"/> and <see cref="Remove"/> take one lock, for a few field updates, and a
+/// <see cref="Retain(in MqttPublish)"/> that changes the store takes another, so a retained publish and a subscribe
+/// do not wait for each other.
 /// </para>
 /// <para>
 /// That is the table's contention, and the only one the router removes. Every
-/// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> takes the lock of its connection's own send path for a moment, so two
-/// publishes that have a recipient in common still take turns at that connection, as any two sends to one
-/// connection do. Publishes whose recipients differ do not meet at all.
+/// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> takes the lock of its
+/// connection's own send path for a moment, so two publishes that have a recipient in common still take turns at
+/// that connection, as any two sends to one connection do. Publishes whose recipients differ do not meet at all.
 /// </para>
 /// <para>
 /// A publish that runs while a subscription changes may or may not see the change: a connection can get a message
 /// that was published just as it unsubscribed, and can miss one published just as it subscribed. No connection
-/// gets one publish twice, also when it unsubscribes and subscribes again while that publish is being sent.
+/// gets one publish twice, also when it unsubscribes and subscribes again while that publish is being sent. The one
+/// exception is a retained message that is stored just as a connection subscribes: that connection can get it
+/// twice, once from the store, with the retain flag 1, and once as the publish.
 /// </para>
 /// <para>
 /// A connection that has no subscription costs the router nothing. The router keeps a subscribed connection alive
-/// until <see cref="Remove"/> is called for it, so a host that calls <see cref="Subscribe"/> calls
-/// <see cref="Remove"/> from its <see cref="IMqttWireHandler.OnClosed"/>. The server calls
-/// <see cref="IMqttWireHandler.OnClosed"/> only for a connection that <see cref="IMqttWireHandler.OnAdmit"/>
-/// accepted: a host that subscribes a connection inside <see cref="IMqttWireHandler.OnAdmit"/> does so only once it
-/// has decided to accept, and calls <see cref="Remove"/> itself when it refuses or throws after subscribing, since
-/// nothing else will remove that connection.
+/// until <see cref="Remove"/> is called for it, so a host that subscribes a connection calls <see cref="Remove"/>
+/// from its <see cref="IMqttWireHandler.OnClosed"/>. The server calls <see cref="IMqttWireHandler.OnClosed"/> only
+/// for a connection that <see cref="IMqttWireHandler.OnAdmit"/> accepted: a host that subscribes a connection
+/// inside <see cref="IMqttWireHandler.OnAdmit"/> does so only once it has decided to accept, and calls
+/// <see cref="Remove"/> itself when it refuses or throws after subscribing, since nothing else will remove that
+/// connection.
 /// </para>
 /// </remarks>
 public sealed partial class MqttTopicRouter
 {
     /// <summary>
-    /// Guards every change of the table: <see cref="Subscribe"/>, <see cref="Unsubscribe"/> and <see cref="Remove"/>
-    /// hold it, the readers do not. It is never held across a call of
+    /// Guards every change of the table of subscriptions:
+    /// <see cref="Subscribe(MqttWireConnection, string, MqttSubscribeOptions)"/>, <see cref="Unsubscribe"/> and
+    /// <see cref="Remove"/> hold it, the readers do not. It is never held across a call of
     /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> or of the host's code.
     /// </summary>
     private readonly Lock _gate = new();
@@ -74,12 +88,72 @@ public sealed partial class MqttTopicRouter
     private readonly ConcurrentDictionary<MqttWireConnection, ConnectionRoutes> _connections = new();
 
     /// <summary>
-    /// Creates a router with no subscription.
+    /// Creates a router with no subscription and no retained message, with the default limits of
+    /// <see cref="MqttTopicRouterOptions"/>.
     /// </summary>
     public MqttTopicRouter()
+        : this(new MqttTopicRouterOptions(), TimeProvider.System)
     {
+    }
+
+    /// <summary>
+    /// Creates a router with no subscription and no retained message.
+    /// </summary>
+    /// <param name="options">
+    /// The limits of the retained messages. They are read here, once: changing the object afterwards changes
+    /// nothing.
+    /// </param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="options"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedMessages"/> or
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/> is negative.
+    /// </exception>
+    public MqttTopicRouter(MqttTopicRouterOptions options)
+        : this(options, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Creates a router whose retained messages expire by a clock of the caller's, for the tests.
+    /// </summary>
+    /// <param name="options">
+    /// The limits of the retained messages, read here, once.
+    /// </param>
+    /// <param name="time">
+    /// The clock a retained message's lifetime is counted on.
+    /// </param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="options"/> or <paramref name="time"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedMessages"/> or
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/> is negative.
+    /// </exception>
+    internal MqttTopicRouter(MqttTopicRouterOptions options, TimeProvider time)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(time);
+        if (options.MaxRetainedMessages < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.MaxRetainedMessages,
+                "The most retained messages a router keeps is 0 or more.");
+        }
+
+        if (options.MaxRetainedBytes < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.MaxRetainedBytes,
+                "The most bytes a router's retained messages hold is 0 or more.");
+        }
+
+        _maxRetainedMessages = options.MaxRetainedMessages;
+        _maxRetainedBytes = options.MaxRetainedBytes;
+        _time = time;
         _routes = new(Utf8TopicComparer.Instance);
         _routesByUtf8 = _routes.GetAlternateLookup<ReadOnlySpan<byte>>();
+        _retained = new(Utf8TopicComparer.Instance);
+        _retainedByUtf8 = _retained.GetAlternateLookup<ReadOnlySpan<byte>>();
     }
 
     /// <summary>
@@ -94,40 +168,49 @@ public sealed partial class MqttTopicRouter
     internal int ConnectionCount => _connections.Count;
 
     /// <summary>
-    /// Sends a message a client published to every connection subscribed to its topic, each at the lower of the
-    /// message's QoS and the QoS its subscription was granted. For <see cref="IMqttWireHandler.OnPublish"/>.
+    /// Sends a message a client published to every connection subscribed to its topic but one, each at the lower of
+    /// the message's QoS and the QoS its subscription was granted. For a host that has a rule of its own on who gets
+    /// a message back; a host that follows MQTT's No Local calls <see cref="PublishFrom"/> instead.
     /// </summary>
     /// <param name="publish">
     /// The message. Its payload is copied once, when the topic has a subscriber to send to, and every recipient
     /// shares the copy; nothing is copied for a topic nobody is subscribed to. The topic is not copied: every
-    /// delivery uses the topic the router encoded when the topic got its first subscriber.
+    /// delivery uses the topic the router encoded when the topic got its first subscriber. A subscriber that asked
+    /// for Retain As Published gets the message with the retain flag the publish has, and every other subscriber
+    /// with the flag 0 (MQTT-3.3.1-12, MQTT-3.3.1-13). Nothing is stored: that is
+    /// <see cref="Retain(in MqttPublish)"/>, which the host calls first.
     /// </param>
     /// <param name="except">
-    /// A connection that does not get the message although it is subscribed, usually the publisher; or
-    /// <see langword="null"/> to send to every subscriber, the publisher included when it is one.
+    /// A connection that does not get the message although it is subscribed, usually the publisher, whatever its
+    /// subscription asked for: No Local is not looked at. <see langword="null"/> sends to every subscriber, the
+    /// publisher included when it is one.
     /// </param>
     /// <returns>
     /// The number of connections that took the message (<see cref="MqttSendResult.Taken"/>), which means accepted,
     /// not delivered; 0 when nobody is subscribed. A subscriber that could not take it is skipped and the others
     /// still get it: one that has ended is not counted, and one for which the message is too large or that has
-    /// fallen too far behind is closed by <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, as that method describes. No
-    /// subscriber waits for another: the call returns without waiting for the network.
+    /// fallen too far behind is closed by
+    /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, as that method describes.
+    /// No subscriber waits for another: the call returns without waiting for the network.
     /// </returns>
     public int Publish(in MqttPublish publish, MqttWireConnection? except = null) =>
         _routesByUtf8.TryGetValue(publish.Topic, out TopicRoute? route)
-            ? Send(route, publish.Payload, payload: default, copy: true, publish.QoS, except)
+            ? Send(route, publish.Payload, payload: default, copy: true, publish.QoS, publish.Retain, except,
+                publisher: null)
             : 0;
 
     /// <summary>
     /// Sends a message of the host's own to every connection subscribed to a topic, each at the lower of
-    /// <paramref name="qos"/> and the QoS its subscription was granted.
+    /// <paramref name="qos"/> and the QoS its subscription was granted. Every subscriber gets it with the retain
+    /// flag 0.
     /// </summary>
     /// <param name="topic">
     /// The topic.
     /// </param>
     /// <param name="payload">
-    /// The payload. It is referenced, not copied, as by <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>: the caller must
-    /// not change it afterwards.
+    /// The payload. It is referenced, not copied, as by
+    /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>: the caller must not change
+    /// it afterwards.
     /// </param>
     /// <param name="qos">
     /// The QoS of the message.
@@ -156,7 +239,38 @@ public sealed partial class MqttTopicRouter
         }
 
         return _routesByUtf8.TryGetValue(topic.Utf8, out TopicRoute? route)
-            ? Send(route, source: default, payload, copy: false, qos, except)
+            ? Send(route, source: default, payload, copy: false, qos, retain: false, except, publisher: null)
+            : 0;
+    }
+
+    /// <summary>
+    /// Sends a message a client published to every connection subscribed to its topic, each at the lower of the
+    /// message's QoS and the QoS its subscription was granted, and honours No Local: the publisher does not get its
+    /// own message back when its subscription to the topic asked for that (MQTT-3.8.3-3). For
+    /// <see cref="IMqttWireHandler.OnPublish"/>, after <see cref="Retain(in MqttPublish)"/>.
+    /// </summary>
+    /// <param name="publisher">
+    /// The connection that published the message. It is left out only when it is subscribed to the topic with No
+    /// Local; a publisher that is subscribed without it gets its message, and one that is not subscribed changes
+    /// nothing.
+    /// </param>
+    /// <param name="publish">
+    /// The message, as for <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>: the payload is copied once,
+    /// for all recipients, and a subscriber that asked for Retain As Published gets the retain flag the publish has.
+    /// </param>
+    /// <returns>
+    /// The number of connections that took the message; see
+    /// <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="publisher"/> is <see langword="null"/>.
+    /// </exception>
+    public int PublishFrom(MqttWireConnection publisher, in MqttPublish publish)
+    {
+        ArgumentNullException.ThrowIfNull(publisher);
+        return _routesByUtf8.TryGetValue(publish.Topic, out TopicRoute? route)
+            ? Send(route, publish.Payload, payload: default, copy: true, publish.QoS, publish.Retain, except: null,
+                publisher)
             : 0;
     }
 
@@ -213,7 +327,7 @@ public sealed partial class MqttTopicRouter
         _routesByUtf8.TryGetValue(utf8Topic, out TopicRoute? route) ? route.Live : 0;
 
     /// <summary>
-    /// Hands one message to every member of a route but one, with no lock held.
+    /// Hands one message to the members of a route, with no lock held.
     /// </summary>
     /// <param name="route">
     /// The route of the message's topic.
@@ -231,17 +345,26 @@ public sealed partial class MqttTopicRouter
     /// <param name="qos">
     /// The QoS of the message.
     /// </param>
+    /// <param name="retain">
+    /// The retain flag the message was published with: a member that asked for Retain As Published is sent it, and
+    /// every other member the flag 0.
+    /// </param>
     /// <param name="except">
-    /// The member that is skipped, or <see langword="null"/>.
+    /// A member that is skipped whatever it asked for, or <see langword="null"/>.
+    /// </param>
+    /// <param name="publisher">
+    /// The connection that published the message, which is skipped when it is a member that asked for No Local; or
+    /// <see langword="null"/> when No Local is not looked at.
     /// </param>
     /// <returns>
     /// The number of members that took the message.
     /// </returns>
     private static int Send(TopicRoute route, ReadOnlySpan<byte> source, ReadOnlyMemory<byte> payload, bool copy,
-        MqttQoS qos, MqttWireConnection? except)
+        MqttQoS qos, bool retain, MqttWireConnection? except, MqttWireConnection? publisher)
     {
         MqttTopic topic = route.Topic;
         int taken = 0;
+
         // The members as they are now. One that joins meanwhile takes a slot behind these or a slot of a newer
         // array, and is not sent this message, also when it is a connection that left a slot of these a moment
         // ago: nobody gets one publish twice. One that leaves meanwhile has its slot cleared, here or in a newer
@@ -254,6 +377,13 @@ public sealed partial class MqttTopicRouter
                 continue;
             }
 
+            // One byte, read once: the QoS and the two options are those of one subscribe.
+            byte options = member.Options;
+            if ((options & SubscribeCodec.NoLocalFlag) != 0 && ReferenceEquals(connection, publisher))
+            {
+                continue;
+            }
+
             if (copy)
             {
                 // One copy, shared by every recipient: the view is valid only during the host's OnPublish, and
@@ -262,8 +392,9 @@ public sealed partial class MqttTopicRouter
                 copy = false;
             }
 
-            MqttQoS granted = member.QoS;
-            if (connection.TrySend(topic, payload, qos < granted ? qos : granted) == MqttSendResult.Taken)
+            MqttQoS granted = (MqttQoS)(options & SubscribeCodec.QosMask);
+            bool asPublished = retain && (options & SubscribeCodec.RetainAsPublishedFlag) != 0;
+            if (connection.TrySend(topic, payload, qos < granted ? qos : granted, asPublished) == MqttSendResult.Taken)
             {
                 taken++;
             }

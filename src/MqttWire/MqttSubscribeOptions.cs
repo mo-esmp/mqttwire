@@ -62,6 +62,14 @@ public readonly struct MqttSubscribeOptions
     public MqttQoS QoS => (MqttQoS)(_value & SubscribeCodec.QosMask);
 
     /// <summary>
+    /// Gets what a subscription keeps of the options for as long as it lasts, in one byte: the QoS in bits 0 and 1,
+    /// No Local in bit 2 and Retain As Published in bit 3, as they lie in the byte of a SUBSCRIBE. The Retain
+    /// Handling is not in it: it matters only at the moment of the subscribe.
+    /// </summary>
+    internal byte SubscriptionBits =>
+        (byte)(_value & (SubscribeCodec.QosMask | SubscribeCodec.NoLocalFlag | SubscribeCodec.RetainAsPublishedFlag));
+
+    /// <summary>
     /// Gets a value indicating whether the subscriber does not want its own publishes back: a message is not
     /// forwarded to the connection of the client that published it (MQTT-3.8.3-3).
     /// </summary>
