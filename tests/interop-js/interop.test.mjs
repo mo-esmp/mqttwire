@@ -1,7 +1,8 @@
 // MQTT.js against MqttWire's server (design 6.13 item 7): an independent MQTT 5 client checks the
-// server at QoS 0, 1 and 2 in both directions, and the ends a client sees: a refusal, a takeover,
-// a publish over the limit and the host stopping. The server is tests/MqttWire.TestHost, started
-// as a process of its own by host.mjs.
+// server at QoS 0, 1 and 2 in both directions, retained messages with the subscription options
+// that govern them, No Local, and the ends a client sees: a refusal, a takeover, a publish over
+// the limit and the host stopping. The server is tests/MqttWire.TestHost, started as a process of
+// its own by host.mjs.
 
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -167,6 +168,89 @@ test("a publish over the limit is refused with 0x97 and the connection stays ope
   await client.publishAsync(topic, "still here", { qos: 1 });
   const [message] = await received;
   assert.equal(message.payload.toString(), "still here");
+});
+
+for (const qos of [0, 1, 2]) {
+  test(`a retained publish at QoS ${qos} is sent to a later subscriber with the retain flag`, { timeout }, async () => {
+    // Arrange: the publish at QoS 1 behind it is acknowledged only once the server has handled both.
+    const topic = `t/js/retained-${qos}`;
+    const { client: publisher } = await connect(host.url);
+    await publisher.publishAsync(topic, "state", { qos, retain: true });
+    await publisher.publishAsync("t/js/sync", "done", { qos: 1 });
+    const { client: subscriber } = await connect(host.url);
+    const received = messages(subscriber, 2);
+
+    // Act: the server sends the retained message from inside the subscribe, before the SUBACK (MQTT 5, 3.8.4).
+    await subscriber.subscribeAsync(topic, { qos });
+    await publisher.publishAsync(topic, "end", { qos });
+
+    // Assert: the retained message first, with the flag; the publish after it without.
+    const [retained, last] = await received;
+    assert.equal(retained.payload.toString(), "state");
+    assert.equal(retained.packet.retain, true);
+    assert.equal(retained.packet.qos, qos);
+    assert.equal(last.payload.toString(), "end");
+    assert.equal(last.packet.retain, false);
+  });
+}
+
+test("a subscription with Retain Handling 2 is sent no retained message", { timeout }, async () => {
+  // Arrange
+  const topic = "t/js/retain-handling-2";
+  const { client: publisher } = await connect(host.url);
+  await publisher.publishAsync(topic, "state", { qos: 1, retain: true });
+  const { client: subscriber } = await connect(host.url);
+  const received = messages(subscriber, 1);
+
+  // Act: Retain As Published as well, so that the publish that follows keeps its flag.
+  await subscriber.subscribeAsync(topic, { qos: 1, rh: 2, rap: true });
+  await publisher.publishAsync(topic, "newer", { qos: 1, retain: true });
+
+  // Assert: nothing from the store came before the publish.
+  const [first] = await received;
+  assert.equal(first.payload.toString(), "newer");
+  assert.equal(first.packet.retain, true);
+});
+
+test("a retained publish with an empty payload removes the retained message", { timeout }, async () => {
+  // Arrange
+  const topic = "t/js/retained-removed";
+  const { client: publisher } = await connect(host.url);
+  await publisher.publishAsync(topic, "state", { qos: 1, retain: true });
+  await publisher.publishAsync(topic, "", { qos: 1, retain: true });
+  const { client: subscriber } = await connect(host.url);
+  const received = messages(subscriber, 1);
+
+  // Act
+  await subscriber.subscribeAsync(topic, { qos: 1 });
+  await publisher.publishAsync(topic, "end", { qos: 1 });
+
+  // Assert
+  const [first] = await received;
+  assert.equal(first.payload.toString(), "end");
+  assert.equal(first.packet.retain, false);
+});
+
+test("a client that asked for No Local does not get its own publish back", { timeout }, async () => {
+  // Arrange
+  const topic = "t/js/no-local";
+  const { client: noLocal } = await connect(host.url);
+  const { client: other } = await connect(host.url);
+  await noLocal.subscribeAsync(topic, { qos: 1, nl: true });
+  await other.subscribeAsync(topic, { qos: 1 });
+  const ownMessages = messages(noLocal, 1);
+  const othersMessages = messages(other, 2);
+
+  // Act
+  await noLocal.publishAsync(topic, "mine", { qos: 1 });
+  await other.publishAsync(topic, "theirs", { qos: 1 });
+
+  // Assert: the first client got only what the other one published; the other one got both.
+  const [first] = await ownMessages;
+  const [mine, theirs] = await othersMessages;
+  assert.equal(first.payload.toString(), "theirs");
+  assert.equal(mine.payload.toString(), "mine");
+  assert.equal(theirs.payload.toString(), "theirs");
 });
 
 test("a publish of 200,000 bytes from the host arrives whole", { timeout }, async () => {
