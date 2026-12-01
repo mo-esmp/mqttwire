@@ -42,7 +42,7 @@ handler. Where this document says "the host", that handler decides.
 | Frameworks | .NET 10 and .NET 11. Each package carries a build for each, from the same source: everything in this document holds on both. `0.1.0-preview.2` and earlier were built for .NET 10 only. |
 | QoS | 0, 1 and 2, in both directions, as complete exchanges inside one connection. |
 | Sessions | None. The server does not look at the Clean Start flag: every connection starts with nothing, and the CONNACK says Session Present 0. Session Expiry Interval is answered with 0. Nothing is kept for a client that is away, and nothing is sent a second time. |
-| Subscriptions | Passed to the host, filter by filter. MqttWire keeps no subscription table and matches no wildcard. |
+| Subscriptions | Passed to the host, filter by filter. The server keeps no subscription table and matches no wildcard. A host can keep its subscriptions in `MqttTopicRouter`, an optional table for exact topics that sends each publish to a topic's subscribers; the server does not use it. |
 | Retained messages | Not stored. The retain flag of a publish is passed to the host. |
 | Authentication | User name and password in CONNECT, checked by the host. Enhanced authentication (AUTH) is refused. |
 | Not implemented | Will messages, topic aliases, shared subscriptions, subscription identifiers, stored sessions, MQTT 3.x (section 8). |
@@ -394,8 +394,10 @@ second time, and stops for good on CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0
 
 **Not in this version; each may come later, with a design of its own:**
 
-- **Routing between clients:** a subscription table, wildcard matching, fan-out. Today a host
-  does that on top; `samples/GroupChat` shows how.
+- **Routing between clients in the server.** A host does it on top. `MqttTopicRouter` is the
+  table and the fan-out for it, for exact topics: it keeps no filter with `+` or `#` and no
+  shared subscription, and a host that wants wildcards matches them itself.
+  `samples/GroupChat` shows a host that uses it.
 - **Retained messages.** Today the retain flag of a publish is passed to the host.
 - **The properties of a PUBLISH** (Response Topic, Correlation Data, Content Type, user
   properties and the others): today they are accepted and dropped, not passed to the host.

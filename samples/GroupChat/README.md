@@ -1,12 +1,13 @@
 # GroupChat
 
 A group chat on MqttWire: a topic per group, every member subscribed. It shows shared topics
-through the host (design 6.10): MqttWire does not route, and the few lines that do are the
-sample's own.
+through the host (design 6.10): MqttWire's server does not route, the sample's handler decides
+who may join and send, and an `MqttTopicRouter` keeps who is in which group and sends each
+message to its members.
 
 | Project | What it is |
 |---|---|
-| `GroupChat.Server` | An ASP.NET Core host with MqttWire's server at `/mqtt`. `ChatHandler` is all of the chat's logic; `GroupTable` is its table of who is in which group, one `Group` snapshot for each. It also serves the client. |
+| `GroupChat.Server` | An ASP.NET Core host with MqttWire's server at `/mqtt`. `ChatHandler` is all of the chat's logic; its `MqttTopicRouter` is the table of who is in which group. It also serves the client. |
 | `GroupChat.Client` | A Blazor WebAssembly page. `ChatSession` wraps one `MqttWireReconnectingClient`. |
 
 ## Running it
@@ -25,24 +26,26 @@ and send a message from each.
 
 **`ChatHandler`** (the server's side):
 
-- `OnConnectAsync` accepts a client that gives a name as its user name, and puts a `ChatMember`
-  into the connection's state slot. A real host checks a password or a token here.
-- `OnSubscribe` is "join a group": it grants a filter of the form `groups/<name>`, with a name
-  of at most 64 characters, and refuses every other, wildcards included.
-- `OnPublish` is "send to a group". It refuses a topic the sender has not joined. Otherwise it
-  shows the two rules a host most easily gets wrong:
+- `OnConnectAsync` accepts a client that gives a name as its user name, and puts the name into
+  the connection's state slot. A real host checks a password or a token here.
+- `OnSubscribe` is "join a group": the handler's check first, then the router. It grants a
+  filter of the form `groups/<name>`, with a name of at most 64 characters, and refuses every
+  other, wildcards included.
+- `OnPublish` is "send to a group". It refuses a topic the sender has not joined, which it asks
+  the router (`IsSubscribed`), by the topic's bytes. Then `Publish` does what a host most easily
+  gets wrong:
   - **the payload is copied, once.** `publish.Payload` is valid only during the call, and
     `TrySend` keeps what it is given, so one copy is shared by every member;
-  - **each member gets the message at no higher QoS than it was granted.** MqttWire keeps no
-    record of subscriptions, so the handler remembers the QoS and uses the lower of it and the
+  - **each member gets the message at no higher QoS than it was granted.** The server keeps no
+    record of subscriptions; the router remembers the QoS and uses the lower of it and the
     publish's.
-- **A publish copies nothing but the payload.** `GroupTable` keeps each group as an immutable
-  snapshot, `Group`: its members and its topic, encoded once. A join or a leave puts a new
-  snapshot in its place; a publish takes the one that is there. Members change far less often
-  than messages are sent.
+- **A publish copies nothing but the payload,** makes no string for the topic and takes no lock.
+  The router keeps each topic encoded once, and its members in an array that a publish reads
+  as it is.
 - The members are sent to with no lock held: `TrySend` can disconnect a member that has fallen
-  too far behind, and that member's `OnClosed` takes the table's lock on another thread.
-- `OnUnsubscribe` and `OnClosed` take the connection out of the table.
+  too far behind, and nothing waits for that member's `OnClosed`.
+- `OnUnsubscribe` and `OnClosed` take the connection out of the router. A host that uses a
+  router always calls `Remove` from `OnClosed`.
 
 **`ChatSession`** (the client's side):
 
@@ -79,3 +82,7 @@ Design 6.13 item 9 asks for the client to be run once in Blazor WebAssembly by h
    warning beside it. A page cannot turn those lines off; the application logged nothing.
 
 Not checked: any other browser, a phone, and `wss` behind TLS.
+
+On 2026-12-01, when the handler moved to `MqttTopicRouter`, step 1 was run again in the same
+browser pane, on a Release build for .NET 11: `ada` and `bob` joined `demo`, and
+`bob: hello from bob` appeared in both tabs. Steps 2 and 3 were not repeated.

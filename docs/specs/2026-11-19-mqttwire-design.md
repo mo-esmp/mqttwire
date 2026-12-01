@@ -7,8 +7,9 @@ Updated on 2026-11-23 to the rest of step 3: MQTT.js, the sample and the benchma
 Updated on 2026-11-23 to step 4, the preview package (mo-esmp/mqttwire#7).
 Amended by [the client writes its answers when it runs out of input](2026-11-24-client-acknowledgement-batching-design.md)
 (6.9), [the client's send path](2026-11-25-client-send-path-design.md) (6.5, 6.9),
-[two target frameworks](2026-11-27-net11-target-design.md) (4; 10, item 12) and
-[`TryPublish`](2026-11-29-client-try-publish-design.md) (6.3, 6.9).
+[two target frameworks](2026-11-27-net11-target-design.md) (4; 10, item 12),
+[`TryPublish`](2026-11-29-client-try-publish-design.md) (6.3, 6.9) and
+[the topic router](2026-12-01-topic-router-design.md) (3, 6.2, 6.10, 6.11, 6.13).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.
@@ -56,8 +57,10 @@ Why the owner wants it this way:
 
 Non-goals:
 
-- **Routing between clients.** No subscription table, no wildcard matching, no fan-out inside
-  MqttWire. A host can do all of that on top (6.10); a helper for it may come later (6.11).
+- **Routing between clients** in the server. It keeps no subscription table, matches no
+  wildcard and does no fan-out. A host does that on top (6.10), by itself or with the optional
+  `MqttTopicRouter`, a table for exact topics that the host calls from its handler
+  ([its design](2026-12-01-topic-router-design.md)).
 - **Sessions that survive a reconnect.** Nothing is stored for a client that is away, and
   nothing is sent a second time. QoS 1 and 2 are complete, standard exchanges inside one
   connection; they add no guarantee across reconnects.
@@ -164,7 +167,8 @@ mqttwire/
 ### 6.2 Public API: the server
 
 The whole public surface of the server is: one interface the host implements, the connection,
-the server, the options, and the two calls that register and map it. The shapes below fix what
+the server, the options, and the two calls that register and map it; and, beside them, the
+optional `MqttTopicRouter` of 6.10, which the server itself never uses. The shapes below fix what
 exists and what each member means. Exact type and member names are the builder's choice (the
 `MqttWire` prefix avoids clashes with MQTTnet's names in tests that use both).
 
@@ -1218,25 +1222,29 @@ The inside of `MqttWireClient`.
 
 ### 6.10 Shared topics through the host
 
-MqttWire does not route, but a host can put many connections on one topic in a few lines. This
-is the design of a classic MQTT chat: a topic per group, every member subscribed.
+The server does not route, but a host can put many connections on one topic in a few lines. This
+is the design of a classic MQTT chat: a topic per group, every member subscribed. The table of
+who is subscribed to what, and the sending to each, is `MqttTopicRouter`'s
+([its design](2026-12-01-topic-router-design.md)); the host keeps its checks.
 
 ```csharp
-MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested)
-{
-    if (!MayJoin(connection, topicFilter)) return MqttSubscribeResult.NotAuthorized;
-    _subscribers.Add(topicFilter, connection, requested);      // the host's own table
-    return MqttSubscribeResult.Granted(requested);
-}
+private readonly MqttTopicRouter _router = new();
+
+MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
+    MayJoin(connection, topicFilter) && _router.Subscribe(connection, topicFilter, requested)
+        ? MqttSubscribeResult.Granted(requested)
+        : MqttSubscribeResult.NotAuthorized;
+
+void OnUnsubscribe(MqttWireConnection connection, string topicFilter) =>
+    _router.Unsubscribe(connection, topicFilter);
 
 MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
 {
-    byte[] payload = publish.Payload.ToArray();                // one copy, shared by all recipients
-    MqttTopic topic = MqttTopic.Create(publish.Topic);
-    foreach ((MqttWireConnection member, MqttQoS granted) in _subscribers.Get(publish.Topic))
-        member.TrySend(topic, payload, Lower(publish.QoS, granted));
+    _router.Publish(publish);          // one copy of the payload, shared by all recipients
     return MqttPublishResult.Accepted;
 }
+
+void OnClosed(MqttWireConnection connection, MqttCloseReason reason) => _router.Remove(connection);
 ```
 
 What MqttWire guarantees for this, and what `samples/GroupChat` and a test show:
@@ -1245,25 +1253,26 @@ What MqttWire guarantees for this, and what `samples/GroupChat` and a test show:
 - **One payload goes to many connections without a copy per recipient.**
 - **A slow member never delays the others**, and one who falls too far behind is disconnected.
 
-What the host does itself: the table and its clean-up in `OnUnsubscribe` and `OnClosed`; who
-may subscribe and publish; wildcards, if it wants them; whether the sender gets its own message
-back; and using the lower of the publish's QoS and the granted QoS.
+What the router does for the host: the table and its clean-up, for exact topics; the one copy
+of the payload; the lower of the publish's QoS and the granted QoS; and sending with no lock
+held. What the host does itself: who may subscribe and publish; calling `Remove` from
+`OnClosed`; whether the sender gets its own message back (the router's `except`); and
+wildcards, if it wants them, which the router does not match.
 
-`_subscribers.Get` above stands for a snapshot of the recipients. `TrySend` can close a
-connection (an eviction, a message too large). That connection's `OnClosed` never runs inside
-the call (6.2); it runs on another thread, where it waits for any lock the host holds across
-`TrySend`. So the host takes a snapshot of the recipients under its lock and sends after
-releasing it, as `tests/MqttWire.TestHost/ExactTopicHandler.cs` does.
+A host that keeps a table of its own has one rule to follow, which the router follows for it.
+`TrySend` can close a connection (an eviction, a message too large). That connection's
+`OnClosed` never runs inside the call (6.2); it runs on another thread, where it waits for any
+lock the host holds across `TrySend`. So such a host takes a snapshot of the recipients under
+its lock and sends after releasing it.
 
 ### 6.11 Kept open for later
 
-- **A routing helper.** An optional component that keeps the topic-to-connections table and
-  does the fan-out, so a chat host needs only its authorization checks. It sits on top of the
-  handler interface, so adding it changes nothing underneath. Not in the first version: what it
-  should do (wildcards, retained messages) is clearer once a messaging app is built on it.
+- **A routing helper.** Built since, for exact topics: `MqttTopicRouter` (6.10,
+  [its design](2026-12-01-topic-router-design.md)). Still open in it: wildcards, which no host
+  has needed yet, and retained messages, below.
 - **Message retention.** The owner wants it later, for messaging apps. MqttWire passes the
   retain flag of a publish to the host and does not announce "retain available 0", so a host,
-  or the helper above, can add retained messages without a change on the wire. Stored history
+  or the router above, can add retained messages without a change on the wire. Stored history
   for clients that come back is a matter for the application above MqttWire.
 - **Own WebSocket framing**, behind the link of 6.5, if the floor of 6.14 turns out to be most
   of the cost.
@@ -1409,8 +1418,10 @@ followed by event 21, which `OnClosed` receives as a lost connection).
    - each at QoS 0, 1 and 2 in both directions;
    - over Kestrel: sockets closed by the client just as the sweep acts on their connect
      deadline, and a WebSocket frame whose payload is withheld.
-8. **Shared topics** (6.10): ten connections on one topic through a small host; one message
-   reaches all; one member stops reading and the others keep receiving in time.
+8. **Shared topics** (6.10): ten connections on one topic through a small host, which routes
+   with `MqttTopicRouter`; one message reaches all; one member stops reading and the others keep
+   receiving in time. The router's own tests are in
+   [its design](2026-12-01-topic-router-design.md), section 9.
 9. **The client in a browser:** the sample is run once in Blazor WebAssembly by hand.
 
 ### 6.14 Measurement and the memory target

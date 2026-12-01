@@ -9,14 +9,14 @@ where a message goes. [The design](docs/specs/2026-11-19-mqttwire-design.md) is 
 | Path | What it holds |
 |---|---|
 | `src/MqttWire` | Package `MqttWire`: the client, the reconnecting client, the client's internals (`Client/`: the send queue, the waiting answers, the limits), the internal codec (`Codec/`) and the link (`Link/`). No dependencies; runs in Blazor WebAssembly. |
-| `src/MqttWire.Server` | Package `MqttWire.Server`: the connection server for ASP.NET Core. Uses `MqttWire`'s internals and depends on exactly its own version of it. Its internals are in `Internal/`. |
+| `src/MqttWire.Server` | Package `MqttWire.Server`: the connection server for ASP.NET Core, and `MqttTopicRouter`, the optional table a host routes with. Uses `MqttWire`'s internals and depends on exactly its own version of it. Its internals are in `Internal/`. |
 | `tests/MqttWire.Tests` | Unit tests over the in-memory link. No network. |
 | `tests/MqttWire.Interop.Tests` | Loopback tests against MQTTnet, and of the server's WebSocket endpoint. |
 | `tests/interop-js`, `tests/MqttWire.TestHost` | The MQTT.js interop and the host it runs against. |
-| `bench/MqttWire.Microbench` | BenchmarkDotNet: the codec, the client, the server's delivery encoding, and comparisons with MQTTnet. |
+| `bench/MqttWire.Microbench` | BenchmarkDotNet: the codec, the client, the server's delivery encoding, the router, and comparisons with MQTTnet. |
 | `bench/MqttWire.Bench` | The idle-memory benchmark of design 6.14, with a server role and a client role in two processes. |
 | `bench/MqttWire.Probe` | The interleaved before/after probe; its `Program.cs` remarks give the build commands. |
-| `samples/GroupChat` | Shared topics through the host, with a Blazor WebAssembly client. |
+| `samples/GroupChat` | Shared topics through the host and `MqttTopicRouter`, with a Blazor WebAssembly client. |
 | `docs/specs`, `docs/plans`, `docs/bench` | Designs and their reviews, implementation plans, measurement reports. |
 | `docs/mqtt-support.md`, `docs/roadmap.md` | The part of MQTT 5 that is implemented, with its limits and deadlines; the releases and the order of work. |
 | `assets` | The package icon (`icon.svg`, and the `icon.png` packed into both packages). |

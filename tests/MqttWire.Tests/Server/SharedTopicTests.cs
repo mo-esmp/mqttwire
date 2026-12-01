@@ -1,5 +1,4 @@
 ﻿using System.Buffers.Binary;
-using Microsoft.Extensions.Options;
 using MqttWire.Server;
 using MqttWire.TestHost;
 using MqttWire.Tests.Codec;
@@ -187,7 +186,7 @@ public sealed class SharedTopicTests
     /// </returns>
     private static ExactTopicHandler UseExactTopics(ServerHarness harness)
     {
-        ExactTopicHandler handler = new(Options.Create(harness.Server.Options));
+        ExactTopicHandler handler = new();
         harness.Handler.Connect = handler.OnConnectAsync;
         harness.Handler.Admit = handler.OnAdmit;
         harness.Handler.Subscribe = handler.OnSubscribe;
