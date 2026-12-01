@@ -227,7 +227,7 @@ public sealed class ChatHandler : IMqttWireHandler
 - **Call `Remove` from `OnClosed`.** Every member is safe to call from any thread.
 - **It costs nothing when it is not used:** the server does not know it, and a connection that
   subscribed to nothing is not in it. A connection's one subscription to a topic others share
-  takes about 165 bytes, and one to a topic of its own about 345
+  takes 165 to 190 bytes, and one to a topic of its own 345 to 400
   ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-topic-router.md)).
 
 ### Sample: a group chat

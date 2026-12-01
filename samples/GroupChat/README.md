@@ -82,3 +82,7 @@ Design 6.13 item 9 asks for the client to be run once in Blazor WebAssembly by h
    warning beside it. A page cannot turn those lines off; the application logged nothing.
 
 Not checked: any other browser, a phone, and `wss` behind TLS.
+
+On 2026-12-01, when the handler moved to `MqttTopicRouter`, step 1 was run again in the same
+browser pane, on a Release build for .NET 11: `ada` and `bob` joined `demo`, and
+`bob: hello from bob` appeared in both tabs. Steps 2 and 3 were not repeated.

@@ -249,8 +249,8 @@ public void OnClosed(MqttWireConnection connection, MqttCloseReason reason) => _
   server no new code path.
 - **For a connection that subscribed to nothing:** nothing in the router.
 - **Memory for a subscription**, measured over 2,000 connections
-  ([the report](../bench/2026-12-topic-router.md)): about 165 bytes for a connection's one
-  subscription to a topic many share, and about 345 bytes for a connection's one subscription
+  ([the report](../bench/2026-12-topic-router.md)): 163 to 192 bytes for a connection's one
+  subscription to a topic many share, and 342 to 401 bytes for a connection's one subscription
   to a topic of its own, the topic's entry included. Every further subscription of a connection
   and every further subscriber of a topic is one 16-byte entry and one 16-byte slot, in arrays
   that are at most twice, and after many removals four times, what is in use.
