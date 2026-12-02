@@ -5,11 +5,14 @@ namespace MqttWire.TestHost;
 
 /// <summary>
 /// A small host for the tests: every client may connect except the user name <c>refuse-me</c>, a subscription is to
-/// an exact topic, and a message published to a topic goes to every connection subscribed to it, the sender
-/// included, at the lower of the publish's QoS and the QoS granted to the subscription (design 6.10).
+/// an exact topic, and a message published to a topic goes to every connection subscribed to it, at the lower of the
+/// publish's QoS and the QoS granted to the subscription (design 6.10). The sender gets its own message too, unless
+/// its subscription asked for No Local. A message published with the retain flag is kept as its topic's retained
+/// message and sent to a connection that subscribes afterwards, as the subscription's options say.
 /// </summary>
 /// <remarks>
-/// The table of subscriptions and the fan-out are an <see cref="MqttTopicRouter"/>'s, so the handler holds no lock of
+/// The table of subscriptions, the retained messages and the fan-out are an <see cref="MqttTopicRouter"/>'s, so the
+/// handler holds no lock of
 /// its own and keeps no state for a connection: the server calls <see cref="OnSubscribe"/>,
 /// <see cref="OnUnsubscribe"/> and <see cref="OnPublish"/> for different connections at the same time, and the
 /// router is safe for that.
@@ -60,10 +63,11 @@ public sealed class ExactTopicHandler : IMqttWireHandler
         MqttAdmitResult.Accepted;
 
     /// <summary>
-    /// Grants a subscription to an exact topic at the QoS asked for, which the server lowers to its highest;
-    /// subscribing again to the same topic replaces the QoS. A filter the router does not keep, one with a wildcard
-    /// or a shared subscription, is refused with <see cref="MqttReasonCode.WildcardSubscriptionsNotSupported"/> and
-    /// changes nothing.
+    /// Grants a subscription to an exact topic at the QoS asked for, which the server lowers to its highest, and with
+    /// the options asked for: the router sends the topic's retained message as the Retain Handling says, and keeps
+    /// Retain As Published and No Local with the subscription. Subscribing again to the same topic replaces them. A
+    /// filter the router does not keep, one with a wildcard or a shared subscription, is refused with
+    /// <see cref="MqttReasonCode.WildcardSubscriptionsNotSupported"/> and changes nothing.
     /// </summary>
     /// <param name="connection">
     /// The subscribing connection.
@@ -71,15 +75,16 @@ public sealed class ExactTopicHandler : IMqttWireHandler
     /// <param name="topicFilter">
     /// The filter, which must be an exact topic.
     /// </param>
-    /// <param name="requested">
-    /// The QoS asked for.
+    /// <param name="options">
+    /// What the client asked for the filter.
     /// </param>
     /// <returns>
-    /// The grant at <paramref name="requested"/>, or the refusal.
+    /// The grant at the QoS asked for, or the refusal.
     /// </returns>
-    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
-        _router.Subscribe(connection, topicFilter, requested)
-            ? MqttSubscribeResult.Granted(requested)
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+        MqttSubscribeOptions options) =>
+        _router.Subscribe(connection, topicFilter, options)
+            ? MqttSubscribeResult.Granted(options.QoS)
             : MqttSubscribeResult.Refuse(MqttReasonCode.WildcardSubscriptionsNotSupported,
                 "Only exact topics can be subscribed to.");
 
@@ -96,8 +101,9 @@ public sealed class ExactTopicHandler : IMqttWireHandler
         _router.Unsubscribe(connection, topicFilter);
 
     /// <summary>
-    /// Sends the message to every connection subscribed to its topic, the sender included, at the lower of the
-    /// publish's QoS and the granted QoS. The router copies the payload once and sends with no lock held; a
+    /// Keeps a message with the retain flag as its topic's retained message, and sends the message to every
+    /// connection subscribed to its topic, at the lower of the publish's QoS and the granted QoS; the sender gets it
+    /// too, unless its subscription asked for No Local. The router copies the payload and sends with no lock held; a
     /// recipient that closed meanwhile is skipped, and one that cannot take the message (too large, evicted) is
     /// closed by the server while the others still get it.
     /// </summary>
@@ -108,11 +114,19 @@ public sealed class ExactTopicHandler : IMqttWireHandler
     /// The message, valid only during this call.
     /// </param>
     /// <returns>
-    /// <see cref="MqttPublishResult.Accepted"/>, always.
+    /// <see cref="MqttPublishResult.Accepted"/>; or a refusal with <see cref="MqttReasonCode.QuotaExceeded"/> for a
+    /// retained message the router has no room for, which is then sent to nobody: the message that was kept for the
+    /// topic stays what a later subscriber is sent.
     /// </returns>
     public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
     {
-        _router.Publish(publish);
+        // Stored before it is sent on, so a connection that subscribes at this moment gets it one way or the other.
+        if (_router.Retain(publish) == MqttRetainResult.Full)
+        {
+            return MqttPublishResult.Refuse(MqttReasonCode.QuotaExceeded, "The retained messages are full.");
+        }
+
+        _router.PublishFrom(connection, publish);
         return MqttPublishResult.Accepted;
     }
 

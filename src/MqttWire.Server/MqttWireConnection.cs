@@ -28,7 +28,7 @@ public sealed partial class MqttWireConnection
     /// <see cref="_sendIdle"/>, <see cref="_records"/> and <see cref="_lastDeliveryIdentifier"/>, and the end of
     /// <see cref="_link"/>; every move to Closing is made under it. It is held for a few field updates and a copy of
     /// at most one control packet, never across a write, a close, an abort or a call of the host's handler, so a host
-    /// may call <see cref="TrySend"/> and <see cref="Close"/> from inside its callbacks. It is taken inside the
+    /// may call <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> and <see cref="Close"/> from inside its callbacks. It is taken inside the
     /// registry's lock (the admission step), never the other way round.
     /// </summary>
     private readonly Lock _sendLock = new();
@@ -110,7 +110,7 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// The deliveries that wait behind the write in progress, or, the first of them at QoS 1 or 2, for room in the
-    /// client's window, in the order of the <see cref="TrySend"/> calls; taken from the server's pool with the first
+    /// client's window, in the order of the <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> calls; taken from the server's pool with the first
     /// one and given back with the last, so <see langword="null"/> while none waits. With no write in progress, they
     /// wait only while the first has no room in the window. Guarded by <see cref="_sendLock"/>.
     /// </summary>
@@ -318,7 +318,44 @@ public sealed partial class MqttWireConnection
     /// <paramref name="topic"/> is the default value, which holds no topic, or <paramref name="qos"/> is not 0, 1 or
     /// 2 (the caller's bug); nothing changes.
     /// </exception>
-    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos)
+    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos) =>
+        TrySend(topic, payload, qos, retain: false);
+
+    /// <summary>
+    /// Hands a message for this connection to the server, to be written with the retain flag as given, and returns
+    /// at once. Everything else is as for
+    /// <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, which sends with the flag 0: the same
+    /// results, the same limits, and the topic and the payload are not copied.
+    /// </summary>
+    /// <remarks>
+    /// The server keeps no subscription and stores no message, so what the flag must be is the host's to know, as
+    /// MQTT 5 has it (3.3.1.3): 1 on a message that is sent because of a new subscription, the topic's retained
+    /// message; on a message that is forwarded to a subscriber, the flag of the publish when the subscription asked
+    /// for Retain As Published (<see cref="MqttSubscribeOptions.RetainAsPublished"/>), and 0 otherwise. An
+    /// <see cref="MqttTopicRouter"/> does both for a host that uses one.
+    /// </remarks>
+    /// <param name="topic">
+    /// The topic of the message.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; it is referenced, not copied.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS to deliver with, which the server lowers only to <see cref="MqttWireServerOptions.MaxQoS"/>.
+    /// </param>
+    /// <param name="retain">
+    /// The retain flag of the PUBLISH the client is written.
+    /// </param>
+    /// <returns>
+    /// As <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>: <see cref="MqttSendResult.Taken"/> when
+    /// the server took the message, which means accepted, not delivered; otherwise why it did not, and the message is
+    /// held nowhere.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> is the default value, which holds no topic, or <paramref name="qos"/> is not 0, 1 or
+    /// 2 (the caller's bug); nothing changes.
+    /// </exception>
+    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain)
     {
         if (topic.IsDefault)
         {
@@ -331,7 +368,78 @@ public sealed partial class MqttWireConnection
         }
 
         MqttQoS maxQoS = _server.Options.MaxQoS;
-        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos);
+        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond: 0);
+    }
+
+    /// <summary>
+    /// Hands a message that has a lifetime for this connection to the server, and returns at once. Everything else
+    /// is as for <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool)"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The message is written with what is left of its lifetime as its Message Expiry Interval, counted in whole
+    /// seconds when the packet is written (MQTT 5, 3.3.2.3.3): a message that waited is written with less than it
+    /// was handed over with. One that still waits when its lifetime ends, behind another write or for the client's
+    /// window at QoS 1 and 2, is dropped instead of written (MQTT-3.3.2-5): it takes no packet identifier, and its
+    /// bytes count no more against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>. Nothing tells the host of
+    /// it, as nothing tells it of a message that is dropped because the connection ends.
+    /// </para>
+    /// <para>
+    /// The end of the lifetime is kept in whole seconds of the server's clock and rounded down: a message is never
+    /// written after its time, and one that waits can be dropped up to a second before it. A message that is written
+    /// at once is written whatever its lifetime, with an interval of at least 1.
+    /// </para>
+    /// </remarks>
+    /// <param name="topic">
+    /// The topic of the message.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; it is referenced, not copied.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS to deliver with, which the server lowers only to <see cref="MqttWireServerOptions.MaxQoS"/>.
+    /// </param>
+    /// <param name="retain">
+    /// The retain flag of the PUBLISH the client is written.
+    /// </param>
+    /// <param name="expiresIn">
+    /// What is left of the message's lifetime, counted from this call; <see langword="null"/> for a message that
+    /// does not expire, which is then sent as by the overload without a lifetime, with no property. More than
+    /// 4,294,967,295 seconds, the most a Message Expiry Interval can say, is taken as that.
+    /// </param>
+    /// <returns>
+    /// As <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>; and <see cref="MqttSendResult.Expired"/>
+    /// for a lifetime of zero or less: the message has expired already, is not taken, and nothing changes.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> is the default value, which holds no topic, or <paramref name="qos"/> is not 0, 1 or
+    /// 2 (the caller's bug); nothing changes.
+    /// </exception>
+    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
+        TimeSpan? expiresIn)
+    {
+        if (expiresIn is not { } lifetime)
+        {
+            return TrySend(topic, payload, qos, retain);
+        }
+
+        if (topic.IsDefault)
+        {
+            throw new ArgumentException("The topic is the default value, which holds no topic.", nameof(topic));
+        }
+
+        if (qos > MqttQoS.ExactlyOnce)
+        {
+            throw new ArgumentException("The QoS is not 0, 1 or 2.", nameof(qos));
+        }
+
+        if (lifetime <= TimeSpan.Zero)
+        {
+            return MqttSendResult.Expired;
+        }
+
+        MqttQoS maxQoS = _server.Options.MaxQoS;
+        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, GetEndSecond(lifetime));
     }
 
     /// <summary>

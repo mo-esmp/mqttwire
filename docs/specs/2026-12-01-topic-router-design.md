@@ -15,6 +15,11 @@ only, and no retained messages that day (section 6); the rest is for the owner t
 pull request. Amended in the pull request's review, the same day: section 11 lists what
 changed.
 
+Amended since: [the retained messages' design](2026-12-01-retained-messages-design.md), for
+issue #37, amends section 2 (the router now keeps retained messages, and honours Retain
+Handling, Retain As Published and No Local) and section 5 (its new members). The text below is
+as it was approved.
+
 ## 1. Intent
 
 MqttWire does no routing between clients (design 3). A host that wants clients to talk to each

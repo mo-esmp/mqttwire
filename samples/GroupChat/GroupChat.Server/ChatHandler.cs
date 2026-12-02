@@ -75,22 +75,24 @@ internal sealed class ChatHandler(ILogger<ChatHandler> logger) : IMqttWireHandle
     /// <param name="topicFilter">
     /// The filter the client asked for.
     /// </param>
-    /// <param name="requested">
-    /// The QoS the client asked for. The server lowers a grant above its own highest QoS, and lowers the QoS of
-    /// every delivery the same way, so the router can remember what was asked.
+    /// <param name="options">
+    /// What the client asked for the filter, which is passed on to the router as it is. The server lowers a grant
+    /// above its own highest QoS, and lowers the QoS of every delivery the same way, so the router can remember the
+    /// QoS that was asked. The router also keeps the subscription's No Local, for <see cref="OnPublish"/>.
     /// </param>
     /// <returns>
     /// The grant, or <see cref="MqttSubscribeResult.NotAuthorized"/> for a filter that is not a group's topic.
     /// </returns>
-    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested)
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+        MqttSubscribeOptions options)
     {
-        if (!IsGroupTopic(topicFilter) || !_groups.Subscribe(connection, topicFilter, requested))
+        if (!IsGroupTopic(topicFilter) || !_groups.Subscribe(connection, topicFilter, options))
         {
             return MqttSubscribeResult.NotAuthorized;
         }
 
         logger.LogInformation("{Name} joined {Group}.", GetName(connection), topicFilter);
-        return MqttSubscribeResult.Granted(requested);
+        return MqttSubscribeResult.Granted(options.QoS);
     }
 
     /// <summary>
@@ -111,10 +113,11 @@ internal sealed class ChatHandler(ILogger<ChatHandler> logger) : IMqttWireHandle
     }
 
     /// <summary>
-    /// Sends a message to every member of the group it was published to, the sender included. The host's part is
-    /// the check; the router does what a host most easily gets wrong: it copies the payload once, because it is
-    /// valid only during this call, sends each member the message at no higher QoS than its subscription asked for,
-    /// and holds no lock while it sends, so a slow member delays nobody.
+    /// Sends a message to every member of the group it was published to, the sender included unless its
+    /// subscription asked for No Local. The host's part is the check; the router does what a host most easily gets
+    /// wrong: it copies the payload once, because it is valid only during this call, sends each member the message
+    /// at no higher QoS than its subscription asked for, and holds no lock while it sends, so a slow member delays
+    /// nobody. The chat keeps no retained message: it never calls the router's <c>Retain</c>.
     /// </summary>
     /// <param name="connection">
     /// The publishing connection.
@@ -135,7 +138,7 @@ internal sealed class ChatHandler(ILogger<ChatHandler> logger) : IMqttWireHandle
             return MqttPublishResult.Refuse(MqttReasonCode.NotAuthorized, "Join the group before you send to it.");
         }
 
-        _groups.Publish(publish);
+        _groups.PublishFrom(connection, publish);
         return MqttPublishResult.Accepted;
     }
 

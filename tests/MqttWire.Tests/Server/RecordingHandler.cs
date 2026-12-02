@@ -49,8 +49,11 @@ internal sealed class RecordingHandler : IMqttWireHandler
     /// <summary>
     /// Gets a copy of every call so far, oldest first, as text: <c>"OnConnectAsync c1"</c>,
     /// <c>"OnAdmit c1 replaces=-"</c>, <c>"OnSubscribe c1 a/b q1"</c>, <c>"OnUnsubscribe c1 a/b"</c>,
-    /// <c>"OnPublish c1 a/b hi q0 retain=0"</c> and <c>"OnClosed c1 TakenOver"</c>. Taken under the handler's lock,
-    /// so a test may read it while server threads still add calls.
+    /// <c>"OnPublish c1 a/b hi q0 retain=0"</c> and <c>"OnClosed c1 TakenOver"</c>. A subscription with an option
+    /// names it behind the QoS, in this order: <c>" nl"</c> for No Local, <c>" rap"</c> for Retain As Published,
+    /// <c>" rh1"</c> or <c>" rh2"</c> for a Retain Handling that is not 0, as in <c>"OnSubscribe c1 a/b q1 nl rh2"</c>.
+    /// A publish with a Message Expiry Interval ends in its seconds, as in <c>"... retain=1 expiry=5"</c>. Taken
+    /// under the handler's lock, so a test may read it while server threads still add calls.
     /// </summary>
     public List<string> Calls
     {
@@ -91,7 +94,7 @@ internal sealed class RecordingHandler : IMqttWireHandler
     /// <summary>
     /// Gets or sets the answer to <see cref="OnSubscribe"/>, or <see langword="null"/> to grant the QoS asked for.
     /// </summary>
-    public Func<MqttWireConnection, string, MqttQoS, MqttSubscribeResult>? Subscribe { get; set; }
+    public Func<MqttWireConnection, string, MqttSubscribeOptions, MqttSubscribeResult>? Subscribe { get; set; }
 
     /// <summary>
     /// Gets or sets what <see cref="OnUnsubscribe"/> does besides recording, or <see langword="null"/> for nothing.
@@ -206,17 +209,27 @@ internal sealed class RecordingHandler : IMqttWireHandler
     /// <param name="topicFilter">
     /// The topic filter.
     /// </param>
-    /// <param name="requested">
-    /// The QoS asked for.
+    /// <param name="options">
+    /// What the client asked for the filter.
     /// </param>
     /// <returns>
-    /// The answer of <see cref="Subscribe"/>, or a grant of <paramref name="requested"/>.
+    /// The answer of <see cref="Subscribe"/>, or a grant of the QoS asked for.
     /// </returns>
-    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested)
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+        MqttSubscribeOptions options)
     {
         ArgumentNullException.ThrowIfNull(connection);
-        Record($"OnSubscribe {connection.ClientId} {topicFilter} q{(int)requested}");
-        return Subscribe?.Invoke(connection, topicFilter, requested) ?? MqttSubscribeResult.Granted(requested);
+        if (RecordsCalls)
+        {
+            string noLocal = options.NoLocal ? " nl" : string.Empty;
+            string retainAsPublished = options.RetainAsPublished ? " rap" : string.Empty;
+            string retainHandling = options.RetainHandling == MqttRetainHandling.SendOnSubscribe
+                ? string.Empty
+                : $" rh{(int)options.RetainHandling}";
+            Record($"OnSubscribe {connection.ClientId} {topicFilter} q{(int)options.QoS}{noLocal}{retainAsPublished}{retainHandling}");
+        }
+
+        return Subscribe?.Invoke(connection, topicFilter, options) ?? MqttSubscribeResult.Granted(options.QoS);
     }
 
     /// <summary>
@@ -253,7 +266,10 @@ internal sealed class RecordingHandler : IMqttWireHandler
         if (RecordsCalls)
         {
             string payload = Encoding.UTF8.GetString(publish.Payload);
-            Record($"OnPublish {connection.ClientId} {publish.GetTopic()} {payload} q{(int)publish.QoS} retain={(publish.Retain ? 1 : 0)}");
+            string expiry = publish.MessageExpiryInterval is { } interval
+                ? $" expiry={(long)interval.TotalSeconds}"
+                : string.Empty;
+            Record($"OnPublish {connection.ClientId} {publish.GetTopic()} {payload} q{(int)publish.QoS} retain={(publish.Retain ? 1 : 0)}{expiry}");
         }
 
         return Publish is null ? MqttPublishResult.Accepted : Publish(connection, publish);

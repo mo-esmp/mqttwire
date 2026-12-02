@@ -70,17 +70,19 @@ public interface IMqttWireHandler
     /// <param name="topicFilter">
     /// The topic filter the client asked for.
     /// </param>
-    /// <param name="requested">
-    /// The QoS the client asked for.
+    /// <param name="options">
+    /// What the client asked for the filter: the QoS, and the options No Local, Retain As Published and Retain
+    /// Handling. The options have no effect inside the server, which keeps no subscription and stores no message:
+    /// what they mean is the host's to do, as the QoS is. A host that keeps its subscriptions in an
+    /// <see cref="MqttTopicRouter"/> passes them on to it.
     /// </param>
     /// <returns>
     /// Grant at a QoS, or refuse with a reason code and a reason string. The SUBACK never carries more than the
-    /// client asked for: the server lowers a grant to <paramref name="requested"/> and to
+    /// client asked for: the server lowers a grant to the QoS of <paramref name="options"/> and to
     /// <see cref="MqttWireServerOptions.MaxQoS"/>, whichever is lower. The server does not remember the grant, so a
-    /// host that granted above <paramref name="requested"/> remembers the lower one, which is what the client was
-    /// told.
+    /// host that granted above what was asked remembers the lower one, which is what the client was told.
     /// </returns>
-    MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested);
+    MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options);
 
     /// <summary>
     /// Tells the host that a client removed a subscription. Called from the read path of the connection:
@@ -114,7 +116,7 @@ public interface IMqttWireHandler
     /// <summary>
     /// Tells the host that a connection ended. Called exactly once for every connection that
     /// <see cref="OnAdmit"/> accepted, after the last other call for that connection has returned. It may run on a
-    /// thread-pool thread, and never runs inside the host's own <see cref="MqttWireConnection.TrySend"/> or
+    /// thread-pool thread, and never runs inside the host's own <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> or
     /// <see cref="MqttWireConnection.Close"/>. It must not wait on the server's stop, or on a shutdown of the host's
     /// own that waits for it: the stop waits for every <see cref="OnClosed"/> to return.
     /// </summary>

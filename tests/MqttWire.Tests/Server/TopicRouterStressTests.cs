@@ -201,6 +201,356 @@ public sealed class TopicRouterStressTests
     }
 
     /// <summary>
+    /// Proves the retained messages under threads: one thread for each of two topics retains and publishes rising
+    /// numbers while other threads subscribe connections once, and others again subscribe and unsubscribe theirs.
+    /// A connection that subscribed once is handed the topic's retained message before any publish; what a
+    /// connection gets as publishes rises strictly; every connection that is subscribed when the publishers stop
+    /// holds the last message as its last; and the store ends with the one last message of each topic.
+    /// </summary>
+    /// <remarks>
+    /// One publisher to a topic, since two publishers of one topic have no order between them. The subscribing ends
+    /// well before the publishing does, so no subscribe is on its way when the last messages are sent: what is
+    /// asserted is exact, and none of it depends on how the threads happen to run.
+    /// </remarks>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Retain_WhileConnectionsSubscribe_EveryoneEndsOnTheLastMessage()
+    {
+        // Arrange
+        const int topicCount = 2;
+        const int messages = 5_000;
+        const int joinersPerThread = 8;
+        const int churnedPerThread = 6;
+        const int stopSubscribingAt = 3_000;
+        ServerHarness harness = ServerHarness.Create(static options =>
+        {
+            options.MaxOutgoingMessages = 4 * topicCount * messages;
+            options.MaxOutgoingBytes = 4 * topicCount * messages * (3 + PayloadLength);
+        });
+        harness.Handler.RecordsCalls = false;
+        MqttTopicRouter router = new();
+        MqttTopic[] topics = [MqttTopic.Create("t/0"), MqttTopic.Create("t/1")];
+        string[] filters = ["t/0", "t/1"];
+        for (int t = 0; t < topicCount; t++)
+        {
+            // The first message of each topic, so that the store holds one before anybody subscribes.
+            router.Retain(topics[t], Numbered(t, sequence: 0), MqttQoS.AtMostOnce).ShouldBe(MqttRetainResult.Stored);
+        }
+
+        TestConnection[][] joiners = Open(harness, "join", threads: 2, joinersPerThread);
+        TestConnection[][] churned = Open(harness, "churn", threads: 2, churnedPerThread);
+        bool[][][] subscribedAtTheEnd = new bool[churned.Length][][];
+        ConcurrentQueue<Exception> failures = [];
+        int ready = 0;
+        int published = 0;
+        int publishersDone = 0;
+        int threadCount = topicCount + joiners.Length + churned.Length;
+        List<Thread> threads = [];
+        for (int t = 0; t < topicCount; t++)
+        {
+            int topic = t;
+            threads.Add(new Thread(() => Guard(failures, () =>
+            {
+                try
+                {
+                    Gate.Wait(ref ready, threadCount);
+                    for (int sequence = 1; sequence < messages; sequence++)
+                    {
+                        // Stored first, then sent: the order a host keeps.
+                        byte[] payload = Numbered(topic, sequence);
+                        router.Retain(topics[topic], payload, MqttQoS.AtMostOnce).ShouldBe(MqttRetainResult.Stored);
+                        router.Publish(topics[topic], payload, MqttQoS.AtMostOnce);
+                        Interlocked.Increment(ref published);
+                    }
+                }
+                finally
+                {
+                    // Also when it threw: the other threads wait for the publishers' progress.
+                    Interlocked.Increment(ref publishersDone);
+                }
+            })));
+        }
+
+        for (int j = 0; j < joiners.Length; j++)
+        {
+            int joiner = j;
+            threads.Add(new Thread(() => Guard(failures, () =>
+            {
+                Gate.Wait(ref ready, threadCount);
+                for (int i = 0; i < joinersPerThread; i++)
+                {
+                    // One connection after every few hundred publishes, the last long before the publishers stop.
+                    WaitForProgress(ref published, (i + 1) * (stopSubscribingAt / joinersPerThread), ref publishersDone,
+                        topicCount);
+                    MqttWireConnection connection = joiners[joiner][i].Connection.ShouldNotBeNull();
+                    foreach (string filter in filters)
+                    {
+                        router.Subscribe(connection, filter, new MqttSubscribeOptions(MqttQoS.AtMostOnce)).ShouldBeTrue();
+                    }
+                }
+            })));
+        }
+
+        for (int c = 0; c < churned.Length; c++)
+        {
+            int churner = c;
+            threads.Add(new Thread(() => Guard(failures, () =>
+            {
+                Gate.Wait(ref ready, threadCount);
+                subscribedAtTheEnd[churner] = ChurnWithOptions(router, churned[churner], filters, seed: churner,
+                    ref published, stopSubscribingAt, ref publishersDone, topicCount);
+            })));
+        }
+
+        // Act
+        foreach (Thread thread in threads)
+        {
+            thread.Start();
+        }
+
+        foreach (Thread thread in threads)
+        {
+            thread.Join(BoundedWaits.Limit).ShouldBeTrue("A thread of the stress test did not end.");
+        }
+
+        // Assert
+        failures.ShouldBeEmpty();
+        router.RetainedCount.ShouldBe(topicCount);
+        router.RetainedBytes.ShouldBe(topicCount * (3 + PayloadLength));
+        foreach (TestConnection link in joiners.SelectMany(static links => links))
+        {
+            await link.WhenSendPathIdleAsync();
+            List<(bool Retained, int Sequence)>[] got = ReadNumbered(link.TakeWritten(), topicCount);
+            for (int t = 0; t < topicCount; t++)
+            {
+                // Sent before the subscription was there: nothing published can have come first.
+                got[t][0].Retained.ShouldBeTrue($"topic {t}");
+                got[t][^1].Sequence.ShouldBe(messages - 1, $"topic {t}");
+                ShouldRiseAsPublished(got[t], $"topic {t}");
+            }
+        }
+
+        for (int c = 0; c < churned.Length; c++)
+        {
+            for (int i = 0; i < churnedPerThread; i++)
+            {
+                await churned[c][i].WhenSendPathIdleAsync();
+                List<(bool Retained, int Sequence)>[] got = ReadNumbered(churned[c][i].TakeWritten(), topicCount);
+                for (int t = 0; t < topicCount; t++)
+                {
+                    ShouldRiseAsPublished(got[t], $"churner {c}, connection {i}, topic {t}");
+                    if (subscribedAtTheEnd[c][i][t])
+                    {
+                        got[t][^1].Sequence.ShouldBe(messages - 1, $"churner {c}, connection {i}, topic {t}");
+                    }
+                }
+            }
+        }
+
+        harness.AssertBounds();
+    }
+
+    /// <summary>
+    /// Opens the connections of several threads.
+    /// </summary>
+    /// <param name="harness">
+    /// The harness.
+    /// </param>
+    /// <param name="prefix">
+    /// The start of each client id.
+    /// </param>
+    /// <param name="threads">
+    /// The number of threads.
+    /// </param>
+    /// <param name="perThread">
+    /// The number of connections of each thread.
+    /// </param>
+    /// <returns>
+    /// The connections, by thread.
+    /// </returns>
+    private static TestConnection[][] Open(ServerHarness harness, string prefix, int threads, int perThread)
+    {
+        TestConnection[][] connections = new TestConnection[threads][];
+        for (int t = 0; t < threads; t++)
+        {
+            connections[t] = new TestConnection[perThread];
+            for (int i = 0; i < perThread; i++)
+            {
+                connections[t][i] = harness.Connect($"{prefix}{t}-{i}");
+            }
+        }
+
+        return connections;
+    }
+
+    /// <summary>
+    /// Builds the payload of a numbered message: its topic's index and its sequence number.
+    /// </summary>
+    /// <param name="topic">
+    /// The index of the topic.
+    /// </param>
+    /// <param name="sequence">
+    /// The sequence number.
+    /// </param>
+    /// <returns>
+    /// A new array of <see cref="PayloadLength"/> bytes.
+    /// </returns>
+    private static byte[] Numbered(int topic, int sequence)
+    {
+        byte[] payload = new byte[PayloadLength];
+        BinaryPrimitives.WriteInt32BigEndian(payload, topic);
+        BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(4), sequence);
+        return payload;
+    }
+
+    /// <summary>
+    /// Spins until the publishers have published a number of messages, or have all stopped.
+    /// </summary>
+    /// <param name="published">
+    /// The number of messages published so far, by all publishers together.
+    /// </param>
+    /// <param name="atLeast">
+    /// The number to wait for.
+    /// </param>
+    /// <param name="publishersDone">
+    /// The number of publishers that have stopped.
+    /// </param>
+    /// <param name="publishers">
+    /// The number of publishers.
+    /// </param>
+    private static void WaitForProgress(ref int published, int atLeast, ref int publishersDone, int publishers)
+    {
+        SpinWait spin = default;
+        while (Volatile.Read(ref published) < atLeast && Volatile.Read(ref publishersDone) < publishers)
+        {
+            spin.SpinOnce();
+        }
+    }
+
+    /// <summary>
+    /// Subscribes one thread's connections to the publishers' topics, with every Retain Handling in turn, and
+    /// unsubscribes them, in a random order, until the publishers have published a number of messages.
+    /// </summary>
+    /// <param name="router">
+    /// The router.
+    /// </param>
+    /// <param name="connections">
+    /// The connections of this thread; no other thread changes their subscriptions.
+    /// </param>
+    /// <param name="filters">
+    /// The publishers' topics.
+    /// </param>
+    /// <param name="seed">
+    /// The seed of this thread's order.
+    /// </param>
+    /// <param name="published">
+    /// The number of messages published so far.
+    /// </param>
+    /// <param name="until">
+    /// The number of published messages at which this thread stops.
+    /// </param>
+    /// <param name="publishersDone">
+    /// The number of publishers that have stopped.
+    /// </param>
+    /// <param name="publishers">
+    /// The number of publishers.
+    /// </param>
+    /// <returns>
+    /// For each connection and each topic, whether this thread left the connection subscribed to it.
+    /// </returns>
+    private static bool[][] ChurnWithOptions(MqttTopicRouter router, TestConnection[] connections, string[] filters,
+        int seed, ref int published, int until, ref int publishersDone, int publishers)
+    {
+        Random random = new(seed);
+        bool[][] subscribed = new bool[connections.Length][];
+        for (int i = 0; i < connections.Length; i++)
+        {
+            subscribed[i] = new bool[filters.Length];
+        }
+
+        while (Volatile.Read(ref published) < until && Volatile.Read(ref publishersDone) < publishers)
+        {
+            int i = random.Next(connections.Length);
+            int t = random.Next(filters.Length);
+            MqttWireConnection connection = connections[i].Connection.ShouldNotBeNull();
+            int step = random.Next(4);
+            if (step == 3)
+            {
+                router.Unsubscribe(connection, filters[t]).ShouldBe(subscribed[i][t]);
+                subscribed[i][t] = false;
+                continue;
+            }
+
+            // Retain Handling 0, 1 or 2, by the step.
+            MqttSubscribeOptions options = new(MqttQoS.AtMostOnce, retainHandling: (MqttRetainHandling)step);
+            router.Subscribe(connection, filters[t], options).ShouldBeTrue();
+            subscribed[i][t] = true;
+        }
+
+        return subscribed;
+    }
+
+    /// <summary>
+    /// Reads the numbered messages one connection was sent and sorts them by topic, in the order they were written.
+    /// </summary>
+    /// <param name="written">
+    /// Everything the server wrote to the connection: QoS 0 deliveries of <see cref="PacketLength"/> bytes each.
+    /// </param>
+    /// <param name="topics">
+    /// The number of topics.
+    /// </param>
+    /// <returns>
+    /// For each topic, its messages as the connection got them: whether the retain flag was set, which marks a
+    /// message from the store, and the sequence number.
+    /// </returns>
+    private static List<(bool Retained, int Sequence)>[] ReadNumbered(byte[] written, int topics)
+    {
+        (written.Length % PacketLength).ShouldBe(0);
+        List<(bool Retained, int Sequence)>[] got = new List<(bool Retained, int Sequence)>[topics];
+        for (int t = 0; t < topics; t++)
+        {
+            got[t] = [];
+        }
+
+        for (int offset = 0; offset < written.Length; offset += PacketLength)
+        {
+            (written[offset] & 0xFE).ShouldBe(0x30);
+            ReadOnlySpan<byte> payload = written.AsSpan(offset + PacketLength - PayloadLength, PayloadLength);
+            got[BinaryPrimitives.ReadInt32BigEndian(payload)]
+                .Add(((written[offset] & 0x01) != 0, BinaryPrimitives.ReadInt32BigEndian(payload[4..])));
+        }
+
+        return got;
+    }
+
+    /// <summary>
+    /// Asserts that what a connection got of one topic as publishes, the messages without the retain flag, rises
+    /// strictly: no publish came twice or out of its publisher's order.
+    /// </summary>
+    /// <param name="got">
+    /// The messages of one topic, in the order they were written.
+    /// </param>
+    /// <param name="what">
+    /// What is named when the assertion fails.
+    /// </param>
+    private static void ShouldRiseAsPublished(List<(bool Retained, int Sequence)> got, string what)
+    {
+        int last = -1;
+        foreach ((bool retained, int sequence) in got)
+        {
+            if (retained)
+            {
+                continue;
+            }
+
+            sequence.ShouldBeGreaterThan(last, what);
+            last = sequence;
+        }
+    }
+
+    /// <summary>
     /// Subscribes, unsubscribes and removes one thread's connections in a random order until the publishers are
     /// done: to the publishers' topic, and to a topic of each connection's own, so that a connection's own list
     /// changes as well.

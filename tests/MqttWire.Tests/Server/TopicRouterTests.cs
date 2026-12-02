@@ -696,8 +696,8 @@ public sealed class TopicRouterTests
         // Arrange
         ServerHarness harness = ServerHarness.Create();
         MqttTopicRouter router = new();
-        harness.Handler.Subscribe = (connection, filter, requested) => router.Subscribe(connection, filter, requested)
-            ? MqttSubscribeResult.Granted(requested)
+        harness.Handler.Subscribe = (connection, filter, options) => router.Subscribe(connection, filter, options.QoS)
+            ? MqttSubscribeResult.Granted(options.QoS)
             : MqttSubscribeResult.Refuse(MqttReasonCode.WildcardSubscriptionsNotSupported);
         harness.Handler.Unsubscribe = (connection, filter) => router.Unsubscribe(connection, filter);
         harness.Handler.Publish = (connection, in publish) =>

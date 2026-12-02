@@ -3,7 +3,7 @@
 namespace MqttWire.Server.Internal;
 
 /// <summary>
-/// A message the host handed to <see cref="MqttWireConnection.TrySend"/>, kept until it has been written. The topic
+/// A message the host handed to <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, kept until it has been written. The topic
 /// and the payload are the host's memory (design 6.8 rule 2): they are referenced, never copied into a pool and
 /// never changed.
 /// </summary>
@@ -16,5 +16,17 @@ namespace MqttWire.Server.Internal;
 /// <param name="QoS">
 /// The QoS to deliver with, already lowered to <see cref="MqttWireServerOptions.MaxQoS"/>.
 /// </param>
+/// <param name="Retain">
+/// The retain flag the PUBLISH is written with, as the host gave it. It lies beside <paramref name="QoS"/> in bytes
+/// the value had spare, so a waiting message is no larger for it.
+/// </param>
+/// <param name="ExpiresAtSecond">
+/// When the message's lifetime ends, as a whole second of the server's clock counted from the server's start
+/// (<see cref="MqttWireServer.StartedAt"/>); 0 for a message that does not expire. A message that waits until that
+/// second is dropped instead of written. It is kept in whole seconds, which is what a Message Expiry Interval is
+/// counted in, so that it fits the four bytes the value still had spare: a waiting message stays 32 bytes. The end
+/// is rounded down, so a message is never written after its time and can be dropped up to a second before it.
+/// </param>
 [StructLayout(LayoutKind.Auto)]
-internal readonly record struct PendingDelivery(MqttTopic Topic, ReadOnlyMemory<byte> Payload, MqttQoS QoS);
+internal readonly record struct PendingDelivery(MqttTopic Topic, ReadOnlyMemory<byte> Payload, MqttQoS QoS,
+    bool Retain = false, uint ExpiresAtSecond = 0);

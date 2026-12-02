@@ -73,7 +73,7 @@ public sealed partial class MqttWireConnection
     /// </summary>
     /// <remarks>
     /// It cannot throw, so it runs at most once per holder: no catch site sees an exception from it and calls it
-    /// again, a thread-pool work item never fails, and a host's <see cref="TrySend"/> gets no exception. When it
+    /// again, a thread-pool work item never fails, and a host's <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> gets no exception. When it
     /// returns, the connection is Closing or later, the link is aborted, and the send path has been given up through
     /// the Closing step. Each call it makes that could throw is guarded: the close's own throw can come only after its
     /// move to Closing (the clock), the abort and the pool's return are swallowed, the Closing step neither reads the

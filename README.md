@@ -52,9 +52,11 @@ What it does not do:
   `MqttTopicRouter`, an optional table for exact topics ([below](#routing-between-clients)).
 - **No sessions that survive a reconnect.** Nothing is stored for a client that is away, and
   nothing is sent a second time. QoS 1 and 2 are complete exchanges inside one connection.
-- No retained messages (the retain flag is passed to your handler), no Will messages, topic
-  aliases, shared subscriptions, subscription identifiers, enhanced authentication or WebSocket
-  compression.
+- **No retained messages in the server.** It stores none: it passes the retain flag of a publish
+  and the retain options of a subscription to your handler, which keeps them itself or with
+  `MqttTopicRouter` ([below](#retained-messages)).
+- No Will messages, topic aliases, shared subscriptions, subscription identifiers, enhanced
+  authentication or WebSocket compression.
 - No raw TCP endpoint and no MQTT 3.x: MQTT 5 over WebSockets only.
 - No metrics and no limits across connections. The log says why each connection ended.
 
@@ -81,10 +83,10 @@ public sealed class EchoHandler : IMqttWireHandler
     public MqttAdmitResult OnAdmit(MqttWireConnection connection, MqttWireConnection? replaces) =>
         MqttAdmitResult.Accepted;   // a new connection with the same client id takes over the old one
 
-    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested)
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options)
     {
-        Subscriptions(connection)[topicFilter] = requested;
-        return MqttSubscribeResult.Granted(requested);
+        Subscriptions(connection)[topicFilter] = options.QoS;   // the QoS the client asked for
+        return MqttSubscribeResult.Granted(options.QoS);
     }
 
     public void OnUnsubscribe(MqttWireConnection connection, string topicFilter) =>
@@ -126,11 +128,17 @@ public sealed class EchoHandler : IMqttWireHandler
   a refusal with `0x87` (not authorized).
 - The server keeps no record of subscriptions: remembering them, and sending at no higher QoS
   than you granted, is the handler's, or the router's when the handler uses one.
+- `OnSubscribe` gets what the client asked for the filter: `options.QoS`, and the MQTT 5 options
+  `NoLocal`, `RetainAsPublished` and `RetainHandling`. The server does nothing with the three
+  options itself: what they mean is the handler's to do, or the router's.
 - `TrySend` returns at once, whatever the network does: `Taken`, `NotOpen`, `TooLarge` or
   `Evicted`. It keeps the topic and the payload you give it and does not copy them when it takes
   the message, so one payload can be handed to any number of connections; do not change it
   afterwards. When a message is written, a packet of at most 16,384 bytes is copied once into a
   pooled buffer, for each connection; a larger payload is written from your memory, in pieces. Keep an `MqttTopic` you send to often.
+  `TrySend(topic, payload, qos, retain)` writes the PUBLISH with the retain flag you give; without
+  it the flag is 0. `TrySend(topic, payload, qos, retain, expiresIn)` gives the message a lifetime:
+  it is written with what is left of it, and dropped should it still wait when it ends.
 - `MqttWireServer` (from dependency injection; your handler may take it in its constructor)
   finds a connection by client id with `TryGetConnection` and counts the connections with
   `ConnectionCount`. Both include a
@@ -183,9 +191,9 @@ public sealed class ChatHandler : IMqttWireHandler
 {
     private readonly MqttTopicRouter _router = new();
 
-    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
-        MayJoin(connection, topicFilter) && _router.Subscribe(connection, topicFilter, requested)
-            ? MqttSubscribeResult.Granted(requested)
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options) =>
+        MayJoin(connection, topicFilter) && _router.Subscribe(connection, topicFilter, options)
+            ? MqttSubscribeResult.Granted(options.QoS)
             : MqttSubscribeResult.NotAuthorized;
 
     public void OnUnsubscribe(MqttWireConnection connection, string topicFilter) =>
@@ -198,7 +206,8 @@ public sealed class ChatHandler : IMqttWireHandler
             return MqttPublishResult.Refuse(MqttReasonCode.NotAuthorized);
         }
 
-        _router.Publish(publish);   // to every subscriber of the topic, the publisher included
+        // To every subscriber of the topic; the publisher too, unless its subscription asked for No Local.
+        _router.PublishFrom(connection, publish);
         return MqttPublishResult.Accepted;
     }
 
@@ -212,13 +221,19 @@ public sealed class ChatHandler : IMqttWireHandler
 - **Exact topics only.** `Subscribe` returns `false`, and adds nothing, for a filter with the
   wildcard `+` or `#`, for a shared subscription (`$share/...`) and for a topic no message can
   be sent to; your handler refuses it in the SUBACK. It also returns `false` for a connection
-  that is closing or has ended. It stores no retained message.
-- **`Publish` does the two things a handler most easily gets wrong.** It copies the payload
-  once, for all recipients, and only when the topic has a subscriber; and it sends to each at the
-  lower of the message's QoS and the QoS you passed to `Subscribe`. It returns how many
-  connections took the message. Pass `except: connection` to leave the publisher out. A second
-  `Publish(MqttTopic, ReadOnlyMemory<byte>, MqttQoS)` sends a message of your own, and copies
-  nothing.
+  that is closing or has ended.
+- **Pass the subscription's options on.** `Subscribe(connection, topicFilter, options)` keeps
+  No Local and Retain As Published with the subscription and honours them when a message is
+  sent on. `Subscribe(connection, topicFilter, qos)` is for a subscription you make yourself,
+  with no option.
+- **`PublishFrom` does what a handler most easily gets wrong.** It copies the payload once, for
+  all recipients, and only when the topic has a subscriber; it sends to each at the lower of the
+  message's QoS and the QoS of the subscription; it leaves the publisher out when its own
+  subscription asked for No Local, and so a connection that has the publisher's client id; and it gives a subscriber that asked for Retain As Published
+  the retain flag of the publish, and the others 0. It returns how many connections took the
+  message. `Publish(publish, except: connection)` is for a rule of your own: it leaves that
+  connection out whatever it asked for. `Publish(MqttTopic, ReadOnlyMemory<byte>, MqttQoS)`
+  sends a message of your own, and copies nothing.
 - **Finding the subscribers takes no lock and makes no string.** A publish finds them by the
   topic's bytes, so publishes never wait for each other at the table, and a subscriber that
   cannot take a message is closed by `TrySend` without stopping the others. `Subscribe`,
@@ -227,6 +242,7 @@ public sealed class ChatHandler : IMqttWireHandler
   path for a moment, so two publishes with a recipient in common take turns at that connection.
 - **A publish that runs while a subscription changes may or may not see the change,** but no
   connection gets one publish twice, also when it unsubscribes and subscribes again meanwhile.
+  The one exception is a retained message stored just as a connection subscribes (below).
 - **Call `Remove` from `OnClosed`.** The router keeps a subscriber, and sends to it, until then.
   `OnClosed` is called only for a connection `OnAdmit` accepted: if you subscribe a connection
   inside `OnAdmit`, do it only once you have decided to accept, and call `Remove` yourself when
@@ -235,6 +251,62 @@ public sealed class ChatHandler : IMqttWireHandler
   subscribed to nothing is not in it. A connection's one subscription to a topic others share
   takes 165 to 190 bytes, and one to a topic of its own 360 to 415
   ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-topic-router.md)).
+
+### Retained messages
+
+The router also keeps the last retained message of each topic, so that a client that subscribes
+gets it at once. One more call in `OnPublish`, before the publish is sent on:
+
+```csharp
+    public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
+    {
+        if (!_router.IsSubscribed(connection, publish.Topic))
+        {
+            return MqttPublishResult.Refuse(MqttReasonCode.NotAuthorized);
+        }
+
+        // Keeps a publish that has the retain flag; does nothing for one that has not.
+        if (_router.Retain(publish) == MqttRetainResult.Full)
+        {
+            return MqttPublishResult.Refuse(MqttReasonCode.QuotaExceeded);   // and it is not sent on
+        }
+
+        _router.PublishFrom(connection, publish);
+        return MqttPublishResult.Accepted;
+    }
+```
+
+- **`Retain` keeps one message for a topic.** A publish with the retain flag replaces what was
+  kept; one with an empty payload removes it; one without the flag changes nothing. It answers
+  `Stored`, `Unchanged` (the same payload and QoS again, which costs no copy), `Cleared`,
+  `NotRetained` or `Full`. Whether a client may set a retained message is your check, before
+  the call.
+- **A subscriber is sent it as its Retain Handling says:** at every subscribe, only when the
+  subscription is new, or never. It arrives with the retain flag 1, at the lower of its QoS and
+  the subscription's. A new subscription gets it before any publish; inside `OnSubscribe` it can
+  reach the client before the SUBACK, which MQTT allows. A message stored just as a connection
+  subscribes can reach it twice: once from the store, with the flag 1, and once as the publish.
+- **There are limits, and a full store drops nothing.** `new MqttTopicRouter(new MqttTopicRouterOptions { ... })`
+  sets `MaxRetainedMessages` (10,000 by default) and `MaxRetainedBytes` (16 MiB, the topic and
+  the payload of each). A message that would pass one is `Full`, and what was kept stays. Refuse
+  that publish and do not send it on, as above: otherwise the subscribers of that moment hold one
+  message and the next subscriber is sent another.
+- **A message is kept no longer than its Message Expiry Interval,** which a handler can also
+  read: `publish.MessageExpiryInterval`. A subscriber is sent it with what is left of that
+  lifetime, and not after it: it is dropped should it still wait for the client when it ends.
+- **The store is in memory.** To keep the messages across a restart, call
+  `Retain(publish, out MqttRetainedMessage stored)` and hand `stored` to a writer of your own
+  for `Stored`, and its topic for `Cleared`: its topic and its payload are the router's own
+  copies and stay valid after `OnPublish` returns. At start, give each record back with
+  `Retain(MqttTopic, ReadOnlySpan<byte>, MqttQoS, TimeSpan? expiresIn)`, which copies the
+  payload.
+- **A host without the router** has what it needs to keep its own: the options in `OnSubscribe`,
+  `publish.Retain` and `publish.MessageExpiryInterval` in `OnPublish`, and the retain flag on
+  `TrySend`.
+- A retained message costs its topic and its payload and about 190 to 220 bytes more
+  ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-retained-messages.md)).
+  MqttWire's own client does not set the retain flag or the subscription options yet; other
+  MQTT 5 clients do.
 
 ### Sample: a group chat
 

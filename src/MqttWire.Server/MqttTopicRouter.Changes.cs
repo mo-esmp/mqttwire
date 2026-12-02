@@ -16,9 +16,12 @@ public sealed partial class MqttTopicRouter
     private const int MaxUtf8BytesPerChar = 3;
 
     /// <summary>
-    /// Subscribes a connection to an exact topic, or replaces the QoS of the subscription it has. For
-    /// <see cref="IMqttWireHandler.OnSubscribe"/>, after the host's own check; a host may also call it of its own
-    /// accord, from <see cref="IMqttWireHandler.OnAdmit"/> on.
+    /// Subscribes a connection to an exact topic with no option, or replaces the QoS of the subscription it has and
+    /// takes its options away. For a host that subscribes a connection of its own accord, from
+    /// <see cref="IMqttWireHandler.OnAdmit"/> on; inside <see cref="IMqttWireHandler.OnSubscribe"/> a host passes the
+    /// options it is given to <see cref="Subscribe(MqttWireConnection, string, MqttSubscribeOptions)"/>. It is that
+    /// method with the options of a plain subscription: the topic's retained message is sent
+    /// (<see cref="MqttRetainHandling.SendOnSubscribe"/>), and neither Retain As Published nor No Local is kept.
     /// </summary>
     /// <remarks>
     /// The subscription stays until <see cref="Unsubscribe"/> or <see cref="Remove"/> takes it away, and the host
@@ -63,6 +66,72 @@ public sealed partial class MqttTopicRouter
             throw new ArgumentOutOfRangeException(nameof(qos), qos, "A subscription is granted at QoS 0, 1 or 2.");
         }
 
+        return Subscribe(connection, topicFilter, new MqttSubscribeOptions(qos));
+    }
+
+    /// <summary>
+    /// Subscribes a connection to an exact topic with the options the client asked for, or replaces the options of
+    /// the subscription it has, and sends the topic's retained message when the options say so. For
+    /// <see cref="IMqttWireHandler.OnSubscribe"/>, after the host's own check, with the options that method is
+    /// given; a host that grants less than was asked passes
+    /// <see cref="MqttSubscribeOptions.WithQoS"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The subscription is made as by <see cref="Subscribe(MqttWireConnection, string, MqttQoS)"/>, whose remarks on
+    /// <see cref="Remove"/> and on <see cref="IMqttWireHandler.OnAdmit"/> hold here too. Retain As Published and No
+    /// Local are kept with it: <see cref="PublishFrom"/> and
+    /// <see cref="Publish(in MqttPublish, MqttWireConnection?)"/> follow the one, and <see cref="PublishFrom"/> the
+    /// other.
+    /// </para>
+    /// <para>
+    /// The retained message of the topic, if there is one whose lifetime has not passed, is sent by the Retain
+    /// Handling of <paramref name="options"/>: <see cref="MqttRetainHandling.SendOnSubscribe"/> always, also to a
+    /// subscription that was there (MQTT-3.8.4-4); <see cref="MqttRetainHandling.SendIfNew"/> only when the
+    /// connection was not subscribed to the topic; <see cref="MqttRetainHandling.DoNotSend"/> never. It goes out
+    /// with the retain flag 1, at the lower of the QoS it was kept with and the QoS of <paramref name="options"/>,
+    /// and counts against the connection's outgoing limits like any message.
+    /// </para>
+    /// <para>
+    /// What a client can rely on about the order. A new subscription is handed its retained message before any
+    /// publish the subscription brings: the message is sent first and the subscription made afterwards. A message
+    /// that is stored while this call runs is sent as well, with the retain flag 1, and can come after publishes
+    /// that were sent meanwhile; at most 8 retained messages are sent by one call. A subscription that was there
+    /// gets the retained message among the publishes it already gets. A message that is removed while this call runs
+    /// can still be sent. Inside <see cref="IMqttWireHandler.OnSubscribe"/> all of it can reach the client before
+    /// the SUBACK, which MQTT allows (3.8.4).
+    /// </para>
+    /// <para>
+    /// Whether the subscription is new is what the call finds when it begins. The handler calls of one connection
+    /// come one at a time, so the answer is the right one there; a host that subscribes one connection to one topic
+    /// from two threads at once can have <see cref="MqttRetainHandling.SendIfNew"/> answered either way. A
+    /// connection that is not open yet, inside <see cref="IMqttWireHandler.OnAdmit"/>, is subscribed and is sent
+    /// nothing, now or later.
+    /// </para>
+    /// </remarks>
+    /// <param name="connection">
+    /// The subscribing connection.
+    /// </param>
+    /// <param name="topicFilter">
+    /// The filter the client asked for. Only an exact topic is added.
+    /// </param>
+    /// <param name="options">
+    /// The options of the subscription. Its QoS is the QoS granted, as <c>qos</c> is for
+    /// <see cref="Subscribe(MqttWireConnection, string, MqttQoS)"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the connection is subscribed to the topic now, whatever became of the retained
+    /// message. <see langword="false"/> when nothing changed, for the reasons
+    /// <see cref="Subscribe(MqttWireConnection, string, MqttQoS)"/> gives. No retained message is sent for a filter
+    /// that is not added; one may have been sent to a connection that was closing as the call began.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="connection"/> or <paramref name="topicFilter"/> is <see langword="null"/>.
+    /// </exception>
+    public bool Subscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(topicFilter);
         if (topicFilter.Length > ServerLimits.MaxTopicBytes)
         {
             // Every character is at least one byte of UTF-8.
@@ -73,7 +142,8 @@ public sealed partial class MqttTopicRouter
         try
         {
             Span<byte> utf8 = rented is null ? stackalloc byte[TopicChecks.StackTopicBytes] : rented;
-            return TryEncodeExactTopic(topicFilter, utf8, out int length) && Add(connection, utf8[..length], qos);
+            return TryEncodeExactTopic(topicFilter, utf8, out int length)
+                && AddAndSendRetained(connection, utf8[..length], options);
         }
         finally
         {
@@ -205,7 +275,7 @@ public sealed partial class MqttTopicRouter
         MqttTopic.TryEncode(topicFilter, destination, out written) && !Topics.IsShared(destination[..written]);
 
     /// <summary>
-    /// Adds a subscription, or replaces its QoS, under the lock.
+    /// Adds a subscription, or replaces its options, under the lock.
     /// </summary>
     /// <param name="connection">
     /// The subscribing connection.
@@ -213,14 +283,20 @@ public sealed partial class MqttTopicRouter
     /// <param name="utf8Topic">
     /// The topic as UTF-8, already validated.
     /// </param>
-    /// <param name="qos">
-    /// The QoS granted.
+    /// <param name="options">
+    /// What the subscription keeps of its options: the QoS granted, No Local and Retain As Published
+    /// (<see cref="MqttSubscribeOptions.SubscriptionBits"/>).
+    /// </param>
+    /// <param name="isNew">
+    /// Whether the connection was not subscribed to the topic before; <see langword="false"/> when its subscription
+    /// had its options replaced, and when nothing changed.
     /// </param>
     /// <returns>
     /// <see langword="false"/> when the connection is closing or has ended; nothing changes then.
     /// </returns>
-    private bool Add(MqttWireConnection connection, ReadOnlySpan<byte> utf8Topic, MqttQoS qos)
+    private bool Add(MqttWireConnection connection, ReadOnlySpan<byte> utf8Topic, byte options, out bool isNew)
     {
+        isNew = false;
         lock (_gate)
         {
             // A connection moves to Closing before its OnClosed is called, and never back. So whichever of this
@@ -237,9 +313,11 @@ public sealed partial class MqttTopicRouter
             int index = isNewRoute || isNewConnection ? -1 : routes.IndexOf(route);
             if (index >= 0)
             {
-                route.SetQoS(routes.SlotAt(index), qos);
+                route.SetOptions(routes.SlotAt(index), options);
                 return true;
             }
+
+            isNew = true;
 
             if (routes.IsFull)
             {
@@ -251,7 +329,7 @@ public sealed partial class MqttTopicRouter
                 route.Rebuild(_connections);
             }
 
-            routes.Add(route, route.Add(connection, entryIndex: routes.Used, qos));
+            routes.Add(route, route.Add(connection, entryIndex: routes.Used, options));
             if (isNewConnection)
             {
                 _connections.TryAdd(connection, routes);

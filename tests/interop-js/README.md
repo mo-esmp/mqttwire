@@ -8,7 +8,9 @@ exact-topic fan-out handler, which `host.mjs` starts as a process of its own on 
 They cover QoS 0, 1 and 2 in both directions, the CONNACK properties, a refused user name
 (`0x86`), a takeover (`0x8E`), a publish over the server's limit (`0x97`, and the connection
 stays open), a payload of 200,000 bytes, two hundred QoS 2 publishes in a row, and the host
-stopping (`0x8B`).
+stopping (`0x8B`). They also cover retained messages: one is sent to a later subscriber with the
+retain flag, at each QoS and before the SUBACK; Retain Handling 2 gets none; an empty payload
+removes one; and a client that asked for No Local does not get its own publish back.
 
 ## Running them
 

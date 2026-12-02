@@ -59,7 +59,7 @@ public enum MqttCloseReason
     ReceiveMaximumPassed,
 
     /// <summary>
-    /// A message handed to <see cref="MqttWireConnection.TrySend"/> was larger than the client accepts, or than
+    /// A message handed to <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> was larger than the client accepts, or than
     /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>.
     /// </summary>
     MessageTooLargeToSend,

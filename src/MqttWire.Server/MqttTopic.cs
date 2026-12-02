@@ -1,5 +1,6 @@
 ﻿using System.Buffers;
 using System.Runtime.InteropServices;
+using System.Text;
 using MqttWire.Client;
 using MqttWire.Codec;
 using MqttWire.Server.Internal;
@@ -27,9 +28,10 @@ public readonly struct MqttTopic
     private MqttTopic(byte[] utf8) => _utf8 = utf8;
 
     /// <summary>
-    /// Gets the topic as UTF-8 bytes; empty for the default value.
+    /// Gets the topic as UTF-8 bytes; empty for the default value. The bytes are the topic's own and never change,
+    /// so a host may read them at any time, to write the topic to a storage of its own for one.
     /// </summary>
-    internal ReadOnlySpan<byte> Utf8 => _utf8;
+    public ReadOnlySpan<byte> Utf8 => _utf8;
 
     /// <summary>
     /// Gets a value indicating whether this is the default value, which holds no topic.
@@ -140,4 +142,12 @@ public readonly struct MqttTopic
 
         return new MqttTopic(utf8: utf8);
     }
+
+    /// <summary>
+    /// Gives the topic as a string. Allocates; prefer <see cref="Utf8"/> on hot paths.
+    /// </summary>
+    /// <returns>
+    /// The topic name; an empty string for the default value.
+    /// </returns>
+    public override string ToString() => _utf8 is null ? string.Empty : Encoding.UTF8.GetString(bytes: _utf8);
 }

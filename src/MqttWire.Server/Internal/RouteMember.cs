@@ -11,7 +11,7 @@ namespace MqttWire.Server.Internal;
 /// A slot is filled once, and only then counted in its array's header, with a volatile write: a reader walks the
 /// slots the header counts, so every slot it reads is whole. A slot is emptied by clearing <see cref="Connection"/>
 /// alone and is never filled again; the members that are left move to a new array instead. So no reader ever
-/// pairs one member's connection with another member's QoS.
+/// pairs one member's connection with another member's options.
 /// </para>
 /// <para>
 /// The first slot of an array is its header and holds no member: its <see cref="Connection"/> stays
@@ -37,8 +37,10 @@ internal struct RouteMember
     public int EntryIndex;
 
     /// <summary>
-    /// The QoS the subscription was granted. Subscribing again replaces it in place: one byte, so a reader sees the
-    /// old value or the new one.
+    /// What the subscription keeps of its options (<see cref="MqttSubscribeOptions.SubscriptionBits"/>): the QoS it
+    /// was granted in bits 0 and 1, No Local in bit 2 and Retain As Published in bit 3. Subscribing again replaces
+    /// it in place: it is one byte, so a reader sees the old options or the new ones, never the QoS of one subscribe
+    /// with an option of another.
     /// </summary>
-    public MqttQoS QoS;
+    public byte Options;
 }

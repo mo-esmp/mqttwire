@@ -3,7 +3,8 @@
 namespace MqttWire.Codec;
 
 /// <summary>
-/// What is written into a PUBLISH. MqttWire never writes PUBLISH properties, so the property length is always 0.
+/// What is written into a PUBLISH. The one property MqttWire writes is the Message Expiry Interval, and only
+/// when <see cref="MessageExpiryInterval"/> is set: otherwise the property length is 0.
 /// </summary>
 [StructLayout(LayoutKind.Auto)]
 internal readonly ref struct PublishFields
@@ -46,4 +47,12 @@ internal readonly ref struct PublishFields
     /// The packet identifier: 0 at QoS 0, from 1 to 65,535 at QoS 1 and 2; the encoder refuses anything else.
     /// </summary>
     public ushort PacketIdentifier { get; init; }
+
+    /// <summary>
+    /// The Message Expiry Interval in seconds, written as the packet's one property (identifier 0x02, five bytes
+    /// with it); or <see langword="null"/>, the default, to write no property. Only the server sets it, for a
+    /// delivery whose host gave it a lifetime, to what is left of that lifetime when the packet is written
+    /// (MQTT 5, 3.3.2.3.3). The client never sets it.
+    /// </summary>
+    public uint? MessageExpiryInterval { get; init; }
 }

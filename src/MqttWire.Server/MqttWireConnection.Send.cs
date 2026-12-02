@@ -20,7 +20,7 @@ public sealed partial class MqttWireConnection
 {
     /// <summary>
     /// How many packets a caller writes on its own thread, while the writes complete at once, before it hands the
-    /// send path to the thread pool, so that a host's <see cref="TrySend"/>, or the read loop, never writes for ever
+    /// send path to the thread pool, so that a host's <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, or the read loop, never writes for ever
     /// for the callers that keep adding behind it. The pieces of one PUBLISH count as one packet.
     /// </summary>
     private const int InlineWrites = 16;
@@ -79,20 +79,28 @@ public sealed partial class MqttWireConnection
     /// <param name="qos">
     /// The QoS to deliver with, already lowered to <see cref="MqttWireServerOptions.MaxQoS"/>.
     /// </param>
+    /// <param name="retain">
+    /// The retain flag the PUBLISH is written with.
+    /// </param>
+    /// <param name="expiresAtSecond">
+    /// The second at which the message's lifetime ends (<see cref="PendingDelivery.ExpiresAtSecond"/>), or 0 for a
+    /// message that does not expire.
+    /// </param>
     /// <returns>
     /// <see cref="MqttSendResult.Taken"/> when the message was written or waits; otherwise why it was not taken. A
     /// message that was not taken is held nowhere. A fault inside MqttWire while the message is decided on or encoded
     /// (an object pool or the buffer pool throws, <see cref="FaultSendPath"/>) is not thrown: it ends the connection,
     /// and the result is <see cref="MqttSendResult.NotOpen"/>.
     /// </returns>
-    private MqttSendResult TakeDelivery(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos)
+    private MqttSendResult TakeDelivery(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
+        uint expiresAtSecond)
     {
         MqttWireServerOptions options = _server.Options;
         int payloadLength = payload.Length;
         bool tooLarge = IsTooLargeToSend(topic.Utf8.Length, payloadLength, qos, options.MaxOutgoingBytes,
-            _clientMaxPacketSize);
+            _clientMaxPacketSize, hasMessageExpiry: expiresAtSecond != 0);
         long now = qos == MqttQoS.AtMostOnce ? 0 : _server.Time.GetTimestamp();
-        PendingDelivery delivery = new(topic, payload, qos);
+        PendingDelivery delivery = new(topic, payload, qos, retain, expiresAtSecond);
         MqttSendResult result;
         bool write;
         ushort packetIdentifier;
@@ -247,7 +255,8 @@ public sealed partial class MqttWireConnection
     /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>, which is what the message is charged while it is held
     /// (<see cref="GetCharge"/>), so it could never be taken; or a PUBLISH whose
     /// Remaining Length, measured from the real length of its topic, its packet identifier at QoS 1 and 2 and its
-    /// property length (<see cref="PublishCodec.MeasureRemainingLength"/>), is over the 268,435,455 that MQTT can
+    /// property length and its Message Expiry Interval when it has a lifetime
+    /// (<see cref="PublishCodec.MeasureRemainingLength"/>), is over the 268,435,455 that MQTT can
     /// carry; or whose whole packet, fixed header included, is over the Maximum Packet Size the client announced.
     /// Nothing is assumed about the topic: a short one leaves the payload all the room MQTT has. It reads no byte of
     /// the topic or the payload, costs the same whatever their lengths, and cannot overflow: the lengths are added
@@ -268,19 +277,23 @@ public sealed partial class MqttWireConnection
     /// <param name="clientMaxPacketSize">
     /// The Maximum Packet Size the client announced; <see cref="int.MaxValue"/> when it announced none.
     /// </param>
+    /// <param name="hasMessageExpiry">
+    /// Whether the message has a lifetime, so that its PUBLISH carries the five bytes of a Message Expiry Interval.
+    /// </param>
     /// <returns>
     /// <see langword="true"/> when the message can never be sent to this client; <see langword="false"/> when its
     /// PUBLISH can be encoded and the client accepts it.
     /// </returns>
     internal static bool IsTooLargeToSend(int topicLength, int payloadLength, MqttQoS qos, int maxOutgoingBytes,
-        int clientMaxPacketSize)
+        int clientMaxPacketSize, bool hasMessageExpiry = false)
     {
         if ((long)topicLength + payloadLength > maxOutgoingBytes)
         {
             return true;
         }
 
-        long remainingLength = PublishCodec.MeasureRemainingLength(topicLength, qos, payloadLength);
+        long remainingLength = PublishCodec.MeasureRemainingLength(topicLength, qos, payloadLength,
+            hasMessageExpiry);
         if (remainingLength > VariableByteInteger.MaxValue)
         {
             return true;
@@ -307,6 +320,88 @@ public sealed partial class MqttWireConnection
     /// </returns>
     private static int GetCharge(in PendingDelivery delivery) =>
         delivery.Topic.Utf8.Length + delivery.Payload.Length;
+
+    /// <summary>
+    /// Gives the whole second, counted from the server's start, in which a timestamp of the server's clock lies:
+    /// the unit a waiting delivery's lifetime is kept in (<see cref="PendingDelivery.ExpiresAtSecond"/>).
+    /// </summary>
+    /// <param name="timestamp">
+    /// A timestamp of the server's clock, not earlier than the server's start.
+    /// </param>
+    /// <returns>
+    /// The second, rounded down; the most a <see cref="uint"/> holds for a moment later than that.
+    /// </returns>
+    private uint GetSecond(long timestamp)
+    {
+        long second = (timestamp - _server.StartedAt) / _server.Time.TimestampFrequency;
+        return second >= uint.MaxValue ? uint.MaxValue : (uint)second;
+    }
+
+    /// <summary>
+    /// Gives the second in which a lifetime that starts now ends (<see cref="PendingDelivery.ExpiresAtSecond"/>).
+    /// </summary>
+    /// <param name="lifetime">
+    /// The lifetime, more than zero; more than <see cref="Lifetimes.Longest"/> is taken as that.
+    /// </param>
+    /// <returns>
+    /// The second, rounded down, and at least 1: 0 stands for a message that does not expire.
+    /// </returns>
+    private uint GetEndSecond(TimeSpan lifetime)
+    {
+        TimeProvider time = _server.Time;
+        TimeSpan bounded = lifetime > Lifetimes.Longest ? Lifetimes.Longest : lifetime;
+        long end = time.GetTimestamp() + Lifetimes.ToTimestampLength(bounded, time.TimestampFrequency);
+        return Math.Max(1u, GetSecond(end));
+    }
+
+    /// <summary>
+    /// Tells whether a delivery's lifetime has ended at a moment, so that it is dropped instead of written. A
+    /// delivery that does not expire costs no arithmetic.
+    /// </summary>
+    /// <param name="delivery">
+    /// The delivery.
+    /// </param>
+    /// <param name="now">
+    /// A timestamp of the server's clock.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the delivery has a lifetime and <paramref name="now"/> lies in the second it
+    /// ends in, or later.
+    /// </returns>
+    private bool HasExpired(in PendingDelivery delivery, long now) =>
+        delivery.ExpiresAtSecond != 0 && GetSecond(now) >= delivery.ExpiresAtSecond;
+
+    /// <summary>
+    /// Drops the waiting deliveries at the head of the queue whose lifetime has ended (MQTT-3.3.2-5), whether or not
+    /// the client's window has room: such a delivery is not written, takes no packet identifier, and is counted no
+    /// more. Called in the hold of the send path's lock. One further back is dropped when it has become the head.
+    /// </summary>
+    /// <param name="now">
+    /// A timestamp of the server's clock.
+    /// </param>
+    /// <param name="emptied">
+    /// The queue, when its last delivery was dropped, to go back to the pool once the lock is released; otherwise
+    /// what it was.
+    /// </param>
+    /// <returns>
+    /// The queue of the deliveries that still wait, whose first has not expired; <see langword="null"/> when none
+    /// waits.
+    /// </returns>
+    private WaitingDeliveries? DropExpiredDeliveries(long now, ref WaitingDeliveries? emptied)
+    {
+        while (_waiting is { } waiting && HasExpired(waiting.Peek(), now))
+        {
+            _outgoingBytes -= GetCharge(waiting.Peek());
+            waiting.Dequeue();
+            if (waiting.Count == 0)
+            {
+                emptied = waiting;
+                _waiting = null;
+            }
+        }
+
+        return _waiting;
+    }
 
     /// <summary>
     /// Sends an answer of the read path and returns at once (design 6.6). The answer is encoded into a rented buffer
@@ -784,7 +879,8 @@ public sealed partial class MqttWireConnection
     /// count together, with its last piece), the waiting control packets, all of them
     /// as one piece, which so never wait behind a delivery; then the first waiting delivery when it has room in the
     /// client's window, taking its packet identifier and record in this hold, its queue going back to the pool when it
-    /// was the last; and with none of them the send path is given up. When the first waiting delivery has no room,
+    /// was the last; and with none of them the send path is given up. A waiting delivery whose lifetime has ended is
+    /// dropped before that, when it is the first (<see cref="DropExpiredDeliveries"/>). When the first waiting delivery has no room,
     /// the path is given up with the deliveries still waiting, every one of them behind it whatever its QoS: this is
     /// the one case in which deliveries wait while nothing is being written, and the removal of a delivery record by
     /// the read path, which frees a place, takes the send path again (<see cref="EndDeliveryAt"/>). A caller that has
@@ -856,7 +952,7 @@ public sealed partial class MqttWireConnection
             return SendStep.Write;
         }
 
-        if (_waiting is not { } waiting || !HasWindowRoom(waiting.Peek().QoS))
+        if (DropExpiredDeliveries(now, ref emptied) is not { } waiting || !HasWindowRoom(waiting.Peek().QoS))
         {
             _writing = false;
             return SendStep.Idle;

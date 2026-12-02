@@ -40,6 +40,303 @@ public sealed class SendTests
     }
 
     /// <summary>
+    /// Proves that a message sent with the retain flag is written as a PUBLISH whose first byte has bit 0 set, at
+    /// each QoS, and is otherwise the packet of a message sent without it.
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS to send at.
+    /// </param>
+    /// <param name="expected">
+    /// The packet the client is written.
+    /// </param>
+    [Theory]
+    [InlineData(MqttQoS.AtMostOnce, "31 08 00 03 61 2F 62 00 68 69")]
+    [InlineData(MqttQoS.AtLeastOnce, "33 0A 00 03 61 2F 62 00 01 00 68 69")]
+    [InlineData(MqttQoS.ExactlyOnce, "35 0A 00 03 61 2F 62 00 01 00 68 69")]
+    public void TrySend_WithRetain_SetsTheRetainFlag(MqttQoS qos, string expected)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), qos, retain: true);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(Hex.Parse(expected));
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with the retain flag off is the packet the overload without the flag writes.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithRetainOff_WritesWhatTheOverloadWithoutItWrites()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce, retain: false);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(ServerPackets.Delivery("hi"u8));
+    }
+
+    /// <summary>
+    /// Proves that the retain flag stays with its own message while it waits behind a write: of the messages that
+    /// wait, only the one sent with the flag is written with it.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithRetainWhileAWriteIsHeld_KeepsTheFlagWithItsMessage()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        byte[] retained = ServerPackets.Delivery("m3"u8);
+        retained[0] |= 0x01;
+
+        // Act
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce);
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce, retain: false);
+        server.TrySend(ServerHarness.Topic, "m3"u8.ToArray(), MqttQoS.AtMostOnce, retain: true);
+        server.TrySend(ServerHarness.Topic, "m4"u8.ToArray(), MqttQoS.AtMostOnce);
+        connection.CompleteHeldWrites();
+
+        // Assert
+        connection.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.Delivery("m1"u8), .. ServerPackets.Delivery("m2"u8), .. retained,
+            .. ServerPackets.Delivery("m4"u8),
+        ]);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message too large to be copied whole, whose payload is written from the host's memory, carries
+    /// the retain flag in its header as a small one does.
+    /// </summary>
+    [Fact]
+    public void TrySend_LargePayloadWithRetain_SetsTheRetainFlag()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        byte[] payload = new byte[20_000];
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, payload, MqttQoS.AtMostOnce, retain: true);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        byte[] written = connection.TakeWritten();
+        written[0].ShouldBe((byte)0x31);
+        written.Length.ShouldBeGreaterThan(payload.Length);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with a lifetime is written with what is left of it as its Message Expiry Interval
+    /// (MQTT 5, 3.3.2.3.3), at each QoS, and with the retain flag it was given.
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS to send at.
+    /// </param>
+    /// <param name="expected">
+    /// The packet the client is written: the property 0x02 with 60 seconds.
+    /// </param>
+    [Theory]
+    [InlineData(MqttQoS.AtMostOnce, "31 0D 00 03 61 2F 62 05 02 00 00 00 3C 68 69")]
+    [InlineData(MqttQoS.AtLeastOnce, "33 0F 00 03 61 2F 62 00 01 05 02 00 00 00 3C 68 69")]
+    [InlineData(MqttQoS.ExactlyOnce, "35 0F 00 03 61 2F 62 00 01 05 02 00 00 00 3C 68 69")]
+    public void TrySend_WithALifetime_WritesItAsTheMessageExpiryInterval(MqttQoS qos, string expected)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), qos, retain: true,
+            TimeSpan.FromSeconds(60));
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(Hex.Parse(expected));
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with no lifetime through the overload that takes one is the packet the other
+    /// overloads write: no property.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithNoLifetime_WritesNoProperty()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce,
+            retain: false, expiresIn: null);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(ServerPackets.Delivery("hi"u8));
+    }
+
+    /// <summary>
+    /// Proves that a message whose lifetime is zero or less is not sent: it has expired already. The result says so,
+    /// and nothing changes.
+    /// </summary>
+    /// <param name="seconds">
+    /// The lifetime, in seconds.
+    /// </param>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void TrySend_WithALifetimeOfZeroOrLess_IsNotSent(int seconds)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtLeastOnce,
+            retain: false, TimeSpan.FromSeconds(seconds));
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Expired);
+        connection.TakeWritten().ShouldBeEmpty();
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
+    /// Proves that a message that waits for the client's window is written with what is then left of its lifetime,
+    /// not with what it was handed over with: of 60 seconds, 40 are left after 20 have gone by.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithALifetimeThatWaitsForTheWindow_IsWrittenWithWhatIsLeft()
+    {
+        // Arrange: a window of one, which the first message takes.
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect(connect: ServerPackets.ConnectReceiveMaximum1);
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtLeastOnce);
+        connection.TakeWritten();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtLeastOnce,
+            retain: false, TimeSpan.FromSeconds(60));
+        harness.Time.Advance(TimeSpan.FromSeconds(20));
+        connection.Deliver(ClientPackets.PubAck1);
+
+        // Assert: packet identifier 2, and the Message Expiry Interval of 40 seconds.
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(Hex.Parse("32 0F 00 03 61 2F 62 00 02 05 02 00 00 00 28 68 69"));
+    }
+
+    /// <summary>
+    /// Proves that a message whose lifetime passes while it waits for the client's window is dropped, not written
+    /// (MQTT-3.3.2-5): when the window opens nothing is written for it, it is counted no more, it takes no packet
+    /// identifier, and the message behind it is written.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithALifetimeThatPassesWhileItWaitsForTheWindow_IsDropped()
+    {
+        // Arrange: a window of one, which the first message takes.
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect(connect: ServerPackets.ConnectReceiveMaximum1);
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtLeastOnce);
+        connection.TakeWritten();
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtLeastOnce, retain: true,
+            TimeSpan.FromSeconds(5));
+        server.TrySend(ServerHarness.Topic, "m3"u8.ToArray(), MqttQoS.AtLeastOnce);
+        int waitingBefore = server.GetCounts().WaitingDeliveries;
+
+        // Act: the lifetime of the second message passes, and then the window opens.
+        harness.Time.Advance(TimeSpan.FromSeconds(5));
+        connection.Deliver(ClientPackets.PubAck1);
+        byte[] written = connection.TakeWritten();
+        ConnectionCounts afterwards = server.GetCounts();
+
+        // Assert: the third message, with the identifier the second never took.
+        waitingBefore.ShouldBe(2);
+        written.ShouldBe(ServerPackets.Delivery(MqttQoS.AtLeastOnce, packetIdentifier: 2, "m3"u8));
+        afterwards.WaitingDeliveries.ShouldBe(0);
+        afterwards.OutgoingBytes.ShouldBe(0);
+        afterwards.DeliveryRecords.ShouldBe(1);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a QoS 0 message whose lifetime passes while it waits behind a write the link holds is dropped
+    /// when the write ends, and that its bytes are counted no more.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithALifetimeThatPassesBehindAHeldWrite_IsDropped()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce);
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce, retain: false,
+            TimeSpan.FromSeconds(5));
+        server.TrySend(ServerHarness.Topic, "m3"u8.ToArray(), MqttQoS.AtMostOnce, retain: false,
+            TimeSpan.FromSeconds(30));
+
+        // Act
+        harness.Time.Advance(TimeSpan.FromSeconds(5));
+        connection.CompleteHeldWrites();
+
+        // Assert: the first, and the third with the 25 seconds it has left.
+        connection.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.Delivery("m1"u8), .. Hex.Parse("30 0D 00 03 61 2F 62 05 02 00 00 00 19 6D 33"),
+        ]);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the five bytes of the Message Expiry Interval count when a message is judged against the Maximum
+    /// Packet Size the client announced: a message that fits it exactly without a lifetime is too large with one.
+    /// </summary>
+    [Fact]
+    public void IsTooLargeToSend_WithALifetime_CountsTheFiveBytesOfTheProperty()
+    {
+        // Arrange: the topic "a/b" and two bytes of payload at QoS 0 make a packet of 10 bytes.
+        const int packet = 10;
+
+        // Act
+        bool fits = MqttWireConnection.IsTooLargeToSend(topicLength: 3, payloadLength: 2, MqttQoS.AtMostOnce,
+            maxOutgoingBytes: 1_048_576, clientMaxPacketSize: packet);
+        bool withALifetime = MqttWireConnection.IsTooLargeToSend(topicLength: 3, payloadLength: 2, MqttQoS.AtMostOnce,
+            maxOutgoingBytes: 1_048_576, clientMaxPacketSize: packet, hasMessageExpiry: true);
+        bool withRoomForIt = MqttWireConnection.IsTooLargeToSend(topicLength: 3, payloadLength: 2,
+            MqttQoS.AtMostOnce, maxOutgoingBytes: 1_048_576, clientMaxPacketSize: packet + 5, hasMessageExpiry: true);
+
+        // Assert
+        fits.ShouldBeFalse();
+        withALifetime.ShouldBeTrue();
+        withRoomForIt.ShouldBeFalse();
+    }
+
+    /// <summary>
     /// Proves that <c>TrySend</c> returns at once while a write is held by the link, that what it took waits, and
     /// that it is written in the order of the calls once the link takes the write.
     /// </summary>

@@ -42,6 +42,31 @@ public sealed class ReceiveTests
     }
 
     /// <summary>
+    /// Proves a PUBLISH is handed on with its Message Expiry Interval: the seconds the packet carries, and none for a
+    /// packet without the property.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Read_PublishWithMessageExpiryInterval_HandsOnTheInterval()
+    {
+        // Arrange
+        List<TimeSpan?> seen = [];
+        ClientHarness harness = ClientHarness.Create(onMessage: (in message) => seen.Add(message.MessageExpiryInterval));
+        await harness.ConnectAsync(ClientPackets.ConnAckAccepted);
+        harness.NextPacket();
+
+        // Act
+        // Topic "a/b", property 0x02 (the Message Expiry Interval) of 90 seconds, payload "hi"; then no property.
+        harness.Link.Deliver(Hex.Parse("30 0D 00 03 61 2F 62 05 02 00 00 00 5A 68 69"));
+        harness.Link.Deliver(Hex.Parse("30 08 00 03 61 2F 62 00 68 69"));
+
+        // Assert
+        seen.ShouldBe([TimeSpan.FromSeconds(90), null]);
+    }
+
+    /// <summary>
     /// Proves a QoS 1 PUBLISH is handed on, then answered with PUBACK.
     /// </summary>
     [Fact]

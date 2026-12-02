@@ -35,9 +35,15 @@ internal static class PublishCodec
     private const int IdentifierSize = sizeof(ushort);
 
     /// <summary>
-    /// The size of the property length written by the encoder, which writes no properties.
+    /// The size of the property length written by the encoder: one byte, for no property and for the one property
+    /// it can write.
     /// </summary>
     private const int NoPropertiesSize = 1;
+
+    /// <summary>
+    /// The size of the Message Expiry Interval as a property: its identifier and a four-byte integer.
+    /// </summary>
+    private const int MessageExpirySize = sizeof(byte) + sizeof(uint);
 
     /// <summary>
     /// Decodes one PUBLISH packet. Nothing allocates; the topic, properties and payload are views of the input.
@@ -176,7 +182,8 @@ internal static class PublishCodec
 
     /// <summary>
     /// Measures the Remaining Length of the PUBLISH the encoder writes, from the lengths alone: the topic with its
-    /// two-byte length, the packet identifier at QoS 1 and 2, the one byte of the property length, and the payload.
+    /// two-byte length, the packet identifier at QoS 1 and 2, the one byte of the property length, the five bytes of
+    /// the Message Expiry Interval when the packet carries one, and the payload.
     /// It reads no byte and checks nothing, and it adds in 64 bits, so a caller can judge a packet that may be too
     /// large to exist (over <see cref="VariableByteInteger.MaxValue"/>) before it asks for a size, which would
     /// throw.
@@ -190,12 +197,16 @@ internal static class PublishCodec
     /// <param name="payloadLength">
     /// The payload size.
     /// </param>
+    /// <param name="hasMessageExpiry">
+    /// Whether the packet carries a Message Expiry Interval (<see cref="PublishFields.MessageExpiryInterval"/>).
+    /// </param>
     /// <returns>
     /// The Remaining Length, which may be more than a packet can carry.
     /// </returns>
-    public static long MeasureRemainingLength(int topicLength, MqttQoS qos, int payloadLength) =>
+    public static long MeasureRemainingLength(int topicLength, MqttQoS qos, int payloadLength,
+        bool hasMessageExpiry = false) =>
         FieldSize.LengthPrefix + (long)topicLength + (qos == MqttQoS.AtMostOnce ? 0 : IdentifierSize)
-        + NoPropertiesSize + payloadLength;
+        + NoPropertiesSize + (hasMessageExpiry ? MessageExpirySize : 0) + payloadLength;
 
     /// <summary>
     /// Gets the size of everything before the payload: the fixed header, the topic, the packet identifier at QoS 1
@@ -279,7 +290,8 @@ internal static class PublishCodec
     }
 
     /// <summary>
-    /// Writes a whole PUBLISH packet: the header and a copy of the payload. No properties are written. The topic
+    /// Writes a whole PUBLISH packet: the header and a copy of the payload. The one property that is written is the
+    /// Message Expiry Interval, when the fields carry one. The topic
     /// must be well-formed UTF-8, which is not checked (see <see cref="PublishFields.Topic"/>).
     /// </summary>
     /// <param name="destination">
@@ -337,7 +349,17 @@ internal static class PublishCodec
             writer.WriteUInt16(fields.PacketIdentifier);
         }
 
-        writer.WriteVariableByteInteger(0);
+        if (fields.MessageExpiryInterval is { } seconds)
+        {
+            writer.WriteVariableByteInteger(MessageExpirySize);
+            writer.WriteByte((byte)PropertyId.MessageExpiryInterval);
+            writer.WriteUInt32(seconds);
+        }
+        else
+        {
+            writer.WriteVariableByteInteger(0);
+        }
+
         return fixedHeaderLength + writer.Written;
     }
 
@@ -354,7 +376,8 @@ internal static class PublishCodec
     /// The payload size.
     /// </param>
     /// <param name="variableHeaderLength">
-    /// The size of the variable header: topic, identifier and property length.
+    /// The size of the variable header: topic, identifier, property length and the Message Expiry Interval when
+    /// the fields carry one.
     /// </param>
     /// <returns>
     /// The remaining length: the variable header plus the payload.
@@ -387,7 +410,8 @@ internal static class PublishCodec
         }
 
         // Throws when the topic is over 65,535 bytes.
-        int length = FieldSize.Utf8String(fields.Topic) + NoPropertiesSize;
+        int length = FieldSize.Utf8String(fields.Topic) + NoPropertiesSize
+            + (fields.MessageExpiryInterval is null ? 0 : MessageExpirySize);
         if (hasIdentifier)
         {
             length += IdentifierSize;

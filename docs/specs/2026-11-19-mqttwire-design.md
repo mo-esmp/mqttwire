@@ -64,7 +64,10 @@ Non-goals:
 - **Sessions that survive a reconnect.** Nothing is stored for a client that is away, and
   nothing is sent a second time. QoS 1 and 2 are complete, standard exchanges inside one
   connection; they add no guarantee across reconnects.
-- **Retained messages** as a built-in feature (the retain flag is passed to the host, 6.11).
+- **Retained messages** in the server. It stores no message: it passes the retain flag and the
+  Message Expiry Interval of a publish, and the retain options of a subscription, to the host,
+  and writes the retain flag the host gives a message. The optional `MqttTopicRouter` keeps
+  them for a host that wants it ([their design](2026-12-01-retained-messages-design.md)).
 - Will messages, topic aliases, shared subscriptions, subscription identifiers, enhanced
   authentication (AUTH), WebSocket compression.
 - A raw TCP endpoint, MQTT 3.x.
@@ -188,7 +191,8 @@ public interface IMqttWireHandler
     //    'replaces' is the connection that currently has this client id, if there is one.
     MqttAdmitResult OnAdmit(MqttWireConnection connection, MqttWireConnection? replaces);
 
-    MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested);
+    // 'options' is what the client asked for the filter: the QoS, No Local, Retain As Published, Retain Handling.
+    MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options);
     void OnUnsubscribe(MqttWireConnection connection, string topicFilter);
 
     // The payload is valid only during the call. A host that keeps it copies it.
@@ -205,6 +209,7 @@ public sealed class MqttWireConnection
     public string ClientId { get; }
     public object? State { get; }             // what the host returned from OnConnectAsync
     public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos);
+    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain);
     public void Close(MqttReasonCode reason, string? reasonString = null);
 }
 
@@ -223,10 +228,11 @@ public sealed class MqttWireServer
 | `MqttConnectResult` | Accept, with the host's state object for the connection and optional user properties for CONNACK; or refuse, with a reason code and a reason string. `Accept` throws `ArgumentException` for user properties that cannot be encoded or that are over 1 KiB encoded; a host that changes the array afterwards so that it cannot be encoded is treated as a handler that threw (CONNACK `0x83`, and `OnClosed` says "handler threw"). Every `Refuse` throws `ArgumentOutOfRangeException` for a reason code below `0x80`, and `ArgumentException` for a reason string that no packet can carry (U+0000, an unpaired surrogate); `Close` throws the same `ArgumentException`. |
 | `MqttAdmitResult` | Accept or refuse (reason code and string). When `replaces` is not null and the host accepts, the new connection takes over and the old one is closed with "session taken over" (6.6). |
 | `MqttSubscribeResult` | Grant at a QoS, or refuse with a reason code and string. The SUBACK carries the lowest of the host's grant, the QoS the client asked for that filter and `MaxQoS`: a client is never granted more than it asked for (MQTT 5, 3.9.3), whatever the host answers. MqttWire keeps no record of subscriptions: what a subscription means, and remembering it, is the host's. |
-| `MqttPublish` | Topic, payload, QoS, the retain flag. A view; valid during the call only. |
+| `MqttSubscribeOptions` | What the client asked for one filter: the QoS, and the options No Local, Retain As Published and Retain Handling (MQTT 5, 3.8.3.1). The server does nothing with the three options itself: what they mean is the host's, as the QoS is. `WithQoS` gives the same options at another QoS ([the retained messages' design](2026-12-01-retained-messages-design.md), 5.1). |
+| `MqttPublish` | Topic, payload, QoS, the retain flag, and the Message Expiry Interval, which is `null` when the PUBLISH carries none. A view; valid during the call only. |
 | `MqttPublishResult` | Accept, or refuse with a reason code and string. MqttWire sends the answer in the form the QoS calls for. |
-| `TrySend` | Hands a message for this connection to MqttWire and **returns at once**; it never waits for the network (6.6). Safe to call from any thread. The payload and the topic are not copied: the caller must not change them afterwards, and one payload may be handed to any number of connections. The result says: taken, connection not open, too large, or the connection was just evicted. "Taken" means accepted, not delivered. A QoS above `MaxQoS` is lowered to it; `default(MqttTopic)` and a QoS that is not 0, 1 or 2 throw `ArgumentException`; an empty payload is a valid message. |
-| `MqttTopic` | A topic name encoded once. A host that sends to the same topic often keeps the value; one that does not builds it per call. It accepts at most 65,526 bytes of UTF-8, 9 fewer than MQTT allows, so that the header of every PUBLISH fits one 64 KB buffer (6.6). |
+| `TrySend` | Hands a message for this connection to MqttWire and **returns at once**; it never waits for the network (6.6). Safe to call from any thread. The payload and the topic are not copied: the caller must not change them afterwards, and one payload may be handed to any number of connections. The result says: taken, connection not open, too large, or the connection was just evicted. "Taken" means accepted, not delivered. A QoS above `MaxQoS` is lowered to it; `default(MqttTopic)` and a QoS that is not 0, 1 or 2 throw `ArgumentException`; an empty payload is a valid message. The overload with `retain` writes the PUBLISH with the retain flag as given, and is the same call otherwise; without it the flag is 0. What the flag must be is the host's to know: 1 on a message sent because of a new subscription, and on a forwarded message the publish's flag for a subscriber that asked for Retain As Published (MQTT 5, 3.3.1.3). |
+| `MqttTopic` | A topic name encoded once. A host that sends to the same topic often keeps the value; one that does not builds it per call. It accepts at most 65,526 bytes of UTF-8, 9 fewer than MQTT allows, so that the header of every PUBLISH fits one 64 KB buffer (6.6). `Utf8` and `ToString` read it back. |
 | `Close` | Ends the connection as 6.6 describes. Safe from any thread, any number of times. |
 | `State` | The host's own object for this connection. MqttWire never looks at it. |
 
@@ -369,7 +375,7 @@ bool taken = client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out M
 | `MqttConnectAck` | `IsConnected`; `Failure` (an `MqttClientCloseReason`, null when connected); the CONNACK's `ReasonCode`, `ReasonString` and `UserProperties` (`MqttWireUserProperty`: `Name`, `Value`); and `Exception`, the network error behind `Unreachable`. |
 | `MqttClientCloseInfo` | Why a connection ended: `Reason`; the `ReasonCode` of the DISCONNECT received or sent; the server's `ReasonString`; and the `Exception` behind the end, if any. Passed to `OnClosed`, and to the reconnecting client's `OnDisconnected`. |
 | `MqttClientCloseReason` | `None`, `Disposed`, `ServerDisconnected`, `ConnectionLost`, `WriteFailed`, `Unreachable`, `ConnectTimedOut`, `ConnectRefused`, `ProtocolError`, `KeepAliveTimedOut`, `AcknowledgementTimedOut`, `MessageHandlerThrew`. `MqttConnectAck.Failure` uses the connect ones. |
-| `MqttPublish` | A `ref struct` view valid only during the call to `OnMessage` (`MqttMessageHandler(in MqttPublish)`): `Topic` and `Payload` as bytes, `GetTopic()` for the topic as a string, `QoS`, `Retain`. |
+| `MqttPublish` | A `ref struct` view valid only during the call to `OnMessage` (`MqttMessageHandler(in MqttPublish)`): `Topic` and `Payload` as bytes, `GetTopic()` for the topic as a string, `QoS`, `Retain`, and `MessageExpiryInterval`, the lifetime the publisher gave the message, or `null`. |
 | `MqttReasonCode` | Every MQTT 5 reason code, named. |
 
 #### The reconnecting client (opt-in)
@@ -736,7 +742,7 @@ loop:
 |---|---|
 | PUBLISH, QoS 0, 1 or 2 | `OnPublish`. QoS 1 gets a PUBACK at once, QoS 2 a PUBREC (see "QoS 1 and 2"): success, or the host's refusal. QoS 0 gets nothing. A QoS above `MaxQoS`: DISCONNECT `0x9B` (QoS not supported), close; CONNACK has announced "maximum QoS 1" in that case. |
 | PUBACK, PUBREC, PUBREL, PUBCOMP | See "QoS 1 and 2 inside a connection". |
-| SUBSCRIBE | `OnSubscribe` once per filter, with the QoS the client asked for; SUBACK carries one reason code per filter, and the reason string of the host's first refusal. A grant is the lowest of what the host granted, what the client asked for that filter and `MaxQoS`. A filter that is not a valid MQTT filter gets `0x8F` (topic filter invalid) without the host being called. Subscription options are passed on to nobody and have no effect. |
+| SUBSCRIBE | `OnSubscribe` once per filter, with the QoS and the options the client asked for; SUBACK carries one reason code per filter, and the reason string of the host's first refusal. A grant is the lowest of what the host granted, what the client asked for that filter and `MaxQoS`. A filter that is not a valid MQTT filter gets `0x8F` (topic filter invalid) without the host being called. The subscription options (No Local, Retain As Published, Retain Handling) are passed to the host with the QoS and have no effect inside the server ([the retained messages' design](2026-12-01-retained-messages-design.md), 5.1). |
 | UNSUBSCRIBE | `OnUnsubscribe` once per filter; UNSUBACK with success. |
 | PINGREQ | PINGRESP. |
 | DISCONNECT | Close, with no DISCONNECT back. |
@@ -750,6 +756,11 @@ loop:
 as the connection has taken the message or refused it. They never wait for the socket.** A host
 that sends one message to many connections therefore runs at its own speed, not at the speed of
 the slowest recipient.
+
+A message to a client is a PUBLISH with the topic, the payload and the QoS the host gave, and
+the retain flag the host gave: 0 from `TrySend` without the flag. The flag travels with the
+message while it waits and is set when the packet is encoded. DUP is never set, and the packet
+has no properties.
 
 A WebSocket allows one write at a time, so the connection has one send path, and **a write is
 in progress whenever the send path is taken**: a piece or a close is with the link, a caller is
@@ -1071,7 +1082,8 @@ Where MQTT names a more specific reason code, that one is used.
 
 | Property | Treatment |
 |---|---|
-| Payload Format Indicator, Content Type, Message Expiry Interval, Response Topic, Correlation Data, User Property (PUBLISH) | Ignored; not passed to the host in the first version. |
+| Message Expiry Interval (PUBLISH) | Passed to the host and to the client's message handler (`MqttPublish.MessageExpiryInterval`); the server does nothing with it itself, and does not send it on. An `MqttTopicRouter` keeps a retained message no longer than it says ([the retained messages' design](2026-12-01-retained-messages-design.md)). |
+| Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Property (PUBLISH) | Ignored; not passed to the host in the first version. |
 | Topic Alias | Refused: DISCONNECT `0x94`. The server announces no alias maximum. |
 | Subscription Identifier in a PUBLISH | Protocol error (`0x82`). |
 | Subscription Identifier in a SUBSCRIBE | Refused: DISCONNECT `0xA1`. |
@@ -1230,9 +1242,9 @@ who is subscribed to what, and the sending to each, is `MqttTopicRouter`'s
 ```csharp
 private readonly MqttTopicRouter _router = new();
 
-MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
-    MayJoin(connection, topicFilter) && _router.Subscribe(connection, topicFilter, requested)
-        ? MqttSubscribeResult.Granted(requested)
+MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options) =>
+    MayJoin(connection, topicFilter) && _router.Subscribe(connection, topicFilter, options)
+        ? MqttSubscribeResult.Granted(options.QoS)
         : MqttSubscribeResult.NotAuthorized;
 
 void OnUnsubscribe(MqttWireConnection connection, string topicFilter) =>
@@ -1240,7 +1252,9 @@ void OnUnsubscribe(MqttWireConnection connection, string topicFilter) =>
 
 MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
 {
-    _router.Publish(publish);          // one copy of the payload, shared by all recipients
+    // Kept when it has the retain flag; a store that is full refuses, and the publish is not sent on.
+    if (_router.Retain(publish) == MqttRetainResult.Full) return MqttPublishResult.Refuse(MqttReasonCode.QuotaExceeded);
+    _router.PublishFrom(connection, publish);   // one copy of the payload, shared by all recipients
     return MqttPublishResult.Accepted;
 }
 
@@ -1254,10 +1268,16 @@ What MqttWire guarantees for this, and what `samples/GroupChat` and a test show:
 - **A slow member never delays the others**, and one who falls too far behind is disconnected.
 
 What the router does for the host: the table and its clean-up, for exact topics; the one copy
-of the payload; the lower of the publish's QoS and the granted QoS; and sending with no lock
-held. What the host does itself: who may subscribe and publish; calling `Remove` from
-`OnClosed`; whether the sender gets its own message back (the router's `except`); and
-wildcards, if it wants them, which the router does not match.
+of the payload; the lower of the publish's QoS and the granted QoS; sending with no lock held;
+the retained message of each topic, within its limits and its lifetime, sent to a connection
+that subscribes as the subscription's Retain Handling says; the retain flag of a forwarded
+message, by the subscriber's Retain As Published; and No Local, by which a publisher that asked
+for it does not get its own message back (`PublishFrom`). What the host does itself: who may
+subscribe, publish and set a retained message; calling `Remove` from `OnClosed`; refusing a
+publish the store has no room for; a rule of its own on who gets a message back (the router's
+`except`); keeping retained messages across a restart, if it wants that; and wildcards, if it
+wants them, which the router does not match
+([the retained messages' design](2026-12-01-retained-messages-design.md)).
 
 A host that keeps a table of its own has one rule to follow, which the router follows for it.
 `TrySend` can close a connection (an eviction, a message too large). That connection's
@@ -1269,11 +1289,14 @@ its lock and sends after releasing it.
 
 - **A routing helper.** Built since, for exact topics: `MqttTopicRouter` (6.10,
   [its design](2026-12-01-topic-router-design.md)). Still open in it: wildcards, which no host
-  has needed yet, and retained messages, below.
-- **Message retention.** The owner wants it later, for messaging apps. MqttWire passes the
-  retain flag of a publish to the host and does not announce "retain available 0", so a host,
-  or the router above, can add retained messages without a change on the wire. Stored history
-  for clients that come back is a matter for the application above MqttWire.
+  has needed yet.
+- **Message retention.** Built since, in the router and with two primitives in the server for
+  a host that keeps its own ([its design](2026-12-01-retained-messages-design.md)). CONNACK
+  still does not announce "retain available", so nothing changed on the wire for a host that
+  keeps no retained message. Still open: the client's side of it, the retain flag of a publish
+  and the options of a subscribe; and sending the lifetime that is left of a message on, which
+  is with the other properties of a PUBLISH. Stored history for clients that come back is a
+  matter for the application above MqttWire.
 - **Own WebSocket framing**, behind the link of 6.5, if the floor of 6.14 turns out to be most
   of the cost.
 - **.NET Standard 2.1 / Unity** for the client. The client uses nothing that could not be
@@ -1422,6 +1445,12 @@ followed by event 21, which `OnClosed` receives as a lost connection).
    with `MqttTopicRouter`; one message reaches all; one member stops reading and the others keep
    receiving in time. The router's own tests are in
    [its design](2026-12-01-topic-router-design.md), section 9.
+   **Retained messages:** the options of a SUBSCRIBE and the Message Expiry Interval of a
+   PUBLISH reach the host; `TrySend` writes the retain flag it is given; the router keeps,
+   replaces, removes and refuses a message, sends it by the Retain Handling, in the order a
+   client can rely on, and no longer than its lifetime; No Local and Retain As Published; and
+   both against MQTTnet and MQTT.js. They are in
+   [their design](2026-12-01-retained-messages-design.md), section 9.
 9. **The client in a browser:** the sample is run once in Blazor WebAssembly by hand.
 
 ### 6.14 Measurement and the memory target

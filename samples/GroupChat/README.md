@@ -30,10 +30,11 @@ and send a message from each.
   the connection's state slot. A real host checks a password or a token here.
 - `OnSubscribe` is "join a group": the handler's check first, then the router. It grants a
   filter of the form `groups/<name>`, with a name of at most 64 characters, and refuses every
-  other, wildcards included.
+  other, wildcards included. The options the client asked for are passed on to the router as
+  they are, so a client that asks for No Local does not get its own messages back.
 - `OnPublish` is "send to a group". It refuses a topic the sender has not joined, which it asks
-  the router (`IsSubscribed`), by the topic's bytes. Then `Publish` does what a host most easily
-  gets wrong:
+  the router (`IsSubscribed`), by the topic's bytes. Then `PublishFrom` does what a host most
+  easily gets wrong:
   - **the payload is copied, once.** `publish.Payload` is valid only during the call, and
     `TrySend` keeps what it is given, so one copy is shared by every member;
   - **each member gets the message at no higher QoS than it was granted.** The server keeps no
@@ -46,6 +47,9 @@ and send a message from each.
   too far behind, and nothing waits for that member's `OnClosed`.
 - `OnUnsubscribe` and `OnClosed` take the connection out of the router. A host that uses a
   router always calls `Remove` from `OnClosed`.
+- The chat keeps no retained message: a group has no "last message" to show a member who joins.
+  A host that wants one calls the router's `Retain` before `PublishFrom`
+  ([the README](../../README.md#retained-messages)).
 
 **`ChatSession`** (the client's side):
 

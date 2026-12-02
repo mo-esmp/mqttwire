@@ -40,6 +40,13 @@ public sealed class TopicRouterCostTests
     private const int MaxBytesPerOwnTopic = 512;
 
     /// <summary>
+    /// The most a retained message may cost beyond the bytes of its topic and of its payload: the two arrays that
+    /// hold them, the message's object and its entry in the router's table. Measured on 2026-12-01 for a topic of
+    /// 14 bytes and a payload of 16: 219 bytes on .NET 11 and 186 to 190 on .NET 10.
+    /// </summary>
+    private const int MaxOverheadPerRetainedMessage = 256;
+
+    /// <summary>
     /// Proves that 2,000 connected connections that subscribed to nothing leave the router empty, and that a
     /// subscription of each to one shared topic then costs at most 256 bytes.
     /// </summary>
@@ -85,6 +92,70 @@ public sealed class TopicRouterCostTests
         // Assert
         smallest.ShouldBeLessThanOrEqualTo(MaxBytesPerOwnTopic, $"The figures: {string.Join(", ", figures)}");
         smallest.ShouldBeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// Proves what a retained message costs a router beyond its own bytes: for 2,000 messages, each on a topic of
+    /// its own, at most <see cref="MaxOverheadPerRetainedMessage"/> bytes are added to the topic and the payload,
+    /// for the two arrays that hold them, the message's object and its entry in the table.
+    /// </summary>
+    [Fact]
+    public void Retain_TwoThousandMessages_CostTheirBytesAndABoundedOverheadEach()
+    {
+        // Arrange
+        List<long> figures = [];
+        long smallest = long.MaxValue;
+
+        // Act
+        for (int attempt = 0; attempt < MaxAttempts && smallest > MaxOverheadPerRetainedMessage; attempt++)
+        {
+            long overhead = MeasureOverheadPerRetainedMessage();
+            figures.Add(overhead);
+            smallest = Math.Min(smallest, overhead);
+        }
+
+        // Assert
+        smallest.ShouldBeLessThanOrEqualTo(MaxOverheadPerRetainedMessage, $"The figures: {string.Join(", ", figures)}");
+        smallest.ShouldBeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// Reads the heap, retains <see cref="Count"/> messages on topics of their own, and reads the heap again.
+    /// </summary>
+    /// <returns>
+    /// The bytes the heap grew by for each message, beyond the bytes of its topic and of its payload.
+    /// </returns>
+    private static long MeasureOverheadPerRetainedMessage()
+    {
+        const int payloadBytes = 16;
+        MqttTopicRouter router = new();
+        byte[][] topics = new byte[Count][];
+        byte[] payload = new byte[payloadBytes];
+        for (int i = 0; i < Count; i++)
+        {
+            topics[i] = System.Text.Encoding.UTF8.GetBytes($"state/d{i:D6}");
+        }
+
+        // One message kept and removed first, so that what is created once is in both readings.
+        router.Retain(new MqttPublish("warm/up"u8, payload, MqttQoS.AtMostOnce, retain: true))
+            .ShouldBe(MqttRetainResult.Stored);
+        router.Retain(new MqttPublish("warm/up"u8, [], MqttQoS.AtMostOnce, retain: true))
+            .ShouldBe(MqttRetainResult.Cleared);
+        long empty = ReadHeap();
+        for (int i = 0; i < Count; i++)
+        {
+            router.Retain(new MqttPublish(topics[i], payload, MqttQoS.AtMostOnce, retain: true))
+                .ShouldBe(MqttRetainResult.Stored);
+        }
+
+        long kept = ReadHeap();
+        router.RetainedCount.ShouldBe(Count);
+        int ownBytes = topics[0].Length + payloadBytes;
+        router.RetainedBytes.ShouldBe((long)Count * ownBytes);
+        GC.KeepAlive(topics);
+        GC.KeepAlive(payload);
+        GC.KeepAlive(router);
+        return ((kept - empty) / Count) - ownBytes;
     }
 
     /// <summary>

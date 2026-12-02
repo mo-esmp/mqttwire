@@ -2,7 +2,9 @@
 using System.Diagnostics;
 using System.Reflection;
 using MqttWire.Server;
+using MqttWire.Server.Internal;
 using MqttWire.Tests.Client;
+using MqttWire.Tests.Codec;
 using MqttWire.Tests.Link;
 
 namespace MqttWire.Tests.Server;
@@ -11,8 +13,8 @@ namespace MqttWire.Tests.Server;
 /// Proves the server's hot paths allocate nothing in steady state (AGENTS "Hot Paths", design 6.6): the read loop
 /// receiving PINGREQ and PUBLISH at QoS 0, 1 and 2 with their answers, <c>TrySend</c> at QoS 0, a QoS 1 exchange, a
 /// large payload written in pieces, deliveries and answers that wait behind a held write, a delivery that waits for
-/// the client's window, the same sends over a link that leaves every write pending, and the sweep over a thousand
-/// connections. Each test runs its work
+/// the client's window, the same sends over a link that leaves every write pending, the sweep over a thousand
+/// connections, and a router's publishes, retained messages and subscribes. Each test runs its work
 /// <see cref="Iterations"/> times as a warm-up, so that every buffer, pool and queue has reached its size and the JIT
 /// has done its work, then measures <see cref="Iterations"/> more as the difference of two readings of the allocated
 /// bytes of the current thread.
@@ -636,6 +638,347 @@ public sealed class ServerAllocationTests
         }
 
         router.IsSubscribed(server, "a/b"u8).ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that <see cref="MqttTopicRouter.PublishFrom"/> allocates what
+    /// <see cref="MqttTopicRouter.Publish(in MqttPublish, MqttWireConnection?)"/> does for a client's publish in an
+    /// optimized build: the one copy of the payload. Looking at each subscriber's No Local and Retain As Published
+    /// allocates nothing.
+    /// </summary>
+    [Fact]
+    public void RouterPublishFrom_ClientMessageToItsSubscribers_AllocatesOnlyThePayloadCopy()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        TestConnection second = harness.Connect("c2");
+        router.Subscribe(server, "a/b", new MqttSubscribeOptions(MqttQoS.AtMostOnce, noLocal: true)).ShouldBeTrue();
+        router.Subscribe(second.Connection.ShouldNotBeNull(), "a/b",
+            new MqttSubscribeOptions(MqttQoS.AtMostOnce, retainAsPublished: true)).ShouldBeTrue();
+        int taken = 0;
+        harness.Handler.Publish = (publisher, in publish) =>
+        {
+            taken += router.PublishFrom(publisher, publish);
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        second.Link.TakeWritten();
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert: the publisher asked for No Local, so only the second subscriber is sent each message.
+        if (s_serverIsOptimized)
+        {
+            (after - before).ShouldBe(Iterations * PayloadCopyBytes);
+        }
+
+        taken.ShouldBe(2 * Iterations);
+        link.TakeWritten().ShouldBeEmpty();
+        second.Link.TakeWritten().ShouldBe(Repeat(ClientPackets.PublishQoS0, Iterations));
+    }
+
+    /// <summary>
+    /// Proves that a retained publish that repeats what the router keeps allocates nothing in an optimized build and
+    /// changes nothing: the state a device sends again and again costs a lookup and a comparison, with no copy made.
+    /// </summary>
+    [Fact]
+    public void RouterRetain_PublishThatRepeatsWhatIsKept_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        int unchanged = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            unchanged += router.Retain(publish) == MqttRetainResult.Unchanged ? 1 : 0;
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        byte[] retained = Retained(ClientPackets.PublishQoS0);
+        DeliverEach(link, retained);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, retained);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert: every publish but the first, which stored the message, found it unchanged.
+        AssertNothingAllocated(after - before);
+        unchanged.ShouldBe((2 * Iterations) - 1);
+        router.RetainedCount.ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that a retained publish that changes the topic's message allocates, in an optimized build, the copy of
+    /// its payload and the object that holds the message, and nothing else: no string or array for the topic, and
+    /// nothing for the table, whose entry is written in place.
+    /// </summary>
+    [Fact]
+    public void RouterRetain_PublishThatChangesTheMessage_AllocatesTheCopyAndTheMessage()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        int stored = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            stored += router.Retain(publish) == MqttRetainResult.Stored ? 1 : 0;
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        byte[] hi = Retained(ClientPackets.PublishQoS0);
+        byte[] yo = Retained(Hex.Parse("30 08 00 03 61 2F 62 00 79 6F"));
+        DeliverAlternately(link, hi, yo);
+
+        // What one message's object takes on the heap, measured rather than assumed.
+        long beforeOne = GC.GetAllocatedBytesForCurrentThread();
+        RetainedMessage one = new(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, lifetime: null,
+            expiresAt: RetainedMessage.Never);
+        long messageBytes = GC.GetAllocatedBytesForCurrentThread() - beforeOne;
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverAlternately(link, hi, yo);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        if (s_serverIsOptimized)
+        {
+            (after - before).ShouldBe(Iterations * (PayloadCopyBytes + messageBytes));
+        }
+
+        stored.ShouldBe(2 * Iterations);
+        one.Charge.ShouldBe(3 + 2);
+        router.RetainedCount.ShouldBe(1);
+        router.RetainedBytes.ShouldBe(3 + 2);
+    }
+
+    /// <summary>
+    /// Proves that calling <see cref="MqttTopicRouter.Retain(in MqttPublish)"/> for a publish without the retain flag
+    /// allocates nothing in an optimized build, so that a host may call it for every publish.
+    /// </summary>
+    [Fact]
+    public void RouterRetain_PublishWithoutTheFlag_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        int notRetained = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            notRetained += router.Retain(publish) == MqttRetainResult.NotRetained ? 1 : 0;
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        DeliverEach(link, ClientPackets.PublishQoS0);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        notRetained.ShouldBe(2 * Iterations);
+        router.RetainedCount.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a subscribe that is sent the topic's retained message allocates nothing in an optimized build, as
+    /// one that is sent none: finding the message and handing it to the connection make neither a string nor an
+    /// array.
+    /// </summary>
+    /// <param name="withRetainedMessage">
+    /// Whether the topic has a retained message.
+    /// </param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RouterSubscribe_SubscriptionThatIsThere_AllocatesNothingWithOrWithoutARetainedMessage(
+        bool withRetainedMessage)
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        if (withRetainedMessage)
+        {
+            router.Retain(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce).ShouldBe(MqttRetainResult.Stored);
+        }
+
+        MqttSubscribeOptions options = new(MqttQoS.AtMostOnce);
+        MemoryLink link = connection.Link;
+        SubscribeEach(router, server, options);
+        link.TakeWritten();
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        SubscribeEach(router, server, options);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        link.TakeWritten().ShouldBe(
+            withRetainedMessage ? Repeat(Retained(ClientPackets.PublishQoS0), Iterations) : []);
+        router.CountSubscribers("a/b"u8).ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with the retain flag allocates nothing in an optimized build, as one sent without:
+    /// the flag lies in the waiting message beside its QoS.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithRetainOnAnOpenSocket_AllocatesNothing()
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MemoryLink link = connection.Link;
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true);
+        }
+
+        link.TakeWritten();
+        byte[] expected = Repeat(Retained(ClientPackets.PublishQoS0), Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        link.TakeWritten().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with a lifetime allocates nothing in an optimized build, written at once or after
+    /// it waited: the end of its lifetime lies in the waiting message beside its QoS, and what is left of it is
+    /// written as the packet's one property.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithALifetime_AllocatesNothing()
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MemoryLink link = connection.Link;
+        TimeSpan lifetime = TimeSpan.FromSeconds(60);
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true, lifetime);
+        }
+
+        link.TakeWritten();
+        byte[] expected = Repeat(Hex.Parse("31 0D 00 03 61 2F 62 05 02 00 00 00 3C 68 69"), Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true, lifetime);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        link.TakeWritten().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that receiving a PUBLISH with a Message Expiry Interval and reading the interval in the host's
+    /// <c>OnPublish</c> allocates nothing in an optimized build: the interval is read from the packet's bytes when it
+    /// is asked for.
+    /// </summary>
+    [Fact]
+    public void Receive_PublishWithAMessageExpiryInterval_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        double seconds = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            seconds += publish.MessageExpiryInterval?.TotalSeconds ?? 0;
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+
+        // Topic "a/b", the Message Expiry Interval of 5 seconds, payload "hi".
+        byte[] packet = Hex.Parse("30 0D 00 03 61 2F 62 05 02 00 00 00 05 68 69");
+        DeliverEach(link, packet);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, packet);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        seconds.ShouldBe(2 * Iterations * 5);
+    }
+
+    /// <summary>
+    /// Copies a PUBLISH and sets its retain flag.
+    /// </summary>
+    /// <param name="packet">
+    /// The packet, which is not changed.
+    /// </param>
+    /// <returns>
+    /// The copy, with bit 0 of its first byte set.
+    /// </returns>
+    private static byte[] Retained(byte[] packet)
+    {
+        byte[] retained = [.. packet];
+        retained[0] |= 0x01;
+        return retained;
+    }
+
+    /// <summary>
+    /// Delivers two packets in turn, <see cref="Iterations"/> packets in all, each in a read of its own.
+    /// </summary>
+    /// <param name="link">
+    /// The connection's link, taken from the harness beforehand.
+    /// </param>
+    /// <param name="first">
+    /// The packet of every even turn.
+    /// </param>
+    /// <param name="second">
+    /// The packet of every odd turn.
+    /// </param>
+    private static void DeliverAlternately(MemoryLink link, byte[] first, byte[] second)
+    {
+        for (int i = 0; i < Iterations; i++)
+        {
+            link.Deliver(i % 2 == 0 ? first : second);
+        }
+    }
+
+    /// <summary>
+    /// Subscribes a connection to "a/b" <see cref="Iterations"/> times.
+    /// </summary>
+    /// <param name="router">
+    /// The router.
+    /// </param>
+    /// <param name="server">
+    /// The connection.
+    /// </param>
+    /// <param name="options">
+    /// The options of the subscription.
+    /// </param>
+    private static void SubscribeEach(MqttTopicRouter router, MqttWireConnection server, MqttSubscribeOptions options)
+    {
+        for (int i = 0; i < Iterations; i++)
+        {
+            router.Subscribe(server, "a/b", options);
+        }
     }
 
     /// <summary>

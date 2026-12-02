@@ -47,8 +47,8 @@ public sealed class PacketTests
     {
         // Arrange
         ServerHarness harness = ServerHarness.Create();
-        harness.Handler.Subscribe = static (_, filter, requested) =>
-            filter == "b" ? MqttSubscribeResult.NotAuthorized : MqttSubscribeResult.Granted(requested);
+        harness.Handler.Subscribe = static (_, filter, options) =>
+            filter == "b" ? MqttSubscribeResult.NotAuthorized : MqttSubscribeResult.Granted(options.QoS);
         TestConnection connection = harness.Connect();
         byte[] subscribe = ServerPackets.BuildSubscribe(packetIdentifier: 1, properties: [],
             [("a", (byte)0), ("b", (byte)1), ("c", (byte)2)]);
@@ -157,11 +157,11 @@ public sealed class PacketTests
     {
         // Arrange
         ServerHarness harness = ServerHarness.Create();
-        harness.Handler.Subscribe = static (_, filter, requested) => filter switch
+        harness.Handler.Subscribe = static (_, filter, options) => filter switch
         {
             "b" => MqttSubscribeResult.Refuse(MqttReasonCode.NotAuthorized, "no"),
             "c" => MqttSubscribeResult.Refuse(MqttReasonCode.UnspecifiedError, "other"),
-            _ => MqttSubscribeResult.Granted(requested),
+            _ => MqttSubscribeResult.Granted(options.QoS),
         };
         TestConnection connection = harness.Connect();
         byte[] subscribe = ServerPackets.BuildSubscribe(packetIdentifier: 1, properties: [],
@@ -242,14 +242,21 @@ public sealed class PacketTests
     }
 
     /// <summary>
-    /// Proves that the subscription options no-local, retain-as-published and retain handling have no effect: the host
-    /// is called and the client answered as for a plain subscription.
+    /// Proves that the subscription options no-local, retain-as-published and retain handling reach the host as the
+    /// client sent them, and that the client is answered as for a plain subscription: the options have no effect
+    /// inside the server.
     /// </summary>
     [Fact]
-    public void Subscribe_Options_AreIgnored()
+    public void Subscribe_Options_ReachTheHost()
     {
         // Arrange
         ServerHarness harness = ServerHarness.Create();
+        MqttSubscribeOptions seen = default;
+        harness.Handler.Subscribe = (_, _, options) =>
+        {
+            seen = options;
+            return MqttSubscribeResult.Granted(options.QoS);
+        };
         TestConnection connection = harness.Connect();
 
         // QoS 1, no-local, retain-as-published and retain handling 2: 0b0010_1101.
@@ -260,7 +267,62 @@ public sealed class PacketTests
 
         // Assert
         connection.TakeWritten().ShouldBe(ServerPackets.SubAckGrantedQoS1);
-        SubscribeCalls(harness).ShouldBe(["OnSubscribe c1 a/b q1"]);
+        SubscribeCalls(harness).ShouldBe(["OnSubscribe c1 a/b q1 nl rap rh2"]);
+        seen.QoS.ShouldBe(MqttQoS.AtLeastOnce);
+        seen.NoLocal.ShouldBeTrue();
+        seen.RetainAsPublished.ShouldBeTrue();
+        seen.RetainHandling.ShouldBe(MqttRetainHandling.DoNotSend);
+    }
+
+    /// <summary>
+    /// Proves that each option of a filter reaches the host by itself, without the others.
+    /// </summary>
+    /// <param name="options">
+    /// The options byte of the filter.
+    /// </param>
+    /// <param name="call">
+    /// The call the host records.
+    /// </param>
+    [Theory]
+    [InlineData(0x00, "OnSubscribe c1 a/b q0")]
+    [InlineData(0x02, "OnSubscribe c1 a/b q2")]
+    [InlineData(0x04, "OnSubscribe c1 a/b q0 nl")]
+    [InlineData(0x08, "OnSubscribe c1 a/b q0 rap")]
+    [InlineData(0x10, "OnSubscribe c1 a/b q0 rh1")]
+    [InlineData(0x20, "OnSubscribe c1 a/b q0 rh2")]
+    public void Subscribe_OneOption_ReachesTheHostAlone(byte options, string call)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        byte[] subscribe = ServerPackets.BuildSubscribe(packetIdentifier: 1, properties: [], [("a/b", options)]);
+
+        // Act
+        connection.Deliver(subscribe);
+
+        // Assert
+        SubscribeCalls(harness).ShouldBe([call]);
+    }
+
+    /// <summary>
+    /// Proves that each filter of a SUBSCRIBE with several reaches the host with its own options, in order.
+    /// </summary>
+    [Fact]
+    public void Subscribe_ThreeFiltersWithOptions_EachReachesTheHostWithItsOwn()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        byte[] subscribe = ServerPackets.BuildSubscribe(packetIdentifier: 1, properties: [],
+            [("a", (byte)0x05), ("b", (byte)0x00), ("c", (byte)0x1A)]);
+
+        // Act
+        connection.Deliver(subscribe);
+
+        // Assert
+        connection.TakeWritten().ShouldBe(Hex.Parse("90 06 00 01 00 01 00 02"));
+        SubscribeCalls(harness).ShouldBe(
+            ["OnSubscribe c1 a q1 nl", "OnSubscribe c1 b q0", "OnSubscribe c1 c q2 rap rh1"]);
     }
 
     /// <summary>
@@ -300,9 +362,9 @@ public sealed class PacketTests
         // Arrange
         ServerHarness harness = ServerHarness.Create();
         int calls = 0;
-        harness.Handler.Subscribe = (_, _, requested) => ++calls == 300
+        harness.Handler.Subscribe = (_, _, options) => ++calls == 300
             ? throw new InvalidOperationException("The host's bug.")
-            : MqttSubscribeResult.Granted(requested);
+            : MqttSubscribeResult.Granted(options.QoS);
         TestConnection connection = harness.Connect();
         byte[] subscribe = ServerPackets.BuildSubscribe(packetIdentifier: 1, properties: [],
             Enumerable.Range(0, 400).Select(static index => ($"f{index}", (byte)0)));
@@ -467,10 +529,10 @@ public sealed class PacketTests
     {
         // Arrange
         ServerHarness harness = ServerHarness.Create();
-        harness.Handler.Subscribe = static (subscriber, _, requested) =>
+        harness.Handler.Subscribe = static (subscriber, _, options) =>
         {
             subscriber.Close(MqttReasonCode.AdministrativeAction);
-            return MqttSubscribeResult.Granted(requested);
+            return MqttSubscribeResult.Granted(options.QoS);
         };
         TestConnection connection = harness.Connect();
         byte[] subscribe = ServerPackets.BuildSubscribe(packetIdentifier: 1, properties: [],
@@ -885,6 +947,61 @@ public sealed class PacketTests
     }
 
     /// <summary>
+    /// Proves that a PUBLISH reaches the host with its Message Expiry Interval: the seconds the packet carries, zero
+    /// included, and none for a packet without the property.
+    /// </summary>
+    [Fact]
+    public void Publish_WithMessageExpiryInterval_ReachesTheHostWithIt()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        List<TimeSpan?> seen = [];
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            seen.Add(publish.MessageExpiryInterval);
+            return MqttPublishResult.Accepted;
+        };
+        TestConnection connection = harness.Connect();
+
+        // Act
+        // Property 0x02, the Message Expiry Interval: 5 seconds, then 0 seconds, then no property.
+        connection.Deliver(Hex.Parse("31 0D 00 03 61 2F 62 05 02 00 00 00 05 68 69"));
+        connection.Deliver(Hex.Parse("31 0D 00 03 61 2F 62 05 02 00 00 00 00 68 69"));
+        connection.Deliver(Hex.Parse("31 08 00 03 61 2F 62 00 68 69"));
+
+        // Assert
+        seen.ShouldBe([TimeSpan.FromSeconds(5), TimeSpan.Zero, null]);
+        PublishCalls(harness).ShouldBe(
+        [
+            "OnPublish c1 a/b hi q0 retain=1 expiry=5", "OnPublish c1 a/b hi q0 retain=1 expiry=0",
+            "OnPublish c1 a/b hi q0 retain=1",
+        ]);
+    }
+
+    /// <summary>
+    /// Proves that the longest Message Expiry Interval MQTT has, 4,294,967,295 seconds, reaches the host whole.
+    /// </summary>
+    [Fact]
+    public void Publish_WithTheLongestMessageExpiryInterval_ReachesTheHostWhole()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TimeSpan? seen = null;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            seen = publish.MessageExpiryInterval;
+            return MqttPublishResult.Accepted;
+        };
+        TestConnection connection = harness.Connect();
+
+        // Act
+        connection.Deliver(Hex.Parse("30 0D 00 03 61 2F 62 05 02 FF FF FF FF 68 69"));
+
+        // Assert
+        seen.ShouldBe(TimeSpan.FromSeconds(uint.MaxValue));
+    }
+
+    /// <summary>
     /// Proves that a QoS 1 PUBLISH the host refuses is answered with a PUBACK that carries the host's code and reason
     /// string.
     /// </summary>
@@ -928,8 +1045,8 @@ public sealed class PacketTests
 
     /// <summary>
     /// Proves that the PUBLISH properties MqttWire ignores are validated and then have no effect: with content type,
-    /// message expiry, response topic, correlation data and a user property the host sees the plain message, while a
-    /// message expiry given twice is malformed (0x81).
+    /// response topic, correlation data and a user property the host sees the plain message, and of the properties
+    /// only the message expiry, which is passed on; while a message expiry given twice is malformed (0x81).
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -958,7 +1075,7 @@ public sealed class PacketTests
 
         // Assert
         accepted.ShouldBe(ClientPackets.PubAck1);
-        PublishCalls(harness).ShouldBe(["OnPublish c1 a/b hi q1 retain=0"]);
+        PublishCalls(harness).ShouldBe(["OnPublish c1 a/b hi q1 retain=0 expiry=60"]);
         connection.TakeWritten().ShouldBe(ServerPackets.Disconnect(MqttReasonCode.MalformedPacket));
     }
 

@@ -47,6 +47,165 @@ public sealed class ServerInteropTests
     }
 
     /// <summary>
+    /// Proves a message an MQTTnet client publishes with the retain flag is kept, and that an MQTTnet client that
+    /// subscribes afterwards is sent it with the retain flag, at each QoS: MQTTnet takes a retained message that the
+    /// server sends from inside the subscribe, before the SUBACK (MQTT 5, 3.8.4).
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS of the publish and of the subscription.
+    /// </param>
+    [Theory]
+    [InlineData(MqttQualityOfServiceLevel.AtMostOnce)]
+    [InlineData(MqttQualityOfServiceLevel.AtLeastOnce)]
+    [InlineData(MqttQualityOfServiceLevel.ExactlyOnce)]
+    public async Task Publish_RetainedFromMqttNetClient_IsSentToALaterSubscriberWithTheRetainFlag(
+        MqttQualityOfServiceLevel qos)
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        Inbox<bool> inbox = new();
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        await PublishAndWaitAsync(publisher, Message("r/1", "state", qos, retain: true));
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args => AddWithRetainAsync(inbox, args));
+
+        // Act
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("r/1").WithQualityOfServiceLevel(qos).Build())
+            .WaitAsync(s_failSafe);
+        Received<bool> retained = await inbox.NextAsync();
+        await publisher.PublishAsync(Message("r/1", "marker", qos)).WaitAsync(s_failSafe);
+        Received<bool> next = await inbox.NextAsync();
+
+        // Assert: the retained message first, with the flag; the publish after it without.
+        retained.ShouldBe(new Received<bool>("r/1", "state", true));
+        next.ShouldBe(new Received<bool>("r/1", "marker", false));
+    }
+
+    /// <summary>
+    /// Proves a retained message an MQTTnet client published with a Message Expiry Interval is sent to a later
+    /// MQTTnet subscriber with that property, which MQTTnet reads: what is left of the 60 seconds, so at least 1 and
+    /// at most 60.
+    /// </summary>
+    [Fact]
+    public async Task Publish_RetainedWithAMessageExpiryInterval_IsSentWithWhatIsLeftOfIt()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        TaskCompletionSource<MqttApplicationMessage> received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        MqttApplicationMessage message = new MqttApplicationMessageBuilder()
+            .WithTopic("r/expiry")
+            .WithPayload(Encoding.UTF8.GetBytes("state"))
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+            .WithRetainFlag()
+            .WithMessageExpiryInterval(60)
+            .Build();
+        await PublishAndWaitAsync(publisher, message);
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args =>
+        {
+            received.TrySetResult(args.ApplicationMessage);
+            return Task.CompletedTask;
+        });
+
+        // Act
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("r/expiry")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build()).WaitAsync(s_failSafe);
+        MqttApplicationMessage retained = await received.Task.WaitAsync(s_failSafe);
+
+        // Assert
+        Encoding.UTF8.GetString(retained.Payload).ShouldBe("state");
+        retained.Retain.ShouldBeTrue();
+        retained.MessageExpiryInterval.ShouldBeInRange(1u, 60u);
+    }
+
+    /// <summary>
+    /// Proves the subscription options of an MQTTnet client are honoured: with Retain Handling 2 it is sent no
+    /// retained message, and with Retain As Published a publish that has the retain flag reaches it with the flag.
+    /// </summary>
+    [Fact]
+    public async Task Subscribe_MqttNetClientWithRetainOptions_GetsWhatTheOptionsSay()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        Inbox<bool> inbox = new();
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        await PublishAndWaitAsync(publisher,
+            Message("r/2", "state", MqttQualityOfServiceLevel.AtLeastOnce, retain: true));
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args => AddWithRetainAsync(inbox, args));
+
+        // Act
+        // MQTTnet's enum of that name, not MqttWire's, which this namespace would otherwise find first.
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("r/2")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+            .WithRetainHandling(MQTTnet.Protocol.MqttRetainHandling.DoNotSendOnSubscribe)
+            .WithRetainAsPublished()
+            .Build()).WaitAsync(s_failSafe);
+        await publisher.PublishAsync(Message("r/2", "newer", MqttQualityOfServiceLevel.AtLeastOnce, retain: true))
+            .WaitAsync(s_failSafe);
+        Received<bool> first = await inbox.NextAsync();
+
+        // Assert: nothing from the store came before the publish, and the publish kept its flag.
+        first.ShouldBe(new Received<bool>("r/2", "newer", true));
+    }
+
+    /// <summary>
+    /// Proves a retained publish with an empty payload from an MQTTnet client removes the topic's retained message:
+    /// a client that subscribes afterwards is sent nothing until the next publish.
+    /// </summary>
+    [Fact]
+    public async Task Publish_EmptyRetainedFromMqttNetClient_RemovesTheRetainedMessage()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        Inbox<bool> inbox = new();
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        await PublishAndWaitAsync(publisher,
+            Message("r/3", "state", MqttQualityOfServiceLevel.AtLeastOnce, retain: true));
+        await PublishAndWaitAsync(publisher,
+            Message("r/3", string.Empty, MqttQualityOfServiceLevel.AtLeastOnce, retain: true));
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args => AddWithRetainAsync(inbox, args));
+
+        // Act
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("r/3")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build()).WaitAsync(s_failSafe);
+        await publisher.PublishAsync(Message("r/3", "marker", MqttQualityOfServiceLevel.AtLeastOnce)).WaitAsync(s_failSafe);
+        Received<bool> first = await inbox.NextAsync();
+
+        // Assert
+        first.ShouldBe(new Received<bool>("r/3", "marker", false));
+    }
+
+    /// <summary>
+    /// Proves No Local for an MQTTnet client: a client that subscribed with it does not get its own publish back,
+    /// while a subscriber that did not ask gets it, and the first client still gets what another client publishes.
+    /// </summary>
+    [Fact]
+    public async Task Publish_FromMqttNetClientThatAskedForNoLocal_IsNotSentBackToIt()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        Inbox<bool> own = new();
+        Inbox<bool> others = new();
+        IMqttClient noLocal = await host.ConnectMqttNetClientAsync("net-nl", args => AddWithRetainAsync(own, args));
+        IMqttClient other = await host.ConnectMqttNetClientAsync("net-other", args => AddWithRetainAsync(others, args));
+        await noLocal.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("n/1")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).WithNoLocal().Build()).WaitAsync(s_failSafe);
+        await other.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("n/1")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build()).WaitAsync(s_failSafe);
+
+        // Act
+        await noLocal.PublishAsync(Message("n/1", "mine", MqttQualityOfServiceLevel.AtLeastOnce)).WaitAsync(s_failSafe);
+        await other.PublishAsync(Message("n/1", "theirs", MqttQualityOfServiceLevel.AtLeastOnce)).WaitAsync(s_failSafe);
+        Received<bool> firstOfNoLocal = await own.NextAsync();
+        Received<bool> firstOfOther = await others.NextAsync();
+        Received<bool> secondOfOther = await others.NextAsync();
+
+        // Assert
+        firstOfNoLocal.ShouldBe(new Received<bool>("n/1", "theirs", false));
+        firstOfOther.Payload.ShouldBe("mine");
+        secondOfOther.Payload.ShouldBe("theirs");
+    }
+
+    /// <summary>
     /// Proves the server answers an MQTTnet client's subscription with the QoS it asked for, as the test host grants.
     /// </summary>
     /// <param name="qos">
@@ -226,11 +385,79 @@ public sealed class ServerInteropTests
     /// The message.
     /// </returns>
     private static MqttApplicationMessage Message(string topic, string payload, MqttQualityOfServiceLevel qos) =>
+        Message(topic, payload, qos, retain: false);
+
+    /// <summary>
+    /// Builds a message with or without the retain flag.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic.
+    /// </param>
+    /// <param name="payload">
+    /// The payload as text; empty for the publish that removes a retained message.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS.
+    /// </param>
+    /// <param name="retain">
+    /// The retain flag.
+    /// </param>
+    /// <returns>
+    /// The message.
+    /// </returns>
+    private static MqttApplicationMessage Message(string topic, string payload, MqttQualityOfServiceLevel qos,
+        bool retain) =>
         new MqttApplicationMessageBuilder()
             .WithTopic(topic)
             .WithPayload(Encoding.UTF8.GetBytes(payload))
             .WithQualityOfServiceLevel(qos)
+            .WithRetainFlag(retain)
             .Build();
+
+    /// <summary>
+    /// Publishes a message and waits until the server has handled it. At QoS 1 and 2 the publish itself waits for
+    /// the server's acknowledgement, which the server sends after the host has handled the message. At QoS 0 there
+    /// is none, so a QoS 1 publish to another topic follows on the same connection: the server handles one
+    /// connection's packets in order, so when the second is acknowledged the first has been handled.
+    /// </summary>
+    /// <param name="publisher">
+    /// The publishing client.
+    /// </param>
+    /// <param name="message">
+    /// The message.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the server has handled the message.
+    /// </returns>
+    private static async Task PublishAndWaitAsync(IMqttClient publisher, MqttApplicationMessage message)
+    {
+        await publisher.PublishAsync(message).WaitAsync(s_failSafe);
+        if (message.QualityOfServiceLevel == MqttQualityOfServiceLevel.AtMostOnce)
+        {
+            await publisher.PublishAsync(Message("sync/after", "done", MqttQualityOfServiceLevel.AtLeastOnce))
+                .WaitAsync(s_failSafe);
+        }
+    }
+
+    /// <summary>
+    /// Adds a message an MQTTnet client received to an inbox with its retain flag in place of its QoS; the client's
+    /// message event.
+    /// </summary>
+    /// <param name="inbox">
+    /// The inbox.
+    /// </param>
+    /// <param name="args">
+    /// The event's arguments.
+    /// </param>
+    /// <returns>
+    /// A completed task.
+    /// </returns>
+    private static Task AddWithRetainAsync(Inbox<bool> inbox, MqttApplicationMessageReceivedEventArgs args)
+    {
+        MqttApplicationMessage message = args.ApplicationMessage;
+        inbox.Add(new Received<bool>(message.Topic, Encoding.UTF8.GetString(message.Payload), message.Retain));
+        return Task.CompletedTask;
+    }
 
     /// <summary>
     /// Adds a message an MQTTnet client received to an inbox; the client's message event.

@@ -10,7 +10,66 @@ both packages to nuget.org. CI refuses a tag that does not name the newest headi
 tag is pushed, the next change starts a new heading above it. A heading's date, where it has
 one, is the day the release was tagged; nuget.org and the tag also record it.
 
-## 0.1.0-preview.5
+## 0.1.0-preview.6
+
+### MqttWire
+
+- **`MqttPublish.MessageExpiryInterval`** (#37): the Message Expiry Interval of a received
+  PUBLISH, or `null` when it carries none. It reads the same in the server's `OnPublish` and in
+  the client's message handler, is read from the packet only when it is asked for, and
+  allocates nothing. It was ignored before.
+- **`MqttSubscribeOptions` and `MqttRetainHandling`** (#37): what a client asks for one filter
+  of a SUBSCRIBE, which the server now hands to a host. The client itself still subscribes with
+  a QoS and no option, and still publishes without the retain flag.
+
+### MqttWire.Server
+
+- **Breaking: `IMqttWireHandler.OnSubscribe` takes the options of the subscription** (#37):
+  `OnSubscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options)`
+  in place of `MqttQoS requested`. The QoS that was asked for is `options.QoS`; beside it are
+  No Local, Retain As Published and Retain Handling, which the server read and dropped before.
+  They have no effect inside the server: what they mean is the host's to do. A host changes one
+  line: `Granted(requested)` becomes `Granted(options.QoS)`.
+- **`TrySend` can set the retain flag** (#37): the new overload
+  `TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain)` writes the
+  PUBLISH with the flag as given; the overload without it sends with the flag 0, as before.
+- **`TrySend` can give a message a lifetime** (#37): the overload
+  `TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain, TimeSpan? expiresIn)`
+  writes the message with what is left of `expiresIn` as its Message Expiry Interval, and drops
+  it instead of writing it should it still wait, behind another write or for the client's window,
+  when its lifetime ends. A lifetime of zero or less is not taken and answers the new
+  `MqttSendResult.Expired`. A message without a lifetime has no property, as before.
+- **`MqttTopicRouter` keeps retained messages** (#37), for a host that calls it:
+  - `Retain(publish)` in `OnPublish` keeps a message that has the retain flag as the one
+    retained message of its topic, removes it for an empty payload, and does nothing for a
+    publish without the flag. It answers `Stored`, `Unchanged`, `Cleared`, `NotRetained` or
+    `Full`. The limits are `MqttTopicRouterOptions.MaxRetainedMessages` (10,000) and
+    `MaxRetainedBytes` (16 MiB); a message that would pass one is `Full`, and nothing is
+    removed to make room. After `Full` a host refuses the publish and does not send it on.
+  - `Subscribe(connection, topicFilter, options)` sends the topic's retained message as the
+    Retain Handling says: always, only to a subscription that is new, or never. It is sent with
+    the retain flag 1, to a new subscription before any publish, and inside `OnSubscribe` it
+    can reach the client before the SUBACK, which MQTT allows.
+  - `PublishFrom(publisher, publish)` sends a publish on as `Publish` does and honours No
+    Local: a publisher whose subscription asked for it does not get its own message back, and
+    neither does a connection with the same client id, such as the one that is taking it over.
+    Both give a subscriber that asked for Retain As Published the retain flag of the publish.
+  - A message with a Message Expiry Interval is kept no longer than that, and a subscriber is
+    sent it with what is left of it.
+  - `Retain(publish, out stored)` hands out the message as the router keeps it, and
+    `Retain(topic, payload, qos, expiresIn)` takes one of the host's own, for a host that
+    writes retained messages to a storage of its own. The router's store is in memory.
+  - A host that never calls `Retain` keeps none, and its subscribes send nothing: the router
+    behaves as in `0.1.0-preview.5`.
+
+  ([the design](docs/specs/2026-12-01-retained-messages-design.md),
+  [the measurement](docs/bench/2026-12-retained-messages.md)).
+- **`MqttTopic.Utf8` is public, and `MqttTopic.ToString()` gives the topic** (#37), so that a
+  host can read a topic it holds.
+- The `GroupChat` sample passes the subscription's options to its router and sends with
+  `PublishFrom`.
+
+## 0.1.0-preview.5 (2026-12-01)
 
 ### MqttWire.Server
 

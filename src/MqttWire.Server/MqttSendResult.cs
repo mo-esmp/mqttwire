@@ -1,7 +1,7 @@
 ﻿namespace MqttWire.Server;
 
 /// <summary>
-/// What became of a message handed to <see cref="MqttWireConnection.TrySend"/>.
+/// What became of a message handed to <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>.
 /// </summary>
 public enum MqttSendResult
 {
@@ -31,4 +31,11 @@ public enum MqttSendResult
     /// being closed with 0x97 (quota exceeded).
     /// </summary>
     Evicted,
+
+    /// <summary>
+    /// The message was handed over with a lifetime of zero or less: it had expired already. It was not taken, and
+    /// nothing changed. Only <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?)"/>
+    /// answers it.
+    /// </summary>
+    Expired,
 }

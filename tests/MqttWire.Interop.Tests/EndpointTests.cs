@@ -610,14 +610,14 @@ public sealed class EndpointTests(ITestOutputHelper output)
         /// <param name="topicFilter">
         /// The filter.
         /// </param>
-        /// <param name="requested">
-        /// The QoS asked for.
+        /// <param name="options">
+        /// What the client asked for the filter.
         /// </param>
         /// <returns>
-        /// The grant at <paramref name="requested"/>.
+        /// The grant at the QoS asked for.
         /// </returns>
-        public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
-            MqttSubscribeResult.Granted(requested);
+        public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+            MqttSubscribeOptions options) => MqttSubscribeResult.Granted(options.QoS);
 
         /// <summary>
         /// Does nothing.

@@ -414,6 +414,28 @@ public sealed class PublicTypesTests
     }
 
     /// <summary>
+    /// Proves that a topic reads back as the string it was made from, characters outside ASCII included, and that
+    /// the default value reads as an empty string and as no bytes.
+    /// </summary>
+    [Fact]
+    public void ToString_TopicAndDefault_GiveTheTopicBack()
+    {
+        // Arrange
+        MqttTopic topic = MqttTopic.Create("GRÖSSE/日本/😀");
+        MqttTopic none = default;
+
+        // Act
+        string text = topic.ToString();
+        string empty = none.ToString();
+
+        // Assert
+        text.ShouldBe("GRÖSSE/日本/😀");
+        Encoding.UTF8.GetString(topic.Utf8).ShouldBe("GRÖSSE/日本/😀");
+        empty.ShouldBeEmpty();
+        none.Utf8.IsEmpty.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Proves that an invalid topic string is refused.
     /// </summary>
     /// <param name="topic">

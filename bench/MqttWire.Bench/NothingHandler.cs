@@ -47,14 +47,14 @@ internal sealed class NothingHandler : IMqttWireHandler
     /// <param name="topicFilter">
     /// The filter; not looked at.
     /// </param>
-    /// <param name="requested">
-    /// The QoS asked for, which is granted.
+    /// <param name="options">
+    /// What the client asked for the filter; its QoS is granted.
     /// </param>
     /// <returns>
     /// The grant.
     /// </returns>
-    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttQoS requested) =>
-        MqttSubscribeResult.Granted(requested);
+    public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter,
+        MqttSubscribeOptions options) => MqttSubscribeResult.Granted(options.QoS);
 
     /// <summary>
     /// Does nothing.
