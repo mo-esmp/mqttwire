@@ -61,7 +61,7 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
 - The `GroupChat` sample passes the subscription's options to its router and sends with
   `PublishFrom`.
 
-## 0.1.0-preview.5
+## 0.1.0-preview.5 (2026-12-01)
 
 ### MqttWire.Server
 
