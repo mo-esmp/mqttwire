@@ -22,7 +22,8 @@ Status: written on 2026-12-01, before the change, and revised the same day after
 [its review](2026-12-01-retained-messages-design-review.md); section 11 lists what the review
 changed. The owner chose where the messages are kept, the change of `OnSubscribe`, the server
 side only, and how each finding of the review is answered (section 6); the rest is for the owner
-to check here, before any code is written.
+to check here, before any code is written. The owner approved it on 2026-12-01, and it was built
+as written; section 12 lists what the building and the measurement settled.
 
 ## 1. Intent
 
@@ -520,8 +521,16 @@ public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish
   two publishes are today. MQTT orders the messages of one publisher, not of two.
 - **One copy or two.** `Retain` copies the payload, and the publish copies it again for the
   subscribers. The publish could take the stored copy when it has the retain flag and the
-  stored bytes are its bytes. Whether that pays is measured (section 10) and decided by the
-  figures; the contract above holds either way.
+  stored bytes are its bytes. Whether that pays was left to the measurement (section 10), and
+  [the report](../bench/2026-12-retained-messages.md) decided it: **the router does not share
+  the copy by itself in this version.** Sending the stored copy on saves the second copy, which
+  is half of what a retained publish of 4 KiB allocates and, with one subscriber, 30% of its
+  time; at 16 bytes the time is level. But the router would first have to find out that the
+  publish it sends on is the message it stored, by a lookup and a comparison of the bytes, and
+  that costs a small payload about what the copy saves. A host whose retained payloads are large
+  can send the stored copy on itself: `Retain(publish, out stored)`, then
+  `Publish(stored.Topic, stored.Payload, publish.QoS)`. That publish carries the retain flag 0
+  for every subscriber and does not look at No Local, as a message of the host's own does not.
 
 **Cost**
 
@@ -815,3 +824,38 @@ names `NotRetained` for a topic that begins with `$share/`, which `MqttTopic.Cre
 
 Changed with them: an empty retained publish for a topic with no message is `Unchanged`, so
 that `Cleared` always names a removed message (7.15).
+
+## 12. Settled while it was built
+
+The design was built as written. What the building and
+[the measurement](../bench/2026-12-retained-messages.md) settled, and where the result is not
+what a sentence above says:
+
+1. **A publish without the retain flag costs a little more time.** The goal in section 2 was
+   that it "costs what it costs today". It takes no lock and allocates what it did, as the goal
+   says. In time it measured about 1 ns more for each recipient with 10 and 100 subscribers, 1
+   to 7% of the publish, in 14 of 16 pairs of runs, and no change with one subscriber. It is
+   what each send now carries: the retain flag, through `TrySend` to the encoder, and the
+   subscription's options, which are looked at for each recipient.
+2. **A subscribe costs 2 to 2.5 ns more** where no retained message is kept: 18 ns against 15
+   to 16.
+3. **One copy or two** was decided by the figures: the router does not share the copy by
+   itself ("Inside", section 5.2).
+4. **The bound on a retained message's memory is 256 bytes** beyond its topic and its payload;
+   it measured 186 to 219.
+5. **Changes of the store take turns at its one lock:** four threads that change retained
+   messages at once get through no more than one thread does alone. A message that repeats what
+   is kept takes no lock.
+6. **The stress test is not the proof of the order.** With the retained message sent after the
+   subscription is made, the tests of section 9 that act from inside a write fail every time,
+   and the stress test failed in one run of five. The stress test also differs from its
+   description in section 9: its subscribing ends well before its publishing does, so that no
+   subscribe is on its way when the last messages are sent and every assertion is exact;
+   it therefore counts no subscribe that reached the bound of 8.
+7. **Two measurements of section 10 were not made:** the server's own receive path has no
+   benchmark, so what handing the properties to `MqttPublish` costs the server in time is not
+   measured (its allocation test shows that it allocates nothing); and the codec's delivery
+   benchmark was not run again, since the codec did not change and the encoding of a delivery
+   is inside every router publish that was measured.
+8. **`MqttRetainHandling` is also the name of an enum of MQTTnet.** A file that uses both, as
+   two test files do, names MQTTnet's with its namespace.
