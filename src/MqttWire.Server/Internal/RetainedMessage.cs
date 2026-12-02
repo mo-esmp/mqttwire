@@ -18,12 +18,17 @@
 /// <param name="lifetime">
 /// The lifetime the message was stored with, or <see langword="null"/> for a message that does not expire.
 /// </param>
-/// <param name="storedAt">
-/// The timestamp of the router's clock at which the message was stored, from which <paramref name="lifetime"/>
-/// counts; not looked at for a message that does not expire.
+/// <param name="expiresAt">
+/// The timestamp of the router's clock at which <paramref name="lifetime"/> has passed, or <see cref="Never"/> for a
+/// message that does not expire.
 /// </param>
-internal sealed class RetainedMessage(MqttTopic topic, byte[] payload, MqttQoS qos, TimeSpan? lifetime, long storedAt)
+internal sealed class RetainedMessage(MqttTopic topic, byte[] payload, MqttQoS qos, TimeSpan? lifetime, long expiresAt)
 {
+    /// <summary>
+    /// The <see cref="ExpiresAt"/> of a message that does not expire: later than any timestamp.
+    /// </summary>
+    public const long Never = long.MaxValue;
+
     /// <summary>
     /// Gets the topic of the message.
     /// </summary>
@@ -45,20 +50,41 @@ internal sealed class RetainedMessage(MqttTopic topic, byte[] payload, MqttQoS q
     public TimeSpan? Lifetime { get; } = lifetime;
 
     /// <summary>
+    /// Gets the timestamp of the router's clock at which the message's lifetime has passed, or <see cref="Never"/>.
+    /// </summary>
+    public long ExpiresAt { get; } = expiresAt;
+
+    /// <summary>
     /// Gets the bytes the message counts with against
     /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/>: those of its topic and of its payload.
     /// </summary>
-    public int Charge => Topic.Utf8.Length + Payload.Length;
+    public long Charge => GetCharge(Topic.Utf8.Length, Payload.Length);
 
     /// <summary>
-    /// Tells whether the message's lifetime has passed. A message that does not expire costs no look at the clock.
+    /// Adds up what a message counts with against <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/>, in 64 bits:
+    /// a topic and a payload whose lengths together pass what an <see cref="int"/> holds give a number above every
+    /// limit, never a negative one.
     /// </summary>
-    /// <param name="time">
-    /// The router's clock.
+    /// <param name="topicBytes">
+    /// The length of the topic in UTF-8 bytes.
+    /// </param>
+    /// <param name="payloadBytes">
+    /// The length of the payload.
     /// </param>
     /// <returns>
-    /// <see langword="true"/> when the message has a lifetime and at least that much time has gone by since it was
-    /// stored.
+    /// The sum of the two.
     /// </returns>
-    public bool HasExpired(TimeProvider time) => Lifetime is { } span && time.GetElapsedTime(storedAt) >= span;
+    public static long GetCharge(int topicBytes, int payloadBytes) => (long)topicBytes + payloadBytes;
+
+    /// <summary>
+    /// Tells whether the message's lifetime has passed at a moment. A message that does not expire is never past
+    /// it, whatever the moment.
+    /// </summary>
+    /// <param name="now">
+    /// A timestamp of the router's clock.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the message has a lifetime and <paramref name="now"/> is at or past its end.
+    /// </returns>
+    public bool HasExpiredAt(long now) => now >= ExpiresAt;
 }

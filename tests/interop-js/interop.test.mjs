@@ -194,6 +194,25 @@ for (const qos of [0, 1, 2]) {
   });
 }
 
+test("a retained message with a Message Expiry Interval is sent with what is left of it", { timeout }, async () => {
+  // Arrange
+  const topic = "t/js/retained-expiry";
+  const { client: publisher } = await connect(host.url);
+  await publisher.publishAsync(topic, "state", { qos: 1, retain: true, properties: { messageExpiryInterval: 60 } });
+  const { client: subscriber } = await connect(host.url);
+  const received = messages(subscriber, 1);
+
+  // Act
+  await subscriber.subscribeAsync(topic, { qos: 1 });
+
+  // Assert: MQTT.js reads the property the server wrote, which is what is left of the 60 seconds.
+  const [retained] = await received;
+  assert.equal(retained.payload.toString(), "state");
+  assert.equal(retained.packet.retain, true);
+  const left = retained.packet.properties?.messageExpiryInterval;
+  assert.ok(left >= 1 && left <= 60, `the Message Expiry Interval was ${left}`);
+});
+
 test("a subscription with Retain Handling 2 is sent no retained message", { timeout }, async () => {
   // Arrange
   const topic = "t/js/retain-handling-2";

@@ -737,7 +737,8 @@ public sealed class ServerAllocationTests
 
         // What one message's object takes on the heap, measured rather than assumed.
         long beforeOne = GC.GetAllocatedBytesForCurrentThread();
-        RetainedMessage one = new(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, lifetime: null, storedAt: 0);
+        RetainedMessage one = new(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, lifetime: null,
+            expiresAt: RetainedMessage.Never);
         long messageBytes = GC.GetAllocatedBytesForCurrentThread() - beforeOne;
 
         // Act
@@ -849,6 +850,40 @@ public sealed class ServerAllocationTests
         for (int i = 0; i < Iterations; i++)
         {
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        link.TakeWritten().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with a lifetime allocates nothing in an optimized build, written at once or after
+    /// it waited: the end of its lifetime lies in the waiting message beside its QoS, and what is left of it is
+    /// written as the packet's one property.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithALifetime_AllocatesNothing()
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MemoryLink link = connection.Link;
+        TimeSpan lifetime = TimeSpan.FromSeconds(60);
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true, lifetime);
+        }
+
+        link.TakeWritten();
+        byte[] expected = Repeat(Hex.Parse("31 0D 00 03 61 2F 62 05 02 00 00 00 3C 68 69"), Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true, lifetime);
         }
 
         long after = GC.GetAllocatedBytesForCurrentThread();

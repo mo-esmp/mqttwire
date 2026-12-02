@@ -81,6 +81,43 @@ public sealed class ServerInteropTests
     }
 
     /// <summary>
+    /// Proves a retained message an MQTTnet client published with a Message Expiry Interval is sent to a later
+    /// MQTTnet subscriber with that property, which MQTTnet reads: what is left of the 60 seconds, so at least 1 and
+    /// at most 60.
+    /// </summary>
+    [Fact]
+    public async Task Publish_RetainedWithAMessageExpiryInterval_IsSentWithWhatIsLeftOfIt()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        TaskCompletionSource<MqttApplicationMessage> received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        MqttApplicationMessage message = new MqttApplicationMessageBuilder()
+            .WithTopic("r/expiry")
+            .WithPayload(Encoding.UTF8.GetBytes("state"))
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+            .WithRetainFlag()
+            .WithMessageExpiryInterval(60)
+            .Build();
+        await PublishAndWaitAsync(publisher, message);
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args =>
+        {
+            received.TrySetResult(args.ApplicationMessage);
+            return Task.CompletedTask;
+        });
+
+        // Act
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("r/expiry")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build()).WaitAsync(s_failSafe);
+        MqttApplicationMessage retained = await received.Task.WaitAsync(s_failSafe);
+
+        // Assert
+        Encoding.UTF8.GetString(retained.Payload).ShouldBe("state");
+        retained.Retain.ShouldBeTrue();
+        retained.MessageExpiryInterval.ShouldBeInRange(1u, 60u);
+    }
+
+    /// <summary>
     /// Proves the subscription options of an MQTTnet client are honoured: with Retain Handling 2 it is sent no
     /// retained message, and with Retain As Published a publish that has the retain flag reaches it with the flag.
     /// </summary>

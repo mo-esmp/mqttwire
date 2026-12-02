@@ -2,6 +2,8 @@
 using Microsoft.Extensions.Time.Testing;
 using MqttWire.Codec;
 using MqttWire.Server;
+using MqttWire.Server.Internal;
+using MqttWire.Tests.Client;
 using MqttWire.Tests.Codec;
 
 namespace MqttWire.Tests.Server;
@@ -368,6 +370,35 @@ public sealed class TopicRouterRetainedTests
     }
 
     /// <summary>
+    /// Proves that No Local goes by the client id, as MQTT has it (MQTT-3.8.3-3), not by the connection: a
+    /// connection that was taken over and is still handing a publish on does not have it sent to the connection that
+    /// replaced it, which has the same client id and asked for No Local; a connection with another client id still
+    /// gets it.
+    /// </summary>
+    [Fact]
+    public void PublishFrom_ConnectionThatWasTakenOver_IsNotSentToItsReplacementThatAskedForNoLocal()
+    {
+        // Arrange: the second connection with the client id "c1" takes the first one over.
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (_, MqttWireConnection takenOver) = Open(harness, "c1");
+        (TestConnection replacementLink, MqttWireConnection replacement) = Open(harness, "c1");
+        (TestConnection otherLink, MqttWireConnection other) = Open(harness, "c2");
+        router.Subscribe(replacement, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, noLocal: true));
+        router.Subscribe(other, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, noLocal: true));
+
+        // Act: the publish the first connection was still handling when it was taken over.
+        int taken = router.PublishFrom(takenOver, Plain(s_hi));
+
+        // Assert
+        ReferenceEquals(takenOver, replacement).ShouldBeFalse();
+        replacement.ClientId.ShouldBe(takenOver.ClientId);
+        taken.ShouldBe(1);
+        replacementLink.TakeWritten().ShouldBeEmpty();
+        otherLink.TakeWritten().ShouldBe(ServerPackets.Delivery(s_hi));
+    }
+
+    /// <summary>
     /// Proves that subscribing again changes No Local in place, that a publisher that is not subscribed changes
     /// nothing, and that <see cref="MqttTopicRouter.Publish(in MqttPublish, MqttWireConnection?)"/> does not look at
     /// No Local at all.
@@ -593,13 +624,71 @@ public sealed class TopicRouterRetainedTests
         clock.Advance(TimeSpan.FromSeconds(1));
         router.Subscribe(late, Topic, MqttQoS.AtMostOnce);
 
-        // Assert
+        // Assert: the early subscriber is sent it with the one second that is left of its five.
         result.ShouldBe(MqttRetainResult.Stored);
         countBefore.ShouldBe(1);
-        earlyLink.TakeWritten().ShouldBe(Flagged(ServerPackets.Delivery(s_hi)));
+        earlyLink.TakeWritten().ShouldBe(Hex.Parse("31 0D 00 03 61 2F 62 05 02 00 00 00 01 68 69"));
         lateLink.TakeWritten().ShouldBeEmpty();
         router.RetainedCount.ShouldBe(0);
         router.RetainedBytes.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a retained message with a lifetime is sent with what is left of it as its Message Expiry Interval
+    /// (MQTT 5, 3.3.2.3.3): of 60 seconds, 40 after 20 have gone by; and that a message without a lifetime is sent
+    /// with no property.
+    /// </summary>
+    [Fact]
+    public void Subscribe_RetainedMessageWithALifetime_IsSentWithWhatIsLeftOfIt()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        FakeTimeProvider clock = new();
+        MqttTopicRouter router = new(new MqttTopicRouterOptions(), clock);
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+        router.Retain(Expiring(seconds: 60, s_hi));
+        router.Retain(RetainedTo("c"u8, s_yo));
+
+        // Act
+        clock.Advance(TimeSpan.FromSeconds(20));
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce));
+        byte[] withALifetime = link.TakeWritten();
+        router.Subscribe(connection, "c", new MqttSubscribeOptions(MqttQoS.AtMostOnce));
+
+        // Assert
+        withALifetime.ShouldBe(Hex.Parse("31 0D 00 03 61 2F 62 05 02 00 00 00 28 68 69"));
+        link.TakeWritten().ShouldBe(Hex.Parse("31 06 00 01 63 00 79 6F"));
+    }
+
+    /// <summary>
+    /// Proves that a retained message whose lifetime passes while it waits for the subscriber's window is not
+    /// written: it passed the store's check when the connection subscribed, waited behind a delivery the client had
+    /// not acknowledged, and is dropped when the window opens after its time.
+    /// </summary>
+    [Fact]
+    public void Subscribe_RetainedMessageThatExpiresWhileItWaits_IsNotWritten()
+    {
+        // Arrange: a window of one, taken by a delivery the client has not acknowledged. The router's clock and the
+        // server's are the harness's one clock here, as a host's are one clock.
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new(new MqttTopicRouterOptions(), harness.Time);
+        TestConnection link = harness.Connect(connect: ServerPackets.ConnectReceiveMaximum1);
+        MqttWireConnection connection = link.Connection.ShouldNotBeNull();
+        router.Retain(ServerHarness.Topic, s_hi, MqttQoS.AtLeastOnce, TimeSpan.FromSeconds(10));
+        connection.TrySend(MqttTopic.Create("x"), s_yo, MqttQoS.AtLeastOnce);
+        link.TakeWritten();
+
+        // Act: the retained message is taken and waits; its lifetime passes; the window opens.
+        bool subscribed = router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtLeastOnce));
+        int waiting = connection.GetCounts().WaitingDeliveries;
+        harness.Time.Advance(TimeSpan.FromSeconds(10));
+        link.Deliver(ClientPackets.PubAck1);
+
+        // Assert
+        subscribed.ShouldBeTrue();
+        waiting.ShouldBe(1);
+        link.TakeWritten().ShouldBeEmpty();
+        connection.GetCounts().ShouldBe(ServerHarness.Idle);
     }
 
     /// <summary>
@@ -625,6 +714,114 @@ public sealed class TopicRouterRetainedTests
         afterTheyExpired.ShouldBe(MqttRetainResult.Stored);
         router.RetainedCount.ShouldBe(1);
         router.RetainedBytes.ShouldBe(3 + 2);
+    }
+
+    /// <summary>
+    /// Proves that a store that is full of messages that do not expire refuses a message without looking through
+    /// what it keeps: however often it refuses, it makes no pass over the table. A pass under the store's lock would
+    /// make every refusal cost as much as the store is large, and hold up every other retained publish.
+    /// </summary>
+    [Fact]
+    public void Retain_RefusedWithNothingThatExpires_MakesNoPassOverTheStore()
+    {
+        // Arrange
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { MaxRetainedMessages = 2 });
+        router.Retain(RetainedTo("t/1"u8, s_hi));
+        router.Retain(RetainedTo("t/2"u8, s_hi));
+
+        // Act
+        for (int i = 0; i < 100; i++)
+        {
+            router.Retain(RetainedTo("t/3"u8, s_hi)).ShouldBe(MqttRetainResult.Full);
+        }
+
+        // Assert
+        router.RetainedSweeps.ShouldBe(0);
+        router.RetainedCount.ShouldBe(2);
+    }
+
+    /// <summary>
+    /// Proves when the store does look for messages past their lifetime before it refuses: not while the earliest
+    /// lifetime has still to pass, once when it has passed, and not again afterwards, also when the message that
+    /// would have expired first was replaced by one that does not expire.
+    /// </summary>
+    [Fact]
+    public void Retain_RefusedWithMessagesThatExpire_MakesAPassOnlyWhenALifetimeHasPassed()
+    {
+        // Arrange: of three messages one expires after 5 seconds and one after 60.
+        FakeTimeProvider clock = new();
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { MaxRetainedMessages = 3 }, clock);
+        router.Retain(MqttTopic.Create("t/1"), s_hi, MqttQoS.AtMostOnce, TimeSpan.FromSeconds(5));
+        router.Retain(MqttTopic.Create("t/2"), s_hi, MqttQoS.AtMostOnce, TimeSpan.FromSeconds(60));
+        router.Retain(RetainedTo("t/3"u8, s_hi));
+
+        // Act
+        MqttRetainResult beforeAnyIsDue = router.Retain(RetainedTo("t/4"u8, s_hi));
+        int sweepsBeforeAnyIsDue = router.RetainedSweeps;
+        clock.Advance(TimeSpan.FromSeconds(5));
+        MqttRetainResult whenTheFirstIsDue = router.Retain(RetainedTo("t/4"u8, s_hi));
+        int sweepsWhenTheFirstIsDue = router.RetainedSweeps;
+        MqttRetainResult fullAgain = router.Retain(RetainedTo("t/5"u8, s_hi));
+        int sweepsWhenFullAgain = router.RetainedSweeps;
+
+        // The message that expires next is replaced by one that does not: nothing is left that can expire.
+        router.Retain(RetainedTo("t/2"u8, s_yo)).ShouldBe(MqttRetainResult.Stored);
+        clock.Advance(TimeSpan.FromSeconds(120));
+        MqttRetainResult afterNothingExpires = router.Retain(RetainedTo("t/5"u8, s_hi));
+
+        // Assert
+        beforeAnyIsDue.ShouldBe(MqttRetainResult.Full);
+        sweepsBeforeAnyIsDue.ShouldBe(0);
+        whenTheFirstIsDue.ShouldBe(MqttRetainResult.Stored);
+        sweepsWhenTheFirstIsDue.ShouldBe(1);
+        fullAgain.ShouldBe(MqttRetainResult.Full);
+        sweepsWhenFullAgain.ShouldBe(1);
+        afterNothingExpires.ShouldBe(MqttRetainResult.Full);
+        router.RetainedSweeps.ShouldBe(1);
+        router.RetainedCount.ShouldBe(3);
+    }
+
+    /// <summary>
+    /// Proves that what a retained message counts with against the bytes limit is added in 64 bits: a topic and a
+    /// payload whose lengths together pass what an <see cref="int"/> holds give a number above every limit, not a
+    /// negative one that would pass for room and take the store's count down.
+    /// </summary>
+    [Fact]
+    public void Charge_TopicAndPayloadPastWhatAnIntHolds_IsAddedIn64Bits()
+    {
+        // Arrange
+        const int topicBytes = 65_526;
+
+        // Act
+        long charge = RetainedMessage.GetCharge(topicBytes, int.MaxValue);
+        long small = RetainedMessage.GetCharge(3, 2);
+
+        // Assert
+        charge.ShouldBe(2_147_549_173L);
+        small.ShouldBe(5L);
+    }
+
+    /// <summary>
+    /// Proves that a lifetime longer than MQTT can carry is kept as the longest it can, 4,294,967,295 seconds, and
+    /// neither throws nor expires at once: the message is still sent when most of that time is left.
+    /// </summary>
+    [Fact]
+    public void Retain_LifetimeLongerThanMqttCarries_IsKeptAsTheLongest()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        FakeTimeProvider clock = new();
+        MqttTopicRouter router = new(new MqttTopicRouterOptions(), clock);
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+
+        // Act
+        MqttRetainResult result = router.Retain(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, TimeSpan.MaxValue);
+        clock.Advance(TimeSpan.FromDays(365));
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce));
+
+        // Assert
+        result.ShouldBe(MqttRetainResult.Stored);
+        link.TakeWritten().ShouldNotBeEmpty();
     }
 
     /// <summary>
@@ -658,7 +855,9 @@ public sealed class TopicRouterRetainedTests
         // Assert
         again.ShouldBe(MqttRetainResult.Stored);
         stored.MessageExpiryInterval.ShouldBe(TimeSpan.FromSeconds(5));
-        eightSecondsIn.ShouldBe(Flagged(ServerPackets.Delivery(s_hi)));
+
+        // Stored again after 4 seconds with 5 more; 4 seconds later 1 is left.
+        eightSecondsIn.ShouldBe(Hex.Parse("31 0D 00 03 61 2F 62 05 02 00 00 00 01 68 69"));
         zero.ShouldBe(MqttRetainResult.Cleared);
         countAfterZero.ShouldBe(0);
         forGood.ShouldBe(MqttRetainResult.Stored);

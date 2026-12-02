@@ -252,7 +252,9 @@ public sealed partial class MqttTopicRouter
     /// <param name="publisher">
     /// The connection that published the message. It is left out only when it is subscribed to the topic with No
     /// Local; a publisher that is subscribed without it gets its message, and one that is not subscribed changes
-    /// nothing.
+    /// nothing. No Local goes by the client id, as MQTT has it: a subscriber with No Local that has the publisher's
+    /// client id is left out too. That is the connection that has just taken the publisher's client id over, while
+    /// the publisher is still handing its last publish on.
     /// </param>
     /// <param name="publish">
     /// The message, as for <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>: the payload is copied once,
@@ -379,7 +381,7 @@ public sealed partial class MqttTopicRouter
 
             // One byte, read once: the QoS and the two options are those of one subscribe.
             byte options = member.Options;
-            if ((options & SubscribeCodec.NoLocalFlag) != 0 && ReferenceEquals(connection, publisher))
+            if ((options & SubscribeCodec.NoLocalFlag) != 0 && IsSameClient(connection, publisher))
             {
                 continue;
             }
@@ -402,4 +404,25 @@ public sealed partial class MqttTopicRouter
 
         return taken;
     }
+
+    /// <summary>
+    /// Tells whether a subscriber is the client that published a message, which is what No Local goes by: MQTT
+    /// names the client id, not the connection (MQTT-3.8.3-3). The two differ while a client id is being taken
+    /// over: the connection that is replaced can still be handing a publish on when its replacement has subscribed,
+    /// and that publish must not come back to the same client.
+    /// </summary>
+    /// <param name="subscriber">
+    /// The subscribed connection.
+    /// </param>
+    /// <param name="publisher">
+    /// The connection that published, or <see langword="null"/> when No Local is not looked at.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when both are one connection, or two with the same client id, compared by its
+    /// characters. Only a subscriber that asked for No Local is asked, so the comparison costs the others nothing.
+    /// </returns>
+    private static bool IsSameClient(MqttWireConnection subscriber, MqttWireConnection? publisher) =>
+        publisher is not null
+        && (ReferenceEquals(subscriber, publisher)
+            || string.Equals(subscriber.ClientId, publisher.ClientId, StringComparison.Ordinal));
 }

@@ -120,6 +120,7 @@ public sealed class MqttWireServer
         Options = options;
         Logger = logger;
         Time = time;
+        StartedAt = time.GetTimestamp();
         Pool = pool;
         Pools = pools ?? new ServerPools();
         ConnectDeadlineLength = ToTimestampLength(ServerLimits.ConnectDeadline, time);
@@ -165,6 +166,12 @@ public sealed class MqttWireServer
     /// Gets the clock every deadline is measured on.
     /// </summary>
     internal TimeProvider Time { get; }
+
+    /// <summary>
+    /// Gets the timestamp of <see cref="Time"/> at which the server was created. The end of a waiting delivery's
+    /// lifetime is kept as a whole second counted from it, which so fits four bytes for 136 years.
+    /// </summary>
+    internal long StartedAt { get; }
 
     /// <summary>
     /// Gets how long the last <see cref="Sweep"/> took, in timestamp units of <see cref="Time"/>

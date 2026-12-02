@@ -64,6 +64,33 @@ public sealed partial class MqttTopicRouter
     private long _retainedBytes;
 
     /// <summary>
+    /// The number of messages in <see cref="_retained"/> that have a lifetime. Written and read under
+    /// <see cref="_retainGate"/>. While it is 0, nothing that is kept can have expired.
+    /// </summary>
+    private int _expiringCount;
+
+    /// <summary>
+    /// A timestamp of <see cref="_time"/> that is not later than the end of any lifetime of a message in
+    /// <see cref="_retained"/>: the earliest of them when the store last looked through all of them, and the earlier
+    /// of that and every lifetime stored since. Before it, no message can have expired. A message that leaves does
+    /// not move it, so it can be too early, never too late; the next pass sets it right. Written and read under
+    /// <see cref="_retainGate"/>.
+    /// </summary>
+    private long _earliestExpiry = RetainedMessage.Never;
+
+    /// <summary>
+    /// How often the store has looked through all its messages for those past their lifetime. Written under
+    /// <see cref="_retainGate"/>.
+    /// </summary>
+    private int _sweeps;
+
+    /// <summary>
+    /// Gets how often the store has looked through all its messages for those past their lifetime, for the tests:
+    /// it does so only for a message it would otherwise refuse, and only when a lifetime has passed.
+    /// </summary>
+    internal int RetainedSweeps => Volatile.Read(ref _sweeps);
+
+    /// <summary>
     /// Gets the number of topics that have a retained message, for the tests. A message whose lifetime has passed is
     /// counted until it is taken out.
     /// </summary>
@@ -277,20 +304,34 @@ public sealed partial class MqttTopicRouter
     }
 
     /// <summary>
-    /// Hands a retained message to a connection, with the retain flag 1.
+    /// Hands a retained message to a connection, with the retain flag 1 and, for a message that has a lifetime,
+    /// with what is left of it. The connection then writes that as the packet's Message Expiry Interval, and drops
+    /// the message instead of writing it should it still wait when the lifetime ends: behind another write, or for
+    /// the client's window (MQTT 5, 3.3.2.3.3).
     /// </summary>
     /// <param name="connection">
     /// The subscriber.
     /// </param>
     /// <param name="message">
-    /// The message.
+    /// The message, which the caller found not to have expired.
     /// </param>
     /// <param name="granted">
     /// The QoS of the subscription: the message goes out at the lower of it and its own.
     /// </param>
-    private static void SendRetained(MqttWireConnection connection, RetainedMessage message, MqttQoS granted) =>
-        connection.TrySend(message.Topic, message.Payload, message.QoS < granted ? message.QoS : granted,
-            retain: true);
+    private void SendRetained(MqttWireConnection connection, RetainedMessage message, MqttQoS granted)
+    {
+        MqttQoS qos = message.QoS < granted ? message.QoS : granted;
+        if (message.ExpiresAt == RetainedMessage.Never)
+        {
+            connection.TrySend(message.Topic, message.Payload, qos, retain: true);
+            return;
+        }
+
+        // What is left on the router's clock; the connection counts it on from here on the server's. A message
+        // whose time passed since the caller looked is not sent: the connection answers "expired" for it.
+        TimeSpan left = _time.GetElapsedTime(_time.GetTimestamp(), message.ExpiresAt);
+        connection.TrySend(message.Topic, message.Payload, qos, retain: true, left);
+    }
 
     /// <summary>
     /// Finds the retained message of a topic, with no lock, and takes it out when its lifetime has passed.
@@ -308,7 +349,8 @@ public sealed partial class MqttTopicRouter
             return null;
         }
 
-        if (!message.HasExpired(_time))
+        // A message that does not expire costs no look at the clock.
+        if (message.ExpiresAt == RetainedMessage.Never || !message.HasExpiredAt(_time.GetTimestamp()))
         {
             return message;
         }
@@ -362,6 +404,12 @@ public sealed partial class MqttTopicRouter
             return RemoveRetained(utf8Topic, out stored);
         }
 
+        if (lifetime > Lifetimes.Longest)
+        {
+            // More than a Message Expiry Interval can say: kept as the longest it can.
+            lifetime = Lifetimes.Longest;
+        }
+
         // With no lock: a message that repeats what is kept, the unchanged state a device sends again and again,
         // costs a lookup and a comparison. One with a lifetime is never the same: it starts its lifetime again.
         _retainedByUtf8.TryGetValue(utf8Topic, out RetainedMessage? kept);
@@ -376,8 +424,8 @@ public sealed partial class MqttTopicRouter
 
         // A first look with no lock, before the copy is made: a store that stays full costs the publishes it
         // refuses no allocation. The answer that counts is the one under the lock, below.
-        int charge = utf8Topic.Length + payload.Length;
-        int keptCharge = kept?.Charge ?? 0;
+        long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length);
+        long keptCharge = kept?.Charge ?? 0;
         if (RetainedCount + (kept is null ? 1 : 0) > _maxRetainedMessages
             || RetainedBytes - keptCharge + charge > _maxRetainedBytes)
         {
@@ -423,7 +471,7 @@ public sealed partial class MqttTopicRouter
         TimeSpan? lifetime, out MqttRetainedMessage stored)
     {
         stored = default;
-        int charge = utf8Topic.Length + payload.Length;
+        long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length);
         lock (_retainGate)
         {
             if (!MakeRoomLocked(utf8Topic, charge, out RetainedMessage? replaced))
@@ -433,7 +481,8 @@ public sealed partial class MqttTopicRouter
 
             // A message that replaces another keeps its topic, which is the key of the table.
             MqttTopic key = replaced?.Topic ?? (topic.IsDefault ? MqttTopic.CopyValidated(utf8Topic) : topic);
-            RetainedMessage message = new(key, payload, qos, lifetime, lifetime is null ? 0 : _time.GetTimestamp());
+            long expiresAt = lifetime is { } span ? GetEndOf(span) : RetainedMessage.Never;
+            RetainedMessage message = new(key, payload, qos, lifetime, expiresAt);
 
             // The key is the topic's own array. It is not null: the topic was made from bytes, or is a value the
             // caller was refused the default of.
@@ -444,6 +493,7 @@ public sealed partial class MqttTopicRouter
                 Volatile.Write(ref _retainedCount, _retainedCount + 1);
             }
 
+            NoteExpiryLocked(replaced, message);
             stored = new MqttRetainedMessage(message);
             return MqttRetainResult.Stored;
         }
@@ -502,41 +552,104 @@ public sealed partial class MqttTopicRouter
     /// <returns>
     /// <see langword="true"/> when neither the number nor the bytes pass their limit with the message stored.
     /// </returns>
-    private bool MakeRoomLocked(ReadOnlySpan<byte> utf8Topic, int charge, out RetainedMessage? replaced)
+    private bool MakeRoomLocked(ReadOnlySpan<byte> utf8Topic, long charge, out RetainedMessage? replaced)
     {
         if (HasRoomLocked(utf8Topic, charge, out replaced))
         {
             return true;
         }
 
-        bool tookOut = false;
-        foreach (KeyValuePair<byte[], RetainedMessage> entry in _retained)
-        {
-            tookOut |= TakeOutIfExpired(entry.Value);
-        }
-
-        return tookOut && HasRoomLocked(utf8Topic, charge, out replaced);
-    }
-
-    /// <summary>
-    /// Takes a message out of the store when its lifetime has passed. The caller holds <see cref="_retainGate"/>.
-    /// </summary>
-    /// <param name="message">
-    /// The message.
-    /// </param>
-    /// <returns>
-    /// <see langword="true"/> when the message had expired.
-    /// </returns>
-    private bool TakeOutIfExpired(RetainedMessage message)
-    {
-        if (!message.HasExpired(_time))
+        // The pass is made only when it can find something: when a message that expires is kept, and the earliest
+        // lifetime has passed. A store that is full of messages that do not expire, or whose lifetimes are still
+        // running, refuses at the cost of a lookup, however large it is and however often it is asked.
+        if (_expiringCount == 0)
         {
             return false;
         }
 
-        TakeOut(message);
-        return true;
+        long now = _time.GetTimestamp();
+        if (now < _earliestExpiry)
+        {
+            return false;
+        }
+
+        _sweeps++;
+        long earliest = RetainedMessage.Never;
+        foreach (KeyValuePair<byte[], RetainedMessage> entry in _retained)
+        {
+            earliest = Math.Min(earliest, TakeOutOrGetExpiry(entry.Value, now));
+        }
+
+        // Exact again: the earliest lifetime of what is left, so the next pass waits for it.
+        _earliestExpiry = earliest;
+        return HasRoomLocked(utf8Topic, charge, out replaced);
     }
+
+    /// <summary>
+    /// Takes a message out of the store when its lifetime has passed, and says when it will pass otherwise. The
+    /// caller holds <see cref="_retainGate"/>.
+    /// </summary>
+    /// <param name="message">
+    /// The message.
+    /// </param>
+    /// <param name="now">
+    /// A timestamp of the router's clock.
+    /// </param>
+    /// <returns>
+    /// The timestamp at which the message's lifetime ends, for a message that stays and expires;
+    /// <see cref="RetainedMessage.Never"/> for one that was taken out and for one that does not expire.
+    /// </returns>
+    private long TakeOutOrGetExpiry(RetainedMessage message, long now)
+    {
+        if (!message.HasExpiredAt(now))
+        {
+            return message.ExpiresAt;
+        }
+
+        TakeOut(message);
+        return RetainedMessage.Never;
+    }
+
+    /// <summary>
+    /// Keeps count of the messages that expire, and of the earliest moment one of them does, when a message is put
+    /// into the store. The caller holds <see cref="_retainGate"/>.
+    /// </summary>
+    /// <param name="replaced">
+    /// The message that was replaced, or <see langword="null"/>.
+    /// </param>
+    /// <param name="message">
+    /// The message that was stored.
+    /// </param>
+    private void NoteExpiryLocked(RetainedMessage? replaced, RetainedMessage message)
+    {
+        if (replaced is not null && replaced.ExpiresAt != RetainedMessage.Never)
+        {
+            _expiringCount--;
+        }
+
+        if (message.ExpiresAt == RetainedMessage.Never)
+        {
+            return;
+        }
+
+        _expiringCount++;
+        if (message.ExpiresAt < _earliestExpiry)
+        {
+            _earliestExpiry = message.ExpiresAt;
+        }
+    }
+
+    /// <summary>
+    /// Gives the timestamp of the router's clock at which a lifetime that starts now has passed.
+    /// </summary>
+    /// <param name="lifetime">
+    /// The lifetime, more than zero and at most <see cref="Lifetimes.Longest"/>, so that the sum cannot overflow.
+    /// </param>
+    /// <returns>
+    /// The timestamp of its end.
+    /// </returns>
+    private long GetEndOf(TimeSpan lifetime) =>
+        _time.GetTimestamp() + Lifetimes.ToTimestampLength(lifetime, _time.TimestampFrequency);
 
     /// <summary>
     /// Tells whether a message fits the limits in place of the one its topic has. The caller holds
@@ -554,7 +667,7 @@ public sealed partial class MqttTopicRouter
     /// <returns>
     /// <see langword="true"/> when neither the number nor the bytes pass their limit with the message stored.
     /// </returns>
-    private bool HasRoomLocked(ReadOnlySpan<byte> utf8Topic, int charge, out RetainedMessage? replaced)
+    private bool HasRoomLocked(ReadOnlySpan<byte> utf8Topic, long charge, out RetainedMessage? replaced)
     {
         _retainedByUtf8.TryGetValue(utf8Topic, out replaced);
         int count = _retainedCount + (replaced is null ? 1 : 0);
@@ -577,6 +690,10 @@ public sealed partial class MqttTopicRouter
         {
             Volatile.Write(ref _retainedBytes, _retainedBytes - message.Charge);
             Volatile.Write(ref _retainedCount, _retainedCount - 1);
+            if (message.ExpiresAt != RetainedMessage.Never)
+            {
+                _expiringCount--;
+            }
         }
     }
 }

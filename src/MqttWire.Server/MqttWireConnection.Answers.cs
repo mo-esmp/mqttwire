@@ -350,7 +350,8 @@ public sealed partial class MqttWireConnection
     /// host created it (<see cref="MqttTopic.Create(string)"/>) and is the topic's own array, so the codec is told
     /// not to scan it again (<see cref="PublishFields.IsTopicValidated"/>): the size and the encoding of a delivery
     /// cost the same whatever the topic's length, apart from the copy of the topic itself. Its retain flag is
-    /// written as the host gave it.
+    /// written as the host gave it, and what is left of its lifetime, when it has one, as its Message Expiry
+    /// Interval.
     /// </param>
     /// <param name="packetIdentifier">
     /// The packet identifier its exchange record took, at QoS 1 and 2; 0 at QoS 0. DUP is never set: nothing is sent
@@ -376,6 +377,7 @@ public sealed partial class MqttWireConnection
             Retain = delivery.Retain,
             PacketIdentifier = packetIdentifier,
             IsTopicValidated = true,
+            MessageExpiryInterval = GetSecondsLeft(delivery),
         };
         int payloadLength = delivery.Payload.Length;
         int size = PublishCodec.GetSize(fields, payloadLength);
@@ -400,5 +402,29 @@ public sealed partial class MqttWireConnection
             _server.Pool.Return(buffer);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Gives what is left of a delivery's lifetime at the moment its PUBLISH is encoded, in whole seconds: the
+    /// Message Expiry Interval the packet carries (MQTT 5, 3.3.2.3.3).
+    /// </summary>
+    /// <param name="delivery">
+    /// The delivery.
+    /// </param>
+    /// <returns>
+    /// <see langword="null"/> for a delivery that does not expire, which costs no look at the clock and is written
+    /// with no property. Otherwise the seconds from now to the second its lifetime ends in, and at least 1: a
+    /// delivery that is written in its last second, or at once with a lifetime of less than a second, is still
+    /// written, and 0 would say that it has expired.
+    /// </returns>
+    private uint? GetSecondsLeft(in PendingDelivery delivery)
+    {
+        if (delivery.ExpiresAtSecond == 0)
+        {
+            return null;
+        }
+
+        uint now = GetSecond(_server.Time.GetTimestamp());
+        return delivery.ExpiresAtSecond > now ? delivery.ExpiresAtSecond - now : 1;
     }
 }

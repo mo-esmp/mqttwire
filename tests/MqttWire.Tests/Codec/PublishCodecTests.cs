@@ -318,6 +318,54 @@ public sealed class PublishCodecTests
     }
 
     /// <summary>
+    /// Proves that a PUBLISH whose fields carry a Message Expiry Interval is written with it as its one property,
+    /// identifier 0x02 and four bytes, by the writer of the whole packet and by the writer of the header alike; that
+    /// the sizes count its five bytes; that it decodes to the same number; and that fields without it are written
+    /// with no property, as before.
+    /// </summary>
+    /// <param name="seconds">
+    /// The Message Expiry Interval.
+    /// </param>
+    /// <param name="expected">
+    /// The whole packet, for the topic "a/b" and the payload "hi" at QoS 0.
+    /// </param>
+    [Theory]
+    [InlineData(60u, "30 0D 00 03 61 2F 62 05 02 00 00 00 3C 68 69")]
+    [InlineData(0u, "30 0D 00 03 61 2F 62 05 02 00 00 00 00 68 69")]
+    [InlineData(uint.MaxValue, "30 0D 00 03 61 2F 62 05 02 FF FF FF FF 68 69")]
+    public void Write_WithAMessageExpiryInterval_WritesItAsTheOneProperty(uint seconds, string expected)
+    {
+        // Arrange
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] payload = "hi"u8.ToArray();
+        PublishFields fields = new() { Topic = topic, MessageExpiryInterval = seconds };
+        PublishFields plain = new() { Topic = topic };
+        byte[] whole = new byte[PublishCodec.GetSize(fields, payload.Length)];
+        byte[] header = new byte[PublishCodec.GetHeaderSize(fields, payload.Length)];
+        byte[] withoutIt = new byte[PublishCodec.GetSize(plain, payload.Length)];
+
+        // Act
+        int written = PublishCodec.Write(whole, fields, payload);
+        int headerWritten = PublishCodec.WriteHeader(header, fields, payload.Length);
+        PublishCodec.Write(withoutIt, plain, payload);
+        MqttReasonCode result = PublishCodec.TryDecode(whole, PacketSource.Server, out PublishPacket decoded);
+        bool found = decoded.Properties.TryGetInteger(PropertyId.MessageExpiryInterval, out uint read);
+
+        // Assert
+        whole.ShouldBe(Hex.Parse(expected));
+        written.ShouldBe(15);
+        headerWritten.ShouldBe(13);
+        header.ShouldBe(whole[..13]);
+        PublishCodec.MeasureRemainingLength(topic.Length, MqttQoS.AtMostOnce, payload.Length, hasMessageExpiry: true)
+            .ShouldBe(13);
+        PublishCodec.MeasureRemainingLength(topic.Length, MqttQoS.AtMostOnce, payload.Length).ShouldBe(8);
+        result.ShouldBe(MqttReasonCode.Success);
+        found.ShouldBeTrue();
+        read.ShouldBe(seconds);
+        withoutIt.ShouldBe(Hex.Parse("30 08 00 03 61 2F 62 00 68 69"));
+    }
+
+    /// <summary>
     /// Proves the smallest and largest packet identifiers survive an encode and decode.
     /// </summary>
     /// <param name="id">
