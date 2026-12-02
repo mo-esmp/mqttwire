@@ -225,7 +225,7 @@ Topic with a wildcard, is a protocol error (`0x82`).
 
 | Property | Treatment |
 |---|---|
-| Message Expiry Interval (in a PUBLISH) | Passed to the host with the publish, and by the client to its message handler (`MqttPublish.MessageExpiryInterval`). The server does nothing with it itself and does not send it on. `MqttTopicRouter` keeps a retained message no longer than it says: after that no subscriber is sent the message. |
+| Message Expiry Interval (in a PUBLISH) | Passed to the host with the publish, and by the client to its message handler (`MqttPublish.MessageExpiryInterval`). The server does nothing with it itself. `MqttTopicRouter` keeps a retained message no longer than it says, and sends it with what is left of it (section 5). A publish forwarded live is sent without it. |
 | Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Property (in a PUBLISH) | Ignored. They are not passed to the host in this version. |
 | Topic Alias | Refused: DISCONNECT `0x94`. A Topic Alias of 0 is a protocol error (`0x82`). |
 | Subscription Identifier in a PUBLISH | Protocol error (`0x82`). |
@@ -250,8 +250,12 @@ Available are not announced. What a host does with a large or a retained publish
 wildcard or shared filter, is its own answer in the acknowledgement.
 
 **Everything else the server writes.** A message to a client is a PUBLISH with the host's
-topic, payload and QoS, and no properties, so a retained message is sent without what is left
-of its lifetime. Its retain flag is what the host gave: 0 unless the host asked for it
+topic, payload and QoS. It has no property, except one the host asks for: a message handed over
+with a lifetime (`TrySend` with `expiresIn`, which `MqttTopicRouter` uses for a retained
+message that has one) carries what is left of it as its Message Expiry Interval, in whole
+seconds when the packet is written, and is dropped instead of written should it still wait,
+behind another write or for the client's window, when its lifetime ends. Its retain flag is what
+the host gave: 0 unless the host asked for it
 (`TrySend` with `retain`), which `MqttTopicRouter` does for a topic's retained message and for
 a subscriber that asked for Retain As Published. Acknowledgements and
 DISCONNECT carry a reason code and, for a refusal, a Reason String of at most 256 bytes.
@@ -426,7 +430,7 @@ second time, and stops for good on CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0
   Interval of what it receives.
 - **The properties of a PUBLISH** (Response Topic, Correlation Data, Content Type, user
   properties and the others): today they are accepted and dropped, not passed to the host. The
-  one exception is the Message Expiry Interval, which is passed on and not sent on.
+  one exception is the Message Expiry Interval, which is passed on, and sent on only with a retained message.
 - **Metrics,** and limits across connections.
 
 [The roadmap](roadmap.md) is where this is decided.

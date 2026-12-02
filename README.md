@@ -137,7 +137,8 @@ public sealed class EchoHandler : IMqttWireHandler
   afterwards. When a message is written, a packet of at most 16,384 bytes is copied once into a
   pooled buffer, for each connection; a larger payload is written from your memory, in pieces. Keep an `MqttTopic` you send to often.
   `TrySend(topic, payload, qos, retain)` writes the PUBLISH with the retain flag you give; without
-  it the flag is 0.
+  it the flag is 0. `TrySend(topic, payload, qos, retain, expiresIn)` gives the message a lifetime:
+  it is written with what is left of it, and dropped should it still wait when it ends.
 - `MqttWireServer` (from dependency injection; your handler may take it in its constructor)
   finds a connection by client id with `TryGetConnection` and counts the connections with
   `ConnectionCount`. Both include a
@@ -228,7 +229,7 @@ public sealed class ChatHandler : IMqttWireHandler
 - **`PublishFrom` does what a handler most easily gets wrong.** It copies the payload once, for
   all recipients, and only when the topic has a subscriber; it sends to each at the lower of the
   message's QoS and the QoS of the subscription; it leaves the publisher out when its own
-  subscription asked for No Local; and it gives a subscriber that asked for Retain As Published
+  subscription asked for No Local, and so a connection that has the publisher's client id; and it gives a subscriber that asked for Retain As Published
   the retain flag of the publish, and the others 0. It returns how many connections took the
   message. `Publish(publish, except: connection)` is for a rule of your own: it leaves that
   connection out whatever it asked for. `Publish(MqttTopic, ReadOnlyMemory<byte>, MqttQoS)`
@@ -291,7 +292,8 @@ gets it at once. One more call in `OnPublish`, before the publish is sent on:
   that publish and do not send it on, as above: otherwise the subscribers of that moment hold one
   message and the next subscriber is sent another.
 - **A message is kept no longer than its Message Expiry Interval,** which a handler can also
-  read: `publish.MessageExpiryInterval`. What is left of it is not sent on to a subscriber.
+  read: `publish.MessageExpiryInterval`. A subscriber is sent it with what is left of that
+  lifetime, and not after it: it is dropped should it still wait for the client when it ends.
 - **The store is in memory.** To keep the messages across a restart, call
   `Retain(publish, out MqttRetainedMessage stored)` and hand `stored` to a writer of your own
   for `Stored`, and its topic for `Cleared`: its topic and its payload are the router's own

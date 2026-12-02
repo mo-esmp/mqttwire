@@ -10,9 +10,10 @@ section 6.11 ("Kept open for later") and section 6.13 ("Tests") of
 section 5 ("The design") of [the router's design](2026-12-01-topic-router-design.md). Both stay
 the authority for everything else.
 
-This is for the server side. Nothing in `src/MqttWire/Link` or `src/MqttWire/Codec` changes: the
-codec already reads the options of a SUBSCRIBE and the properties of a PUBLISH, and already
-writes the retain flag of a PUBLISH (design 6.4). The client still publishes without the retain
+This is for the server side. Nothing in `src/MqttWire/Link` changes. The codec already reads the
+options of a SUBSCRIBE and the properties of a PUBLISH, and already writes the retain flag of a
+PUBLISH (design 6.4); since the pull request's review it also writes one property of a PUBLISH,
+the Message Expiry Interval, when the server gives it one (section 13). The client never does. The client still publishes without the retain
 flag and subscribes with a QoS and no other option. One thing reaches it: `MqttPublish`, which
 the server and the client both make from a decoded PUBLISH, gains `MessageExpiryInterval`, and
 reads the same on both sides (section 5.1). The two new types in `MqttWire` are plain values
@@ -23,7 +24,9 @@ Status: written on 2026-12-01, before the change, and revised the same day after
 changed. The owner chose where the messages are kept, the change of `OnSubscribe`, the server
 side only, and how each finding of the review is answered (section 6); the rest is for the owner
 to check here, before any code is written. The owner approved it on 2026-12-01, and it was built
-as written; section 12 lists what the building and the measurement settled.
+as written; section 12 lists what the building and the measurement settled. The owner's review of
+the pull request, on 2026-12-02, changed four things, which section 13 lists; where it and an
+earlier section differ, section 13 holds.
 
 ## 1. Intent
 
@@ -859,3 +862,68 @@ what a sentence above says:
    is inside every router publish that was measured.
 8. **`MqttRetainHandling` is also the name of an enum of MQTTnet.** A file that uses both, as
    two test files do, names MQTTnet's with its namespace.
+
+## 13. Changed in the pull request's review
+
+The owner reviewed the pull request on 2026-12-02 with four findings, and Copilot's reviewer
+with one on wording. All five hold against the code, and each is answered here. Where this
+section and an earlier one differ, this one holds.
+
+1. **A retained message is sent with what is left of its lifetime, and is not written after
+   it.** Before, a retained message passed the store's check when a connection subscribed, but
+   could then wait behind another write, or at QoS 1 and 2 for the client's window, past the
+   end of its lifetime and still be written; and a message written at once lost its lifetime on
+   the wire. Now:
+   - `MqttWireConnection` gains
+     `TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain, TimeSpan? expiresIn)`.
+     A message with a lifetime is written with what is left of it as the packet's Message
+     Expiry Interval, counted in whole seconds when the packet is encoded (MQTT 5, 3.3.2.3.3).
+     One that still waits when its lifetime ends is dropped instead of written (MQTT-3.3.2-5):
+     it takes no packet identifier, and its bytes count no more. A lifetime of zero or less is
+     not taken, and answers the new `MqttSendResult.Expired`. `null` sends as the overload
+     without a lifetime.
+   - The end of the lifetime travels with the waiting message, as a whole second of the
+     server's clock counted from the server's start (`MqttWireServer.StartedAt`), in four bytes
+     the value had spare: a waiting message stays 32 bytes. It is rounded down, so a message is
+     never written after its time, and one that waits can be dropped up to a second before it.
+     A message written in its last second is written with an interval of 1, since 0 would say
+     that it has expired.
+   - The codec writes the Message Expiry Interval as a PUBLISH's one property, identifier 0x02
+     and five bytes, when `PublishFields.MessageExpiryInterval` is set; otherwise the property
+     length is 0, as before. Only the server sets it. The five bytes count when a message is
+     judged against the client's Maximum Packet Size.
+   - The router sends a retained message that has a lifetime through that overload.
+   - This replaces section 2's non-goal "Sending the remaining lifetime on": a retained message
+     is sent with what is left of its lifetime. A publish that the router or a host forwards
+     live is still sent without its lifetime, as no other property is sent on (#38).
+2. **A store that is full refuses without looking through what it keeps, unless something can
+   have expired.** Before, every refusal made a pass over the whole table under the store's
+   lock: with 10,000 messages that do not expire, every refused publish looked at all 10,000
+   while every other retained publish waited. Now the store keeps the number of messages that
+   have a lifetime and the earliest moment one of them can end, and makes the pass only when a
+   message that would otherwise be refused finds that moment passed. After the pass the moment
+   is exact again. Section 5.2's "Before it answers `Full`, the store takes out every message
+   that has expired" holds with that condition. `RetainedContentionBenchmarks` has the case of a
+   full store, refusing on one thread and on four.
+3. **No Local goes by the client id.** The router compared the connections, and MQTT names the
+   client id (MQTT-3.8.3-3). The two differ while a client id is taken over: the connection
+   that is replaced can still be handing a publish on when its replacement, with the same
+   client id, has subscribed with No Local, and the publish came back to the same client.
+   `PublishFrom` now leaves out a subscriber with No Local that is the publisher or has its
+   client id, compared by its characters. Only a subscriber that asked for No Local is asked.
+4. **The bytes a retained message counts with are added in 64 bits.** The host's overload takes
+   a span whose length can be close to what an `int` holds; adding the topic's length to it as
+   an `int` could wrap to a negative number, which would pass for room and take the store's
+   count of bytes down. The charge is now a `long` throughout. A lifetime longer than a Message
+   Expiry Interval can say, 4,294,967,295 seconds, is kept as that, so that its end cannot
+   overflow either.
+5. **The documentation of `MaxRetainedMessages`** says plainly that a message for one more topic
+   is refused, and that one that replaces a topic's message is still taken.
+
+Tests that fail without each change: a retained message that waits for the window past its
+lifetime is not written; one that waits is written with what is left; a delivery that expires
+behind a held write is dropped and counted no more; the router counts the property's seconds
+down; a store full of messages that do not expire makes no pass however often it refuses, and
+one with lifetimes makes one only when one has passed; the takeover of a client id with No
+Local; the 64-bit charge; and the codec's bytes of the property, with MQTTnet and MQTT.js
+reading it from a retained message.

@@ -33,6 +33,12 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
 - **`TrySend` can set the retain flag** (#37): the new overload
   `TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain)` writes the
   PUBLISH with the flag as given; the overload without it sends with the flag 0, as before.
+- **`TrySend` can give a message a lifetime** (#37): the overload
+  `TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain, TimeSpan? expiresIn)`
+  writes the message with what is left of `expiresIn` as its Message Expiry Interval, and drops
+  it instead of writing it should it still wait, behind another write or for the client's window,
+  when its lifetime ends. A lifetime of zero or less is not taken and answers the new
+  `MqttSendResult.Expired`. A message without a lifetime has no property, as before.
 - **`MqttTopicRouter` keeps retained messages** (#37), for a host that calls it:
   - `Retain(publish)` in `OnPublish` keeps a message that has the retain flag as the one
     retained message of its topic, removes it for an empty payload, and does nothing for a
@@ -45,9 +51,11 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
     the retain flag 1, to a new subscription before any publish, and inside `OnSubscribe` it
     can reach the client before the SUBACK, which MQTT allows.
   - `PublishFrom(publisher, publish)` sends a publish on as `Publish` does and honours No
-    Local: a publisher whose subscription asked for it does not get its own message back. Both
-    give a subscriber that asked for Retain As Published the retain flag of the publish.
-  - A message with a Message Expiry Interval is kept no longer than that.
+    Local: a publisher whose subscription asked for it does not get its own message back, and
+    neither does a connection with the same client id, such as the one that is taking it over.
+    Both give a subscriber that asked for Retain As Published the retain flag of the publish.
+  - A message with a Message Expiry Interval is kept no longer than that, and a subscriber is
+    sent it with what is left of it.
   - `Retain(publish, out stored)` hands out the message as the router keeps it, and
     `Retain(topic, payload, qos, expiresIn)` takes one of the host's own, for a host that
     writes retained messages to a storage of its own. The router's store is in memory.

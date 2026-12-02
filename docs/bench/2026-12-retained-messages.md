@@ -7,6 +7,8 @@ This report measures what that added to the paths that were there, and what the 
 
 ## 1. Summary
 
+- **After the pull request's review** the figures did not move beyond the noise of a busier
+  session, and a full store of 10,000 messages refuses in 25 to 27 ns (section 11).
 - **A publish without the retain flag allocates what it did, and takes no lock.** Through the
   router it still allocates 88 bytes for a payload of 64, the one copy its recipients share.
 - **With one subscriber its time did not change:** 49 to 54 ns before and after, in four pairs
@@ -342,3 +344,53 @@ It is the two arrays that hold the topic and the payload (24 bytes of header and
 and the padding to eight), the message's object of 64 bytes, and the entry and the share of the
 bucket array in the table. The test holds it to 256 bytes. A connection costs nothing more: the
 tests of the idle cost pass unchanged, with their bound of 768 bytes.
+
+## 11. After the pull request's review
+
+The review changed the send path (a delivery carries the end of its lifetime, and one that
+expires while it waits is dropped), the router (No Local by client id) and the store (no pass
+over the table when nothing can have expired). Measured again on 2026-12-02, from 20:20 to
+21:17: `main` (ff50509) against the branch after the review (357fe5f), in the order before,
+after, after, before, with the filter of the first two pairs; then the branch's own paths. The
+machine was busier than the night before: at 100 subscribers the standard deviations reached
+177 ns, against 6 to 33 then.
+
+`Router_Publish`, a publish without the retain flag:
+
+| Subscribers | Runtime | Pair | Before | After | Difference |
+|---|---|---|---|---|---|
+| 1 | .NET 10 | 5 | 51.38 | 50.14 | -1.24 |
+| 1 | .NET 10 | 6 | 52.38 | 53.63 | +1.25 |
+| 1 | .NET 11 | 5 | 52.92 | 53.42 | +0.50 |
+| 1 | .NET 11 | 6 | 53.36 | 56.20 | +2.84 |
+| 10 | .NET 10 | 5 | 407.68 | 396.77 | -10.91 |
+| 10 | .NET 10 | 6 | 403.47 | 417.37 | +13.90 |
+| 10 | .NET 11 | 5 | 393.18 | 392.79 | -0.39 |
+| 10 | .NET 11 | 6 | 393.25 | 415.26 | +22.01 |
+| 100 | .NET 10 | 5 | 3,839.35 | 3,749.79 | -89.56 |
+| 100 | .NET 10 | 6 | 3,861.43 | 3,978.48 | +117.05 |
+| 100 | .NET 11 | 5 | 3,860.62 | 3,843.52 | -17.10 |
+| 100 | .NET 11 | 6 | 3,751.96 | 3,954.48 | +202.52 |
+
+All allocated 88 bytes. In pair 5 the branch is below `main` or level, in pair 6 above it, and
+the two runs of the branch, made one after the other, differ from each other by more than
+either differs from `main`. So this round neither confirms nor refutes the cost of about 1 ns
+for each recipient that section 3 found, and shows nothing that the review's changes add to a
+publish without a lifetime: such a delivery carries a zero where the end of its lifetime would
+be, and its drop check is one comparison with zero.
+
+`Subscribe_Again` took 19.0 to 19.4 ns after against 16.3 to 17.1 before, in three of four
+pairs; one run of the branch on .NET 11 measured 35.88 ns with a standard deviation of 12.4,
+which is not taken as a figure. That is 2 to 3 ns, as section 5 found.
+
+**A store that is full refuses at the cost of a lookup and the lock.** With 10,000 messages that
+do not expire, the default limit, a refused retained publish took 26.7 ns on .NET 10 and 25.2 ns
+on .NET 11 on one thread, and 99.7 and 91.7 ns of wall time for each on four threads, which take
+turns at the store's lock. None allocated. There is no figure from before the review: the
+benchmark is new, and before it every such refusal looked at all 10,000 messages under that
+lock.
+
+The branch's own paths, the router's publishes, keeping a retained message, a subscribe that is
+sent one and four threads that retain, measured 2 to 10% above their figures of the night before
+(sections 4 to 7), in a session in which `main` measured about 5% above its own. They were not
+interleaved with a run of the earlier commit, so nothing is said of that difference.
