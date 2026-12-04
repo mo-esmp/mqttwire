@@ -366,6 +366,145 @@ public sealed class PublishCodecTests
     }
 
     /// <summary>
+    /// Proves that each property a PUBLISH can carry, alone and all together, is written as it is behind the Message
+    /// Expiry Interval and without one, by the writer of the whole packet and by the writer of the header alike; that
+    /// what is measured is what is written; and that the packet decodes to the same properties.
+    /// </summary>
+    /// <param name="properties">
+    /// The properties' wire bytes, without their length.
+    /// </param>
+    /// <param name="withLifetime">
+    /// Whether the packet carries a Message Expiry Interval of 60 seconds as well.
+    /// </param>
+    /// <param name="expected">
+    /// The whole packet, for the topic "a/b" and the payload "hi" at QoS 0, from MQTT 5, 3.3.2.3.
+    /// </param>
+    [Theory]
+    [InlineData("01 01", false, "30 0A 00 03 61 2F 62 02 01 01 68 69")]
+    [InlineData("01 01", true, "30 0F 00 03 61 2F 62 07 02 00 00 00 3C 01 01 68 69")]
+    [InlineData("03 00 04 74 65 78 74", false, "30 0F 00 03 61 2F 62 07 03 00 04 74 65 78 74 68 69")]
+    [InlineData("03 00 04 74 65 78 74", true, "30 14 00 03 61 2F 62 0C 02 00 00 00 3C 03 00 04 74 65 78 74 68 69")]
+    [InlineData("08 00 03 72 2F 31", false, "30 0E 00 03 61 2F 62 06 08 00 03 72 2F 31 68 69")]
+    [InlineData("08 00 03 72 2F 31", true, "30 13 00 03 61 2F 62 0B 02 00 00 00 3C 08 00 03 72 2F 31 68 69")]
+    [InlineData("09 00 02 01 02", false, "30 0D 00 03 61 2F 62 05 09 00 02 01 02 68 69")]
+    [InlineData("09 00 02 01 02", true, "30 12 00 03 61 2F 62 0A 02 00 00 00 3C 09 00 02 01 02 68 69")]
+    [InlineData("26 00 01 6B 00 01 76", false, "30 0F 00 03 61 2F 62 07 26 00 01 6B 00 01 76 68 69")]
+    [InlineData("26 00 01 6B 00 01 76", true, "30 14 00 03 61 2F 62 0C 02 00 00 00 3C 26 00 01 6B 00 01 76 68 69")]
+    [InlineData(
+        "01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 26 00 01 6B 00 01 76",
+        false,
+        "30 23 00 03 61 2F 62 1B 01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 26 00 01 6B 00 01 76 68 69")]
+    [InlineData(
+        "01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 26 00 01 6B 00 01 76",
+        true,
+        "30 28 00 03 61 2F 62 20 02 00 00 00 3C 01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 26 00 01 6B 00 01 76 68 69")]
+    public void Write_WithProperties_WritesThemBehindTheLifetimeAndWithout(string properties, bool withLifetime,
+        string expected)
+    {
+        // Arrange
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] payload = "hi"u8.ToArray();
+        byte[] propertyBytes = Hex.Parse(properties);
+        PublishFields fields = new()
+        {
+            Topic = topic,
+            MessageExpiryInterval = withLifetime ? 60u : null,
+            Properties = propertyBytes,
+        };
+        byte[] whole = new byte[PublishCodec.GetSize(fields, payload.Length)];
+        byte[] header = new byte[PublishCodec.GetHeaderSize(fields, payload.Length)];
+        byte[] forwarded = new byte[propertyBytes.Length];
+
+        // Act
+        int written = PublishCodec.Write(whole, fields, payload);
+        int headerWritten = PublishCodec.WriteHeader(header, fields, payload.Length);
+        long measured = PublishCodec.MeasureRemainingLength(topic.Length, MqttQoS.AtMostOnce, payload.Length,
+            withLifetime, propertyBytes.Length);
+        MqttReasonCode result = PublishCodec.TryDecode(whole, PacketSource.Server, out PublishPacket decoded);
+        int copied = decoded.Properties.CopyForwardedTo(forwarded);
+        bool hasLifetime = decoded.Properties.TryGetInteger(PropertyId.MessageExpiryInterval, out uint seconds);
+
+        // Assert
+        whole.ShouldBe(Hex.Parse(expected));
+        written.ShouldBe(whole.Length);
+        headerWritten.ShouldBe(whole.Length - payload.Length);
+        header.ShouldBe(whole[..^payload.Length]);
+        measured.ShouldBe(whole.Length - 2);
+        result.ShouldBe(MqttReasonCode.Success);
+        copied.ShouldBe(propertyBytes.Length);
+        forwarded.ShouldBe(propertyBytes);
+        hasLifetime.ShouldBe(withLifetime);
+        seconds.ShouldBe(withLifetime ? 60u : 0u);
+        decoded.Payload.ToArray().ShouldBe(payload);
+    }
+
+    /// <summary>
+    /// Proves that the property length is written as a variable byte integer of one, two or three bytes as it
+    /// crosses 127 and 16,383, with and without a Message Expiry Interval counted in it; that every size counts it;
+    /// and that the packet decodes to the same properties.
+    /// </summary>
+    /// <param name="propertiesLength">
+    /// The length of the properties other than the Message Expiry Interval: one Correlation Data of that size.
+    /// </param>
+    /// <param name="withLifetime">
+    /// Whether the packet carries a Message Expiry Interval, five bytes more of property length.
+    /// </param>
+    /// <param name="propertyLength">
+    /// The expected property length, as the variable byte integer of MQTT 5, 1.5.5.
+    /// </param>
+    [Theory]
+    [InlineData(122, true, "7F")]
+    [InlineData(123, true, "80 01")]
+    [InlineData(127, false, "7F")]
+    [InlineData(128, false, "80 01")]
+    [InlineData(16_383, false, "FF 7F")]
+    [InlineData(16_384, false, "80 80 01")]
+    public void Write_PropertyLengthAcrossTheBoundaries_IsAVariableByteIntegerOfItsSize(int propertiesLength,
+        bool withLifetime, string propertyLength)
+    {
+        // Arrange
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] payload = "hi"u8.ToArray();
+        int dataLength = propertiesLength - 3;
+        byte[] propertyBytes = new byte[propertiesLength];
+        propertyBytes[0] = 0x09;
+        propertyBytes[1] = (byte)(dataLength >> 8);
+        propertyBytes[2] = (byte)dataLength;
+        propertyBytes.AsSpan(3).Fill(0x5A);
+        byte[] lengthBytes = Hex.Parse(propertyLength);
+        PublishFields fields = new()
+        {
+            Topic = topic,
+            MessageExpiryInterval = withLifetime ? 1u : null,
+            Properties = propertyBytes,
+        };
+        int remainingLength = 5 + lengthBytes.Length + (withLifetime ? 5 : 0) + propertiesLength + payload.Length;
+        int fixedHeader = PacketHeader.GetLength(remainingLength);
+        byte[] packet = new byte[PublishCodec.GetSize(fields, payload.Length)];
+
+        // Act
+        int written = PublishCodec.Write(packet, fields, payload);
+        int headerSize = PublishCodec.GetHeaderSize(fields, payload.Length);
+        long measured = PublishCodec.MeasureRemainingLength(topic.Length, MqttQoS.AtMostOnce, payload.Length,
+            withLifetime, propertiesLength);
+        MqttReasonCode result = PublishCodec.TryDecode(packet, PacketSource.Server, out PublishPacket decoded);
+        bool found = decoded.Properties.TryGetBytes(PropertyId.CorrelationData, out ReadOnlySpan<byte> data);
+
+        // Assert
+        measured.ShouldBe(remainingLength);
+        packet.Length.ShouldBe(fixedHeader + remainingLength);
+        written.ShouldBe(packet.Length);
+        headerSize.ShouldBe(packet.Length - payload.Length);
+        packet.AsSpan(fixedHeader + 5, lengthBytes.Length).ToArray().ShouldBe(lengthBytes);
+        packet.AsSpan(packet.Length - payload.Length - propertiesLength, propertiesLength).ToArray()
+            .ShouldBe(propertyBytes);
+        result.ShouldBe(MqttReasonCode.Success);
+        found.ShouldBeTrue();
+        data.ToArray().ShouldBe(propertyBytes[3..]);
+        decoded.Payload.ToArray().ShouldBe(payload);
+    }
+
+    /// <summary>
     /// Proves the smallest and largest packet identifiers survive an encode and decode.
     /// </summary>
     /// <param name="id">
@@ -907,6 +1046,46 @@ public sealed class PublishCodecTests
         decoded.Retain.ShouldBeTrue();
         decoded.PacketIdentifier.ShouldBe((ushort)1);
         decoded.Payload.ToArray().ShouldBe("x"u8.ToArray());
+    }
+
+    /// <summary>
+    /// Proves that a PUBLISH this codec encodes with a Message Expiry Interval and every other property, user
+    /// properties with a repeated name included, decodes in MQTTnet to the same values, in the same order.
+    /// </summary>
+    [Fact]
+    public void Write_WithEveryProperty_MqttNetDecodesTheSameValues()
+    {
+        // Arrange: Payload Format Indicator 1, Content Type "text", Response Topic "r/1", Correlation Data 01 02,
+        // and the user properties k=v, k=w and n="".
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] properties = Hex.Parse(
+            "01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 "
+            + "26 00 01 6B 00 01 76 26 00 01 6B 00 01 77 26 00 01 6E 00 00");
+        PublishFields fields = new()
+        {
+            Topic = topic,
+            QoS = MqttQoS.AtLeastOnce,
+            PacketIdentifier = 3,
+            MessageExpiryInterval = 90,
+            Properties = properties,
+        };
+        byte[] destination = new byte[PublishCodec.GetSize(fields, 2)];
+        PublishCodec.Write(destination, fields, "hi"u8);
+
+        // Act
+        MqttPublishPacket decoded = (MqttPublishPacket)MqttNetFormatter.Decode(destination);
+
+        // Assert
+        decoded.Topic.ShouldBe("a/b");
+        decoded.PacketIdentifier.ShouldBe((ushort)3);
+        decoded.MessageExpiryInterval.ShouldBe(90u);
+        decoded.PayloadFormatIndicator.ShouldBe(MqttPayloadFormatIndicator.CharacterData);
+        decoded.ContentType.ShouldBe("text");
+        decoded.ResponseTopic.ShouldBe("r/1");
+        decoded.CorrelationData.ShouldBe(new byte[] { 1, 2 });
+        decoded.UserProperties.Select(property => (property.Name, property.ReadValueAsString()))
+            .ShouldBe([("k", "v"), ("k", "w"), ("n", string.Empty)]);
+        decoded.Payload.ToArray().ShouldBe("hi"u8.ToArray());
     }
 
     /// <summary>

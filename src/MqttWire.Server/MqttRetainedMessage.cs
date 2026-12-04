@@ -25,6 +25,7 @@ public readonly struct MqttRetainedMessage
         Payload = message.Payload;
         QoS = message.QoS;
         MessageExpiryInterval = message.Lifetime;
+        Properties = message.Properties;
     }
 
     /// <summary>
@@ -58,4 +59,13 @@ public readonly struct MqttRetainedMessage
     /// <see langword="null"/> for a message that does not expire.
     /// </summary>
     public TimeSpan? MessageExpiryInterval { get; }
+
+    /// <summary>
+    /// Gets the properties the message is sent with: the router's own copy, which never changes. A host that writes
+    /// retained messages to a storage of its own writes what their readers give, and at start makes them again with
+    /// <see cref="MqttMessageProperties.Create"/> and hands them to
+    /// <see cref="MqttTopicRouter.Retain(MqttTopic, ReadOnlySpan{byte}, MqttQoS, TimeSpan?, MqttMessageProperties)"/>.
+    /// The default value, which holds none, for a message without properties and for one that was removed.
+    /// </summary>
+    public MqttMessageProperties Properties { get; }
 }

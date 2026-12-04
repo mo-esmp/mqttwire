@@ -1,4 +1,5 @@
 ﻿using System.Text;
+using MqttWire.Codec;
 using MqttWire.Server;
 using MqttWire.Tests.Codec;
 
@@ -301,6 +302,169 @@ public sealed class TopicRouterTests
         firstLink.TakeWritten().ShouldBe(ServerPackets.Delivery(s_hi));
         secondLink.TakeWritten().ShouldBe(ServerPackets.Delivery(MqttQoS.AtLeastOnce, packetIdentifier: 1, s_hi));
         thirdLink.TakeWritten().ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// Proves that every subscriber of a client's publish is written its properties unaltered, user properties in
+    /// their order, behind its lifetime and without its Topic Alias: from the router's one copy, which still holds
+    /// them after the buffer the publish was read from is overwritten while both deliveries wait.
+    /// </summary>
+    [Fact]
+    public void PublishFrom_PublishWithProperties_EverySubscriberIsWrittenThemUnaltered()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (_, MqttWireConnection publisher) = Open(harness, "c0");
+        (TestConnection firstLink, MqttWireConnection first) = Open(harness, "c1");
+        (TestConnection secondLink, MqttWireConnection second) = Open(harness, "c2");
+        router.Subscribe(first, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        router.Subscribe(second, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        byte[] userPropertyKw = Hex.Parse("26 00 01 6B 00 01 77");
+        byte[] packet = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
+            [0x02, 0x00, 0x00, 0x00, 0x3C, 0x23, 0x00, 0x01, .. ServerPackets.EveryPropertyBytes, .. userPropertyKw],
+            "hi"u8);
+        firstLink.Link.HoldWrites();
+        secondLink.Link.HoldWrites();
+        first.TrySend(ServerHarness.Topic, "yo"u8.ToArray(), MqttQoS.AtMostOnce);
+        second.TrySend(ServerHarness.Topic, "yo"u8.ToArray(), MqttQoS.AtMostOnce);
+
+        // Act
+        int taken = router.PublishFrom(publisher, Decode(packet));
+        Array.Fill(packet, (byte)0xEE);
+        firstLink.CompleteHeldWrites();
+        secondLink.CompleteHeldWrites();
+
+        // Assert: 39 bytes of properties, the lifetime's 5 and the 34 sent on.
+        byte[] expected =
+        [
+            .. ServerPackets.Delivery("yo"u8),
+            .. Hex.Parse("30 2F 00 03 61 2F 62 27 02 00 00 00 3C"), .. ServerPackets.EveryPropertyBytes,
+            .. userPropertyKw, 0x68, 0x69,
+        ];
+        taken.ShouldBe(2);
+        firstLink.TakeWritten().ShouldBe(expected);
+        secondLink.TakeWritten().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that the router writes to each subscriber what is left of a publish's lifetime when the delivery is
+    /// written, and drops one that waits past it: of 5 seconds, the first subscriber is written 3 after 2 have gone
+    /// by, and the second, whose write is held 5 seconds, is not written the message and counts it no more.
+    /// </summary>
+    [Fact]
+    public void Publish_DeliveriesThatWait_AreWrittenWhatIsLeftOfTheLifetimeOrDropped()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (TestConnection firstLink, MqttWireConnection first) = Open(harness, "c1");
+        (TestConnection secondLink, MqttWireConnection second) = Open(harness, "c2");
+        router.Subscribe(first, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        router.Subscribe(second, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        byte[] packet = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
+            [0x02, 0x00, 0x00, 0x00, 0x05, .. ServerPackets.EveryPropertyBytes], "hi"u8);
+        firstLink.Link.HoldWrites();
+        secondLink.Link.HoldWrites();
+        first.TrySend(ServerHarness.Topic, "yo"u8.ToArray(), MqttQoS.AtMostOnce);
+        second.TrySend(ServerHarness.Topic, "yo"u8.ToArray(), MqttQoS.AtMostOnce);
+
+        // Act
+        int taken = router.Publish(Decode(packet));
+        harness.Time.Advance(TimeSpan.FromSeconds(2));
+        firstLink.CompleteHeldWrites();
+        harness.Time.Advance(TimeSpan.FromSeconds(3));
+        secondLink.CompleteHeldWrites();
+
+        // Assert: the Message Expiry Interval of 3 seconds.
+        taken.ShouldBe(2);
+        firstLink.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.Delivery("yo"u8), .. Hex.Parse("30 28 00 03 61 2F 62 20 02 00 00 00 03"),
+            .. ServerPackets.EveryPropertyBytes, 0x68, 0x69,
+        ]);
+        secondLink.TakeWritten().ShouldBe(ServerPackets.Delivery("yo"u8));
+        second.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
+    /// Proves that a message whose lifetime is 0 has expired already and is sent to nobody: a publish with a Message
+    /// Expiry Interval of 0, through <c>Publish</c> and <c>PublishFrom</c>, and a message of the host's own with a
+    /// lifetime of zero or less. Each returns 0.
+    /// </summary>
+    [Fact]
+    public void Publish_LifetimeOfZero_IsSentToNobody()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+        router.Subscribe(connection, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        byte[] packet = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
+            [0x02, 0x00, 0x00, 0x00, 0x00, .. ServerPackets.EveryPropertyBytes], "hi"u8);
+
+        // Act
+        int published = router.Publish(Decode(packet));
+        int publishedFrom = router.PublishFrom(connection, Decode(packet));
+        int zero = router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, TimeSpan.Zero,
+            ServerPackets.EveryProperty);
+        int negative = router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, TimeSpan.FromSeconds(-1),
+            properties: default);
+
+        // Assert
+        published.ShouldBe(0);
+        publishedFrom.ShouldBe(0);
+        zero.ShouldBe(0);
+        negative.ShouldBe(0);
+        link.TakeWritten().ShouldBeEmpty();
+        connection.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
+    /// Proves the overload of <c>Publish</c> for a message of the host's own with a lifetime and properties: each
+    /// subscriber is written both at the lower of the QoS and its grant, the connection named as the exception is
+    /// skipped, no lifetime and the default properties write what the overload without them writes, and the caller's
+    /// bugs throw.
+    /// </summary>
+    [Fact]
+    public void Publish_HostMessageWithLifetimeAndProperties_ReachesTheSubscribers()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (TestConnection firstLink, MqttWireConnection first) = Open(harness, "c1");
+        (TestConnection secondLink, MqttWireConnection second) = Open(harness, "c2");
+        (TestConnection thirdLink, MqttWireConnection third) = Open(harness, "c3");
+        router.Subscribe(first, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        router.Subscribe(second, Topic, MqttQoS.ExactlyOnce).ShouldBeTrue();
+        router.Subscribe(third, Topic, MqttQoS.ExactlyOnce).ShouldBeTrue();
+
+        // Act
+        int taken = router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtLeastOnce, TimeSpan.FromSeconds(60),
+            ServerPackets.EveryProperty, except: third);
+        byte[] firstWritten = firstLink.TakeWritten();
+        byte[] secondWritten = secondLink.TakeWritten();
+        int plain = router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, expiresIn: null,
+            properties: default);
+
+        // Assert
+        taken.ShouldBe(2);
+        firstWritten.ShouldBe(
+        [
+            .. Hex.Parse("30 28 00 03 61 2F 62 20 02 00 00 00 3C"), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69,
+        ]);
+        secondWritten.ShouldBe(
+        [
+            .. Hex.Parse("32 2A 00 03 61 2F 62 00 01 20 02 00 00 00 3C"), .. ServerPackets.EveryPropertyBytes,
+            0x68, 0x69,
+        ]);
+        thirdLink.TakeWritten().ShouldBe(ServerPackets.Delivery(s_hi));
+        plain.ShouldBe(3);
+        firstLink.TakeWritten().ShouldBe(ServerPackets.Delivery(s_hi));
+        Should.Throw<ArgumentException>(() => router.Publish(default, s_hi, MqttQoS.AtMostOnce, expiresIn: null,
+            ServerPackets.EveryProperty));
+        Should.Throw<ArgumentException>(() => router.Publish(ServerHarness.Topic, s_hi, (MqttQoS)3, expiresIn: null,
+            ServerPackets.EveryProperty));
     }
 
     /// <summary>
@@ -766,4 +930,19 @@ public sealed class TopicRouterTests
     /// The message, a view of static data.
     /// </returns>
     private static MqttPublish Publish(MqttQoS qos) => new("a/b"u8, s_hi, qos, retain: false);
+
+    /// <summary>
+    /// Decodes a PUBLISH a client sent into the message a host is handed, its properties included.
+    /// </summary>
+    /// <param name="packet">
+    /// The whole packet.
+    /// </param>
+    /// <returns>
+    /// The message, a view of <paramref name="packet"/>.
+    /// </returns>
+    private static MqttPublish Decode(byte[] packet)
+    {
+        PublishCodec.TryDecode(packet, PacketSource.Client, out PublishPacket decoded).ShouldBe(MqttReasonCode.Success);
+        return new MqttPublish(decoded.Topic, decoded.Payload, decoded.QoS, decoded.Retain, decoded.Properties);
+    }
 }

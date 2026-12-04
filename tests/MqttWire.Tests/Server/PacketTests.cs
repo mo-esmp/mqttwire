@@ -1044,29 +1044,44 @@ public sealed class PacketTests
     }
 
     /// <summary>
-    /// Proves that the PUBLISH properties MqttWire ignores are validated and then have no effect: with content type,
-    /// response topic, correlation data and a user property the host sees the plain message, and of the properties
-    /// only the message expiry, which is passed on; while a message expiry given twice is malformed (0x81).
+    /// Proves that every property of a PUBLISH reaches <c>OnPublish</c>, after the form checks: the Payload Format
+    /// Indicator, Content Type, Response Topic, Correlation Data and the user properties in order, a repeated name
+    /// included, beside the message expiry; while a message expiry given twice is still malformed (0x81).
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
     /// </returns>
     [Fact]
-    public async Task Publish_IgnoredProperties_AreValidatedAndWithoutEffect()
+    public async Task Publish_EveryProperty_ReachesOnPublish()
     {
         // Arrange
         ServerHarness harness = ServerHarness.Create();
+        List<string> seen = [];
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            seen.Add(publish.PayloadFormat.ToString());
+            seen.Add(publish.GetContentType() ?? "null");
+            seen.Add(publish.GetResponseTopic() ?? "null");
+            seen.Add(Convert.ToHexString(publish.CorrelationData));
+            foreach (MqttUtf8UserProperty property in publish.UserProperties)
+            {
+                seen.Add(property.GetName() + "=" + property.GetValue());
+            }
+
+            return MqttPublishResult.Accepted;
+        };
         TestConnection connection = harness.Connect();
-        byte[] ignored =
+        byte[] properties =
         [
-            0x03, .. ServerPackets.Field("text/plain"u8), 0x02, 0x00, 0x00, 0x00, 0x3C,
+            0x01, 0x01, 0x03, .. ServerPackets.Field("text/plain"u8), 0x02, 0x00, 0x00, 0x00, 0x3C,
             0x08, .. ServerPackets.Field("r/t"u8), 0x09, .. ServerPackets.Field([0x01, 0x02]),
             0x26, .. ServerPackets.Field("k"u8), .. ServerPackets.Field("v"u8),
+            0x26, .. ServerPackets.Field("k"u8), .. ServerPackets.Field("w"u8),
         ];
         byte[] twice = [0x02, 0x00, 0x00, 0x00, 0x3C, 0x02, 0x00, 0x00, 0x00, 0x3C];
 
         // Act
-        connection.Deliver(ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, packetIdentifier: 1, ignored,
+        connection.Deliver(ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, packetIdentifier: 1, properties,
             payload: "hi"u8));
         byte[] accepted = connection.TakeWritten();
         connection.Deliver(ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, packetIdentifier: 2, twice,
@@ -1075,7 +1090,9 @@ public sealed class PacketTests
 
         // Assert
         accepted.ShouldBe(ClientPackets.PubAck1);
-        PublishCalls(harness).ShouldBe(["OnPublish c1 a/b hi q1 retain=0 expiry=60"]);
+        PublishCalls(harness).ShouldBe(
+            ["OnPublish c1 a/b hi q1 retain=0 expiry=60 pf=1 ct=text/plain rt=r/t cd=0102 up=k:v,k:w"]);
+        seen.ShouldBe(["Utf8", "text/plain", "r/t", "0102", "k=v", "k=w"]);
         connection.TakeWritten().ShouldBe(ServerPackets.Disconnect(MqttReasonCode.MalformedPacket));
     }
 

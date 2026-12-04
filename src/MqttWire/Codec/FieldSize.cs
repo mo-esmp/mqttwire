@@ -38,26 +38,58 @@ internal static class FieldSize
     /// <exception cref="ArgumentException">
     /// The string is longer than 65,535 bytes in UTF-8, contains U+0000 or has an unpaired surrogate.
     /// </exception>
-    public static int Utf8String(string value)
+    public static int Utf8String(string value) => Utf8String(value, nameof(value));
+
+    /// <summary>
+    /// Gets the encoded size of a string, as <see cref="Utf8String(string)"/> does, with the exception naming the
+    /// caller's argument.
+    /// </summary>
+    /// <param name="value">
+    /// The text to measure.
+    /// </param>
+    /// <param name="paramName">
+    /// The caller's argument that holds the text, named by the exception.
+    /// </param>
+    /// <returns>
+    /// The number of bytes the field takes.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// The string is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// The string is longer than 65,535 bytes in UTF-8, contains U+0000 or has an unpaired surrogate.
+    /// </exception>
+    public static int Utf8String(string value, string paramName)
     {
-        ArgumentNullException.ThrowIfNull(value);
+#pragma warning disable S3236 // The caller's argument is named on purpose: the string is one of its members.
+        ArgumentNullException.ThrowIfNull(value, paramName);
+#pragma warning restore S3236
 
         // The UTF-8 length is at least the number of chars, so a string this long can never fit.
         if (value.Length > MaxDataLength)
         {
-            throw new ArgumentException("The string is longer than 65,535 bytes in UTF-8.", nameof(value));
+            throw new ArgumentException("The string is longer than 65,535 bytes in UTF-8.", paramName);
         }
 
         if (value.Contains('\0'))
         {
-            throw new ArgumentException("The string contains U+0000, which MQTT does not allow.", nameof(value));
+            throw new ArgumentException("The string contains U+0000, which MQTT does not allow.", paramName);
         }
 
         // Checked here rather than by Binary, so the exception names the caller's string.
-        int byteCount = StrictUtf8.GetByteCount(value);
+        int byteCount;
+        try
+        {
+            byteCount = StrictUtf8.GetByteCount(value);
+        }
+        catch (EncoderFallbackException exception)
+        {
+            throw new ArgumentException("The string has an unpaired surrogate.", paramName, exception);
+        }
+
         if (byteCount > MaxDataLength)
         {
-            throw new ArgumentException("The string is longer than 65,535 bytes in UTF-8.", nameof(value));
+            throw new ArgumentException("The string is longer than 65,535 bytes in UTF-8.", paramName);
         }
 
         return LengthPrefix + byteCount;

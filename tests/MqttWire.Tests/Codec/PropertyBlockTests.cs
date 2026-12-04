@@ -605,4 +605,120 @@ public sealed class PropertyBlockTests
         block.TryGetBytes(PropertyId.ContentType, out _).ShouldBeFalse();
         PropertyBlock.Empty.Contains(PropertyId.UserProperty).ShouldBeFalse();
     }
+
+    /// <summary>
+    /// Proves that the properties a PUBLISH that is sent on carries leave out the Message Expiry Interval, the
+    /// Subscription Identifier and the Topic Alias wherever they lie, keep the rest in the order they came, and are
+    /// measured, copied and compared alike.
+    /// </summary>
+    /// <param name="block">
+    /// The PUBLISH's property block, its length first.
+    /// </param>
+    /// <param name="expected">
+    /// The properties that are sent on, without a length.
+    /// </param>
+    /// <param name="holdsNotForwarded">
+    /// Whether the block holds one of the three that are left out.
+    /// </param>
+    [Theory]
+    [InlineData("0E 02 00 00 00 3C 01 01 26 00 01 6B 00 01 76", "01 01 26 00 01 6B 00 01 76", true)]
+    [InlineData("0E 01 01 0B 05 26 00 01 6B 00 01 76 23 00 07", "01 01 26 00 01 6B 00 01 76", true)]
+    [InlineData(
+        "1A 26 00 01 61 00 00 02 00 00 00 01 0B 01 26 00 01 62 00 00 23 00 01 03 00 01 74",
+        "26 00 01 61 00 00 26 00 01 62 00 00 03 00 01 74",
+        true)]
+    [InlineData("0B 0B 81 01 02 00 00 00 3C 23 00 01", "", true)]
+    [InlineData("0B 01 01 03 00 01 74 09 00 02 01 02", "01 01 03 00 01 74 09 00 02 01 02", false)]
+    [InlineData("00", "", false)]
+    public void CopyForwardedTo_PublishProperties_LeavesOutThoseNotSentOnAndKeepsTheOrder(string block,
+        string expected, bool holdsNotForwarded)
+    {
+        // Arrange
+        MqttReader reader = new(Hex.Parse(block));
+        PropertyBlock.TryRead(ref reader, PropertyContext.Publish, out PropertyBlock properties);
+        byte[] forwarded = Hex.Parse(expected);
+        byte[] copy = new byte[forwarded.Length + 4];
+        byte[] longer = [.. forwarded, 0x01, 0x01];
+        byte[] changed = [.. forwarded];
+        if (changed.Length > 0)
+        {
+            changed[^1] ^= 0xFF;
+        }
+
+        // Act
+        int length = properties.ForwardedLength;
+        int copied = properties.CopyForwardedTo(copy);
+
+        // Assert
+        properties.HoldsNotForwarded.ShouldBe(holdsNotForwarded);
+        length.ShouldBe(forwarded.Length);
+        copied.ShouldBe(forwarded.Length);
+        copy[..copied].ShouldBe(forwarded);
+        copy[copied..].ShouldAllBe(b => b == 0);
+        properties.ForwardedEquals(forwarded).ShouldBeTrue();
+        properties.ForwardedEquals(longer).ShouldBeFalse();
+        properties.ForwardedEquals(changed).ShouldBe(changed.Length == 0);
+        properties.ForwardedEquals(forwarded.AsSpan(0, Math.Max(0, forwarded.Length - 1))).ShouldBe(forwarded.Length == 0);
+    }
+
+    /// <summary>
+    /// Proves that a block rebuilt from the bytes of a block that was read, as a kept copy is, reads the same as the
+    /// one it came from: every property, the Payload Format Indicator, the strings and the user properties in order.
+    /// </summary>
+    [Fact]
+    public void FromValidated_BytesOfABlockThatWasRead_ReadsTheSame()
+    {
+        // Arrange: Payload Format Indicator 1, Message Expiry Interval 60, Content Type "t", Response Topic "r",
+        // Correlation Data 01 02, the user properties a=b and a="", and Subscription Identifier 5.
+        byte[] bytes = Hex.Parse(
+            "23 01 01 02 00 00 00 3C 03 00 01 74 08 00 01 72 09 00 02 01 02 26 00 01 61 00 01 62 26 00 01 61 00 00 0B 05");
+        MqttReader reader = new(bytes);
+        PropertyBlock.TryRead(ref reader, PropertyContext.Publish, out PropertyBlock read);
+
+        // Act
+        PropertyBlock rebuilt = PropertyBlock.FromValidated(bytes.AsSpan(1));
+
+        // Assert
+        foreach (PropertyId id in Enum.GetValues<PropertyId>())
+        {
+            rebuilt.Contains(id).ShouldBe(read.Contains(id), id.ToString());
+            rebuilt.TryGetInteger(id, out uint rebuiltNumber).ShouldBe(read.TryGetInteger(id, out uint readNumber));
+            rebuiltNumber.ShouldBe(readNumber);
+            rebuilt.GetBytes(id).ToArray().ShouldBe(read.GetBytes(id).ToArray());
+            rebuilt.GetString(id).ShouldBe(read.GetString(id));
+        }
+
+        rebuilt.PayloadFormat.ShouldBe(MqttPayloadFormat.Utf8);
+        rebuilt.HoldsNotForwarded.ShouldBeTrue();
+        rebuilt.ForwardedLength.ShouldBe(read.ForwardedLength);
+        List<(string, string)> pairs = [];
+        foreach (Utf8Pair pair in rebuilt.UserProperties)
+        {
+            pairs.Add((Encoding.UTF8.GetString(pair.Name), Encoding.UTF8.GetString(pair.Value)));
+        }
+
+        pairs.ShouldBe([("a", "b"), ("a", string.Empty)]);
+    }
+
+    /// <summary>
+    /// Proves that no bytes rebuild an empty block, which finds nothing.
+    /// </summary>
+    [Fact]
+    public void FromValidated_NoBytes_IsEmpty()
+    {
+        // Arrange
+        ReadOnlySpan<byte> none = [];
+
+        // Act
+        PropertyBlock block = PropertyBlock.FromValidated(none);
+
+        // Assert
+        block.Contains(PropertyId.UserProperty).ShouldBeFalse();
+        block.PayloadFormat.ShouldBe(MqttPayloadFormat.Unspecified);
+        block.GetString(PropertyId.ContentType).ShouldBeNull();
+        block.GetBytes(PropertyId.CorrelationData).IsEmpty.ShouldBeTrue();
+        block.HoldsNotForwarded.ShouldBeFalse();
+        block.ForwardedLength.ShouldBe(0);
+        block.UserProperties.MoveNext().ShouldBeFalse();
+    }
 }

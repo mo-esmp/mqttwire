@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using MqttWire.Server;
 using MqttWire.Server.Internal;
 using MqttWire.Tests.Client;
@@ -334,6 +335,280 @@ public sealed class SendTests
         fits.ShouldBeFalse();
         withALifetime.ShouldBeTrue();
         withRoomForIt.ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Proves that a message sent with properties is written with them behind its Message Expiry Interval when it
+    /// has a lifetime, and alone when it has none, at each QoS and with its retain flag (MQTT 5, 3.3.2.3).
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS to send at.
+    /// </param>
+    /// <param name="seconds">
+    /// The lifetime in seconds, or 0 for none.
+    /// </param>
+    /// <param name="expected">
+    /// The packet the client is written, up to the properties: its fixed header, the topic, the packet identifier
+    /// and the property length, and the Message Expiry Interval when there is one.
+    /// </param>
+    [Theory]
+    [InlineData(MqttQoS.AtMostOnce, 0, "31 23 00 03 61 2F 62 1B")]
+    [InlineData(MqttQoS.AtMostOnce, 60, "31 28 00 03 61 2F 62 20 02 00 00 00 3C")]
+    [InlineData(MqttQoS.AtLeastOnce, 0, "33 25 00 03 61 2F 62 00 01 1B")]
+    [InlineData(MqttQoS.AtLeastOnce, 60, "33 2A 00 03 61 2F 62 00 01 20 02 00 00 00 3C")]
+    [InlineData(MqttQoS.ExactlyOnce, 60, "35 2A 00 03 61 2F 62 00 01 20 02 00 00 00 3C")]
+    public void TrySend_WithProperties_WritesThemBehindTheLifetime(MqttQoS qos, int seconds, string expected)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        TimeSpan? expiresIn = seconds == 0 ? null : TimeSpan.FromSeconds(seconds);
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), qos, retain: true, expiresIn,
+            ServerPackets.EveryProperty);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe([.. Hex.Parse(expected), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the overload that takes properties, given none and no lifetime, writes the bytes the overloads
+    /// without them write, both at once and after waiting behind a write the link holds.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithDefaultProperties_WritesWhatTheOverloadsWithoutThemWrite()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+            properties: default).ShouldBe(MqttSendResult.Taken);
+        byte[] atOnce = connection.TakeWritten();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce);
+        server.TrySend(ServerHarness.Topic, "m3"u8.ToArray(), MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+            properties: default).ShouldBe(MqttSendResult.Taken);
+        connection.CompleteHeldWrites();
+
+        // Assert
+        atOnce.ShouldBe(ServerPackets.Delivery("m1"u8));
+        connection.TakeWritten().ShouldBe([.. ServerPackets.Delivery("m2"u8), .. ServerPackets.Delivery("m3"u8)]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the bytes of a message's properties are charged against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> with its topic and payload while it waits, that the
+    /// waiting message is written with its properties, and that the count is 0 again once its write has ended.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithPropertiesBehindAHeldWrite_AreChargedUntilTheWriteEnds()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce);
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce,
+            retain: false, expiresIn: null, ServerPackets.EveryProperty);
+        ConnectionCounts whileHeld = server.GetCounts();
+        connection.CompleteHeldWrites();
+
+        // Assert: the topic is 3 bytes and the properties 27.
+        result.ShouldBe(MqttSendResult.Taken);
+        whileHeld.OutgoingBytes.ShouldBe((3 + 2) + (3 + 2 + 27));
+        connection.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.Delivery("m1"u8),
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, ServerPackets.EveryPropertyBytes, "hi"u8),
+        ]);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message with properties whose lifetime passes while it waits behind a held write is dropped
+    /// when the write ends, and that the bytes of its properties are counted no more after it.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithPropertiesWhoseLifetimePassesBehindAHeldWrite_IsDroppedAndChargedNoMore()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce);
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce, retain: false,
+            TimeSpan.FromSeconds(5), ServerPackets.EveryProperty);
+        long whileHeld = server.GetCounts().OutgoingBytes;
+
+        // Act
+        harness.Time.Advance(TimeSpan.FromSeconds(5));
+        connection.CompleteHeldWrites();
+
+        // Assert
+        whileHeld.ShouldBe((3 + 2) + (3 + 2 + 27));
+        connection.TakeWritten().ShouldBe(ServerPackets.Delivery("m1"u8));
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the bytes of a message's properties count when it is judged against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: with a limit of 65,536, the topic "a/b", 27 bytes of
+    /// properties and 65,506 bytes of payload are sent, and one more byte of payload gets "too large" and closes the
+    /// connection with DISCONNECT 0x95.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_PropertiesTakeTheMessageOverMaxOutgoingBytes_ReturnsTooLargeAndClosesWith0x95()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.MaxOutgoingBytes = 65_536);
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        byte[] fits = new byte[65_536 - 3 - 27];
+
+        // Act
+        MqttSendResult atTheLimit = server.TrySend(ServerHarness.Topic, fits, MqttQoS.AtMostOnce, retain: false,
+            expiresIn: null, ServerPackets.EveryProperty);
+        byte[] writtenAtTheLimit = connection.TakeWritten();
+        MqttSendResult over = server.TrySend(ServerHarness.Topic, new byte[fits.Length + 1], MqttQoS.AtMostOnce,
+            retain: false, expiresIn: null, ServerPackets.EveryProperty);
+        byte[] written = connection.TakeWritten();
+        connection.Link.EndFromPeer();
+        await connection.RunEnded();
+
+        // Assert
+        atTheLimit.ShouldBe(MqttSendResult.Taken);
+        writtenAtTheLimit.ShouldBe(
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, ServerPackets.EveryPropertyBytes, fits));
+        over.ShouldBe(MqttSendResult.TooLarge);
+        written.ShouldBe(ServerPackets.Disconnect(MqttReasonCode.PacketTooLarge));
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 MessageTooLargeToSend"]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the bytes of a message's properties count when it is judged against the Maximum Packet Size the
+    /// client announced: a packet of exactly 4,096 bytes with them is delivered, and one byte more of payload gets
+    /// "too large" and closes the connection with DISCONNECT 0x95.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_PropertiesTakeThePacketOverTheClientsMaximumPacketSize_ReturnsTooLargeAndClosesWith0x95()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect(connect: ServerPackets.ConnectMaxPacketSize4096);
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // A fixed header of 3 bytes, the topic's 5, the property length's 1, the properties' 27 and 4,060 of payload.
+        byte[] fits = ServerPackets.Letters('x', 4_060);
+
+        // Act
+        MqttSendResult atTheLimit = server.TrySend(ServerHarness.Topic, fits, MqttQoS.AtMostOnce, retain: false,
+            expiresIn: null, ServerPackets.EveryProperty);
+        byte[] writtenAtTheLimit = connection.TakeWritten();
+        MqttSendResult over = server.TrySend(ServerHarness.Topic, ServerPackets.Letters('x', 4_061),
+            MqttQoS.AtMostOnce, retain: false, expiresIn: null, ServerPackets.EveryProperty);
+        byte[] written = connection.TakeWritten();
+        connection.Link.EndFromPeer();
+        await connection.RunEnded();
+
+        // Assert
+        atTheLimit.ShouldBe(MqttSendResult.Taken);
+        writtenAtTheLimit.Length.ShouldBe(4_096);
+        writtenAtTheLimit.ShouldBe(
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, ServerPackets.EveryPropertyBytes, fits));
+        over.ShouldBe(MqttSendResult.TooLarge);
+        written.ShouldBe(ServerPackets.Disconnect(MqttReasonCode.PacketTooLarge));
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 MessageTooLargeToSend"]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message with properties and a payload over 16 KiB is written as its header, the properties in
+    /// it, from a rented buffer, and then its payload straight from the host's memory.
+    /// </summary>
+    [Fact]
+    public void TrySend_LargePayloadWithProperties_IsWrittenInPiecesBehindThem()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        byte[] payload = new byte[20_000];
+        new Random(38).NextBytes(payload);
+        List<ReadOnlyMemory<byte>> writes = [];
+        connection.Link.Writing = writes.Add;
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, payload, MqttQoS.AtMostOnce, retain: false,
+            TimeSpan.FromSeconds(60), ServerPackets.EveryProperty);
+
+        // Assert: Remaining Length 20,038 in three bytes, the topic, the property length 32 and the properties.
+        result.ShouldBe(MqttSendResult.Taken);
+        writes.Count.ShouldBe(2);
+        writes[0].ToArray().ShouldBe(
+            [.. Hex.Parse("30 C6 9C 01 00 03 61 2F 62 20 02 00 00 00 3C"), .. ServerPackets.EveryPropertyBytes]);
+        MemoryMarshal.TryGetArray(writes[1], out ArraySegment<byte> piece).ShouldBeTrue();
+        piece.Array.ShouldBeSameAs(payload);
+        (piece.Offset, piece.Count).ShouldBe((0, 20_000));
+        harness.Pool.Outstanding.ShouldBe(0);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
+    /// Proves that a header over 64 KiB, the longest topic with 10,006 bytes of properties, is written whole in one
+    /// piece: the header with its properties is bounded by <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>,
+    /// not by the 64 KiB a topic alone could take.
+    /// </summary>
+    [Fact]
+    public void TrySend_HeaderOver64KiB_IsWrittenWhole()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        byte[] topic = ServerPackets.Letters('a', ServerLimits.MaxTopicBytes);
+        string value = new('v', 10_000);
+        MqttMessageProperties properties = MqttMessageProperties.Create(new MqttPublishProperties
+        {
+            UserProperties = new MqttWireUserProperty[] { new("k", value) },
+        });
+        byte[] propertyBytes =
+            [0x26, .. ServerPackets.Field("k"u8), .. ServerPackets.Field(Encoding.UTF8.GetBytes(value))];
+        List<ReadOnlyMemory<byte>> writes = [];
+        connection.Link.Writing = writes.Add;
+
+        // Act
+        MqttSendResult result = server.TrySend(MqttTopic.Create(topic), "hi"u8.ToArray(), MqttQoS.AtMostOnce,
+            retain: false, expiresIn: null, properties);
+
+        // Assert: a fixed header of 4 bytes, the topic with its length, the property length's 2 and the properties.
+        result.ShouldBe(MqttSendResult.Taken);
+        writes.Count.ShouldBe(2);
+        writes[0].Length.ShouldBe(4 + 2 + ServerLimits.MaxTopicBytes + 2 + 10_006);
+        connection.TakeWritten().ShouldBe(
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, topic, packetIdentifier: 0, propertyBytes, "hi"u8));
+        harness.Pool.Outstanding.ShouldBe(0);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
     }
 
     /// <summary>

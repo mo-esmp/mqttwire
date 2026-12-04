@@ -35,15 +35,14 @@ internal static class PublishCodec
     private const int IdentifierSize = sizeof(ushort);
 
     /// <summary>
-    /// The size of the property length written by the encoder: one byte, for no property and for the one property
-    /// it can write.
-    /// </summary>
-    private const int NoPropertiesSize = 1;
-
-    /// <summary>
     /// The size of the Message Expiry Interval as a property: its identifier and a four-byte integer.
     /// </summary>
     private const int MessageExpirySize = sizeof(byte) + sizeof(uint);
+
+    /// <summary>
+    /// The size of the property length of a PUBLISH whose properties take fewer than 128 bytes.
+    /// </summary>
+    private const int NoPropertiesSize = 1;
 
     /// <summary>
     /// Decodes one PUBLISH packet. Nothing allocates; the topic, properties and payload are views of the input.
@@ -182,8 +181,8 @@ internal static class PublishCodec
 
     /// <summary>
     /// Measures the Remaining Length of the PUBLISH the encoder writes, from the lengths alone: the topic with its
-    /// two-byte length, the packet identifier at QoS 1 and 2, the one byte of the property length, the five bytes of
-    /// the Message Expiry Interval when the packet carries one, and the payload.
+    /// two-byte length, the packet identifier at QoS 1 and 2, the property length (one to four bytes), the five
+    /// bytes of the Message Expiry Interval when the packet carries one, the other properties, and the payload.
     /// It reads no byte and checks nothing, and it adds in 64 bits, so a caller can judge a packet that may be too
     /// large to exist (over <see cref="VariableByteInteger.MaxValue"/>) before it asks for a size, which would
     /// throw.
@@ -200,17 +199,51 @@ internal static class PublishCodec
     /// <param name="hasMessageExpiry">
     /// Whether the packet carries a Message Expiry Interval (<see cref="PublishFields.MessageExpiryInterval"/>).
     /// </param>
+    /// <param name="propertiesLength">
+    /// The length of the other properties (<see cref="PublishFields.Properties"/>); 0 for none. A
+    /// <see cref="long"/>, so that a caller can measure values that have not been encoded and may not fit.
+    /// </param>
     /// <returns>
     /// The Remaining Length, which may be more than a packet can carry.
     /// </returns>
     public static long MeasureRemainingLength(int topicLength, MqttQoS qos, int payloadLength,
-        bool hasMessageExpiry = false) =>
+        bool hasMessageExpiry = false, long propertiesLength = 0) =>
         FieldSize.LengthPrefix + (long)topicLength + (qos == MqttQoS.AtMostOnce ? 0 : IdentifierSize)
-        + NoPropertiesSize + (hasMessageExpiry ? MessageExpirySize : 0) + payloadLength;
+        + MeasurePropertySection(hasMessageExpiry, propertiesLength) + payloadLength;
+
+    /// <summary>
+    /// Measures the properties of a PUBLISH with their length: the Message Expiry Interval when there is one, the
+    /// other properties, and the variable byte integer ahead of them. A packet without other properties, the
+    /// common case, is measured without a look at the size of that integer.
+    /// </summary>
+    /// <param name="hasMessageExpiry">
+    /// Whether the packet carries a Message Expiry Interval.
+    /// </param>
+    /// <param name="propertiesLength">
+    /// The length of the other properties; 0 for none.
+    /// </param>
+    /// <returns>
+    /// The size in bytes, which may be more than a packet can carry; the length of a property section that a
+    /// variable byte integer cannot hold is counted with the integer's largest size.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long MeasurePropertySection(bool hasMessageExpiry, long propertiesLength)
+    {
+        long propertyLength = (hasMessageExpiry ? MessageExpirySize : 0) + propertiesLength;
+        if (propertiesLength == 0)
+        {
+            // Five bytes at most, so one byte of length.
+            return NoPropertiesSize + propertyLength;
+        }
+
+        return propertyLength + (propertyLength > VariableByteInteger.MaxValue
+            ? VariableByteInteger.MaxLength
+            : VariableByteInteger.GetLength((int)propertyLength));
+    }
 
     /// <summary>
     /// Gets the size of everything before the payload: the fixed header, the topic, the packet identifier at QoS 1
-    /// and 2, and the property length. The topic must be well-formed UTF-8, which is not checked (see
+    /// and 2, and the properties with their length. The topic must be well-formed UTF-8, which is not checked (see
     /// <see cref="PublishFields.Topic"/>).
     /// </summary>
     /// <param name="fields">
@@ -290,8 +323,8 @@ internal static class PublishCodec
     }
 
     /// <summary>
-    /// Writes a whole PUBLISH packet: the header and a copy of the payload. The one property that is written is the
-    /// Message Expiry Interval, when the fields carry one. The topic
+    /// Writes a whole PUBLISH packet: the header and a copy of the payload. The properties written are the Message
+    /// Expiry Interval, when the fields carry one, and then <see cref="PublishFields.Properties"/>. The topic
     /// must be well-formed UTF-8, which is not checked (see <see cref="PublishFields.Topic"/>).
     /// </summary>
     /// <param name="destination">
@@ -349,15 +382,35 @@ internal static class PublishCodec
             writer.WriteUInt16(fields.PacketIdentifier);
         }
 
+        // A PUBLISH without other properties, the common case, writes its property length from a constant, which the
+        // JIT folds into one byte.
+        ReadOnlySpan<byte> properties = fields.Properties;
         if (fields.MessageExpiryInterval is { } seconds)
         {
-            writer.WriteVariableByteInteger(MessageExpirySize);
+            if (properties.IsEmpty)
+            {
+                writer.WriteVariableByteInteger(MessageExpirySize);
+            }
+            else
+            {
+                writer.WriteVariableByteInteger(MessageExpirySize + properties.Length);
+            }
+
             writer.WriteByte((byte)PropertyId.MessageExpiryInterval);
             writer.WriteUInt32(seconds);
         }
-        else
+        else if (properties.IsEmpty)
         {
             writer.WriteVariableByteInteger(0);
+        }
+        else
+        {
+            writer.WriteVariableByteInteger(properties.Length);
+        }
+
+        if (!properties.IsEmpty)
+        {
+            writer.WriteBytes(properties);
         }
 
         return fixedHeaderLength + writer.Written;
@@ -376,8 +429,8 @@ internal static class PublishCodec
     /// The payload size.
     /// </param>
     /// <param name="variableHeaderLength">
-    /// The size of the variable header: topic, identifier, property length and the Message Expiry Interval when
-    /// the fields carry one.
+    /// The size of the variable header: topic, identifier, property length, the Message Expiry Interval when the
+    /// fields carry one, and the other properties.
     /// </param>
     /// <returns>
     /// The remaining length: the variable header plus the payload.
@@ -409,9 +462,9 @@ internal static class PublishCodec
             CodecThrow.Invalid("The payload length is negative.", nameof(payloadLength));
         }
 
-        // Throws when the topic is over 65,535 bytes.
-        int length = FieldSize.Utf8String(fields.Topic) + NoPropertiesSize
-            + (fields.MessageExpiryInterval is null ? 0 : MessageExpirySize);
+        // Throws when the topic is over 65,535 bytes. Summed in a long: the properties may be as large as the payload.
+        long length = FieldSize.Utf8String(fields.Topic)
+            + MeasurePropertySection(fields.MessageExpiryInterval.HasValue, fields.Properties.Length);
         if (hasIdentifier)
         {
             length += IdentifierSize;
@@ -426,14 +479,16 @@ internal static class PublishCodec
 
         Debug.Assert(Topics.IsValidName(fields.Topic), "The topic the caller vouched for holds a wildcard or U+0000.");
         Debug.Assert(Utf8.IsValid(fields.Topic), "The topic is not well-formed UTF-8.");
+        Debug.Assert(
+            !PropertyBlock.FromValidated(fields.Properties).HoldsNotForwarded,
+            "The properties hold a Message Expiry Interval, a Subscription Identifier or a Topic Alias.");
 
-        // Summed in a long: the payload alone may be as large as int.MaxValue.
-        if (length + (long)payloadLength > VariableByteInteger.MaxValue)
+        if (length + payloadLength > VariableByteInteger.MaxValue)
         {
             CodecThrow.Invalid("The packet is longer than the largest remaining length.", nameof(payloadLength));
         }
 
-        variableHeaderLength = length;
-        return length + payloadLength;
+        variableHeaderLength = (int)length;
+        return (int)length + payloadLength;
     }
 }

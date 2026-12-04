@@ -174,6 +174,16 @@ public sealed class AllocationTests
     private static readonly MqttWireUserProperty[] s_userProperties = [new("a", "b"), new("name", "value")];
 
     /// <summary>
+    /// The Content Type of the publish with properties.
+    /// </summary>
+    private static readonly string s_contentType = "text/plain";
+
+    /// <summary>
+    /// The Response Topic of the publish with properties.
+    /// </summary>
+    private static readonly string s_responseTopic = "reply/to";
+
+    /// <summary>
     /// The topic of the encoded PUBLISH.
     /// </summary>
     private static readonly byte[] s_topic = Encoding.UTF8.GetBytes("a/b/c");
@@ -256,6 +266,29 @@ public sealed class AllocationTests
         // Act
         long before = GC.GetAllocatedBytesForCurrentThread();
         long total = EncodeEvery(destination);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        (after - before).ShouldBe(0);
+        total.ShouldBe(expected);
+        total.ShouldBeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// Proves that checking, measuring and writing a publish's properties, writing a PUBLISH with them and a Message
+    /// Expiry Interval, and rebuilding, measuring and copying the properties of one that was read, as the server does
+    /// to send them on, allocates nothing.
+    /// </summary>
+    [Fact]
+    public void Write_PublishWithProperties_AllocatesNothing()
+    {
+        // Arrange
+        byte[] destination = new byte[4096];
+        long expected = EncodePublishWithProperties(destination);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        long total = EncodePublishWithProperties(destination);
         long after = GC.GetAllocatedBytesForCurrentThread();
 
         // Assert
@@ -582,4 +615,48 @@ public sealed class AllocationTests
     /// </returns>
     private static long WriteAck(byte[] destination, PacketType type, MqttReasonCode reasonCode)
         => AckCodec.GetSize(reasonCode, s_reasonString) + AckCodec.Write(destination, type, 10, reasonCode, s_reasonString);
+
+    /// <summary>
+    /// Checks, measures and writes a publish's properties into a stack buffer, writes a PUBLISH with them behind a
+    /// Message Expiry Interval, then reads it back and rebuilds, measures and copies the properties it sends on.
+    /// </summary>
+    /// <param name="destination">
+    /// The buffer the packet is written into, from its start.
+    /// </param>
+    /// <returns>
+    /// The sum of every size, every number of bytes written and every byte read.
+    /// </returns>
+    private static long EncodePublishWithProperties(byte[] destination)
+    {
+        MqttPublishProperties properties = new()
+        {
+            PayloadFormat = MqttPayloadFormat.Utf8,
+            ContentType = s_contentType,
+            ResponseTopic = s_responseTopic,
+            CorrelationData = s_password,
+            UserProperties = s_userProperties,
+        };
+        long total = PublishPropertiesWriter.Measure(properties);
+        Span<byte> scratch = stackalloc byte[256];
+        int length = PublishPropertiesWriter.Write(scratch, properties);
+        PublishFields publish = new()
+        {
+            Topic = s_topic,
+            QoS = MqttQoS.AtLeastOnce,
+            PacketIdentifier = 7,
+            MessageExpiryInterval = 60,
+            Properties = scratch[..length],
+        };
+        int size = PublishCodec.GetSize(publish, s_payload.Length);
+        total += size + PublishCodec.GetHeaderSize(publish, s_payload.Length)
+            + PublishCodec.WriteHeader(destination, publish, s_payload.Length)
+            + PublishCodec.Write(destination, publish, s_payload);
+
+        PublishCodec.TryDecode(destination.AsSpan(0, size), PacketSource.Server, out PublishPacket decoded);
+        PropertyBlock rebuilt = PropertyBlock.FromValidated(scratch[..length]);
+        total += decoded.Properties.ForwardedLength + decoded.Properties.CopyForwardedTo(scratch)
+            + (decoded.Properties.ForwardedEquals(scratch[..length]) ? 1 : 0)
+            + (long)rebuilt.PayloadFormat + rebuilt.GetBytes(PropertyId.ResponseTopic).Length + ReadProperties(rebuilt);
+        return total;
+    }
 }

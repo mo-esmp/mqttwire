@@ -1,5 +1,6 @@
 using System.Buffers;
 using BenchmarkDotNet.Attributes;
+using MqttWire.Codec;
 
 namespace MqttWire.Microbench;
 
@@ -37,6 +38,12 @@ public class ClientBenchmarks
     private readonly byte[] _payload = new byte[64];
 
     /// <summary>
+    /// A PUBLISH at QoS 0 to "a/b" with the payload "hi", a Message Expiry Interval and the properties of a request,
+    /// <see cref="BenchPackets.Properties"/>, as the server plays it back; built in setup.
+    /// </summary>
+    private byte[] _publishQoS0WithProperties = [];
+
+    /// <summary>
     /// The server end of the client's link.
     /// </summary>
     // Set in [GlobalSetup], before any benchmark runs, so it is never read as null.
@@ -54,6 +61,11 @@ public class ClientBenchmarks
     private int _messages;
 
     /// <summary>
+    /// The lengths of the properties <see cref="ReadProperties"/> read, added up so the reading does real work.
+    /// </summary>
+    private int _propertyBytes;
+
+    /// <summary>
     /// Connects a client over a new loopback link, with the longest keep-alive, so that no PINGREQ runs during
     /// the measurement.
     /// </summary>
@@ -64,21 +76,33 @@ public class ClientBenchmarks
     /// The loopback server did not accept the connection.
     /// </exception>
     [GlobalSetup]
-    public async Task SetupAsync()
+    public Task SetupAsync() => ConnectAsync((in _) => _messages++);
+
+    /// <summary>
+    /// Builds the PUBLISH with properties and connects a client whose handler reads every property, as
+    /// <see cref="SetupAsync"/> does; only <see cref="ReceiveQoS0WithProperties"/> runs on it, so the other
+    /// benchmarks keep the handler they had.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the client is connected.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The loopback server did not accept the connection.
+    /// </exception>
+    [GlobalSetup(Target = nameof(ReceiveQoS0WithProperties))]
+    public Task SetupWithPropertiesAsync()
     {
-        _link = new LoopbackLink();
-        MqttWireClientOptions options = new()
+        byte[] properties = BenchPackets.EncodeProperties();
+        PublishFields fields = new()
         {
-            Uri = new Uri("ws://loopback/mqtt"),
-            ClientId = "bench",
-            KeepAlive = TimeSpan.FromSeconds(ushort.MaxValue),
+            Topic = "a/b"u8,
+            QoS = MqttQoS.AtMostOnce,
+            MessageExpiryInterval = 3600,
+            Properties = properties,
         };
-        _client = new MqttWireClient(options, (in _) => _messages++, null, _link, TimeProvider.System, ArrayPool<byte>.Shared);
-        MqttConnectAck ack = await _client.ConnectAsync().ConfigureAwait(false);
-        if (!ack.IsConnected)
-        {
-            throw new InvalidOperationException($"The loopback server refused the connection: {ack.Failure}.");
-        }
+        _publishQoS0WithProperties = new byte[PublishCodec.GetSize(fields, 2)];
+        PublishCodec.Write(_publishQoS0WithProperties, fields, "hi"u8);
+        return ConnectAsync(ReadProperties);
     }
 
     /// <summary>
@@ -89,6 +113,18 @@ public class ClientBenchmarks
     /// </returns>
     [GlobalCleanup]
     public async Task CleanupAsync() => await _client.DisposeAsync().ConfigureAwait(false);
+
+    /// <summary>
+    /// Publishes 64 bytes at QoS 0 with a lifetime of an hour and the properties of a request,
+    /// <see cref="BenchPackets.Properties"/>: as <see cref="PublishQoS0"/>, and the properties are measured, checked
+    /// and encoded into the scratch buffer on the stack, then copied into the packet.
+    /// </summary>
+    /// <returns>
+    /// The outcome, already completed.
+    /// </returns>
+    [Benchmark]
+    public ValueTask<MqttRequestResult> PublishQoS0WithProperties() =>
+        _client.PublishAsync(Topic, _payload, MqttQoS.AtMostOnce, TimeSpan.FromHours(1), BenchPackets.Properties);
 
     /// <summary>
     /// Publishes 64 bytes at QoS 0: the topic is checked and encoded, the packet encoded into a pooled buffer and
@@ -136,5 +172,68 @@ public class ClientBenchmarks
     {
         _link.Deliver(s_publishQoS1);
         return _messages;
+    }
+
+    /// <summary>
+    /// Receives a QoS 0 PUBLISH with a Message Expiry Interval and the properties of a request: as
+    /// <see cref="ReceiveQoS0"/>, and the codec validates the properties and the handler reads every one of them.
+    /// </summary>
+    /// <returns>
+    /// The lengths of the properties read so far.
+    /// </returns>
+    [Benchmark]
+    public int ReceiveQoS0WithProperties()
+    {
+        _link.Deliver(_publishQoS0WithProperties);
+        return _propertyBytes;
+    }
+
+    /// <summary>
+    /// Connects a client over a new loopback link, with the longest keep-alive, so that no PINGREQ runs during
+    /// the measurement.
+    /// </summary>
+    /// <param name="handler">
+    /// The client's message handler.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the client is connected.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The loopback server did not accept the connection.
+    /// </exception>
+    private async Task ConnectAsync(MqttMessageHandler handler)
+    {
+        _link = new LoopbackLink();
+        MqttWireClientOptions options = new()
+        {
+            Uri = new Uri("ws://loopback/mqtt"),
+            ClientId = "bench",
+            KeepAlive = TimeSpan.FromSeconds(ushort.MaxValue),
+        };
+        _client = new MqttWireClient(options, handler, null, _link, TimeProvider.System, ArrayPool<byte>.Shared);
+        MqttConnectAck ack = await _client.ConnectAsync().ConfigureAwait(false);
+        if (!ack.IsConnected)
+        {
+            throw new InvalidOperationException($"The loopback server refused the connection: {ack.Failure}.");
+        }
+    }
+
+    /// <summary>
+    /// The handler of <see cref="ReceiveQoS0WithProperties"/>: reads every property of the message, as a handler
+    /// that answers a request does.
+    /// </summary>
+    /// <param name="message">
+    /// The message received.
+    /// </param>
+    private void ReadProperties(in MqttPublish message)
+    {
+        int total = (int)message.PayloadFormat + message.ContentType.Length + message.ResponseTopic.Length
+            + message.CorrelationData.Length + (message.MessageExpiryInterval.HasValue ? 1 : 0);
+        foreach (MqttUtf8UserProperty property in message.UserProperties)
+        {
+            total += property.Name.Length + property.Value.Length;
+        }
+
+        _propertyBytes += total;
     }
 }

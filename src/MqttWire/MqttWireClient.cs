@@ -450,7 +450,7 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// A task that completes when the task <see cref="ConnectAsync"/> returned is complete, the read loop has
     /// finished, <c>OnClosed</c>, if due, has returned, and every write handed to the send path before then has
     /// ended, so every buffer those writes held is back in the pool. A write still in flight when the link was
-    /// aborted is waited for; the abort makes it end. A <see cref="PublishAsync"/> or keep-alive tick racing the
+    /// aborted is waited for; the abort makes it end. A <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/> or keep-alive tick racing the
     /// dispose can rent a buffer after the dispose's wait was handed to the send path; that buffer comes back at
     /// once, because the send path refuses it. A write whose link refused the registration of its continuation, a
     /// fault of the link, is not waited for: it returns its buffer if the link ever ends it. It does not throw,

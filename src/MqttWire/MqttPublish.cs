@@ -95,10 +95,62 @@ public readonly ref struct MqttPublish
             : null;
 
     /// <summary>
+    /// Gets what the publisher says the payload is, its Payload Format Indicator (MQTT 5, 3.3.2.3.2);
+    /// <see cref="MqttPayloadFormat.Unspecified"/> when the PUBLISH carries none. MqttWire does not check that a
+    /// payload said to be UTF-8 is.
+    /// </summary>
+    public MqttPayloadFormat PayloadFormat => _properties.PayloadFormat;
+
+    /// <summary>
+    /// Gets the Content Type as UTF-8 bytes (MQTT 5, 3.3.2.3.9); empty when the PUBLISH carries none, and also when
+    /// it carries an empty one, which <see cref="GetContentType"/> tells apart.
+    /// </summary>
+    public ReadOnlySpan<byte> ContentType => _properties.GetBytes(PropertyId.ContentType);
+
+    /// <summary>
+    /// Gets the Response Topic as UTF-8 bytes (MQTT 5, 3.3.2.3.5), the topic an answer is asked for on; empty when
+    /// the PUBLISH carries none. The decoder refused one that is empty or holds a wildcard.
+    /// </summary>
+    public ReadOnlySpan<byte> ResponseTopic => _properties.GetBytes(PropertyId.ResponseTopic);
+
+    /// <summary>
+    /// Gets the Correlation Data (MQTT 5, 3.3.2.3.6), which ties an answer to its request; empty when the PUBLISH
+    /// carries none, and also when it carries zero bytes of it.
+    /// </summary>
+    public ReadOnlySpan<byte> CorrelationData => _properties.GetBytes(PropertyId.CorrelationData);
+
+    /// <summary>
+    /// Gets the user properties in the order they were sent, repeated names included (MQTT 5, 3.3.2.3.7). A
+    /// PUBLISH without one yields nothing, and is not walked.
+    /// </summary>
+    public MqttUserPropertyEnumerator UserProperties => new(_properties.UserProperties);
+
+    /// <summary>
+    /// Gets the properties of the PUBLISH as the codec validated them, for a copy that outlives the message.
+    /// </summary>
+    internal PropertyBlock Properties => _properties;
+
+    /// <summary>
     /// Gets the topic as a string. Allocates; prefer <see cref="Topic"/> on hot paths.
     /// </summary>
     /// <returns>
     /// The topic.
     /// </returns>
     public string GetTopic() => Encoding.UTF8.GetString(bytes: Topic);
+
+    /// <summary>
+    /// Gets the Content Type as a string. Allocates; prefer <see cref="ContentType"/> on hot paths.
+    /// </summary>
+    /// <returns>
+    /// The Content Type; <see langword="null"/> when the PUBLISH carries none, and an empty string for an empty one.
+    /// </returns>
+    public string? GetContentType() => _properties.GetString(PropertyId.ContentType);
+
+    /// <summary>
+    /// Gets the Response Topic as a string. Allocates; prefer <see cref="ResponseTopic"/> on hot paths.
+    /// </summary>
+    /// <returns>
+    /// The Response Topic; <see langword="null"/> when the PUBLISH carries none.
+    /// </returns>
+    public string? GetResponseTopic() => _properties.GetString(PropertyId.ResponseTopic);
 }

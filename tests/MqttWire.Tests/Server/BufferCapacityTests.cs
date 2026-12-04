@@ -234,11 +234,11 @@ public sealed class BufferCapacityTests
 
     /// <summary>
     /// Proves what the table says of the queue of waiting deliveries, which is not a pooled buffer and is not counted
-    /// against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: a slot is 32 bytes, and the ring that holds the
+    /// against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: a slot is 40 bytes, and the ring that holds the
     /// default 1,000 waiting deliveries has grown, by doubling, to 1,024 slots.
     /// </summary>
     [Fact]
-    public void WaitingDeliveries_ThousandWaiting_AreHeldIn1024SlotsOf32Bytes()
+    public void WaitingDeliveries_ThousandWaiting_AreHeldIn1024SlotsOf40Bytes()
     {
         // Arrange
         WaitingDeliveries waiting = new();
@@ -251,7 +251,7 @@ public sealed class BufferCapacityTests
         }
 
         // Assert
-        Unsafe.SizeOf<PendingDelivery>().ShouldBe(32);
+        Unsafe.SizeOf<PendingDelivery>().ShouldBe(40);
         waiting.Count.ShouldBe(1_000);
         waiting.Capacity.ShouldBe(1_024);
     }

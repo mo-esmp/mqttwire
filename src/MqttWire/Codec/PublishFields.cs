@@ -3,8 +3,9 @@
 namespace MqttWire.Codec;
 
 /// <summary>
-/// What is written into a PUBLISH. The one property MqttWire writes is the Message Expiry Interval, and only
-/// when <see cref="MessageExpiryInterval"/> is set: otherwise the property length is 0.
+/// What is written into a PUBLISH: its fixed header, its variable header and its properties, the Message Expiry
+/// Interval when <see cref="MessageExpiryInterval"/> is set and then <see cref="Properties"/>. With neither, the
+/// property length is 0.
 /// </summary>
 [StructLayout(LayoutKind.Auto)]
 internal readonly ref struct PublishFields
@@ -49,10 +50,18 @@ internal readonly ref struct PublishFields
     public ushort PacketIdentifier { get; init; }
 
     /// <summary>
-    /// The Message Expiry Interval in seconds, written as the packet's one property (identifier 0x02, five bytes
-    /// with it); or <see langword="null"/>, the default, to write no property. Only the server sets it, for a
-    /// delivery whose host gave it a lifetime, to what is left of that lifetime when the packet is written
-    /// (MQTT 5, 3.3.2.3.3). The client never sets it.
+    /// The Message Expiry Interval in seconds, written as the packet's first property (identifier 0x02, five bytes
+    /// with it); or <see langword="null"/>, the default, to write none. The server sets it, for a delivery whose
+    /// host gave it a lifetime, to what is left of that lifetime when the packet is written (MQTT 5, 3.3.2.3.3);
+    /// the client sets it to the lifetime its caller gave.
     /// </summary>
     public uint? MessageExpiryInterval { get; init; }
+
+    /// <summary>
+    /// The wire bytes of the other properties, without a length prefix, copied as they are behind the Message
+    /// Expiry Interval; empty, the default, for none. They were checked when they were made (a client's PUBLISH that
+    /// the decoder read, or values the <see cref="PublishPropertiesWriter"/> wrote), and they never hold a Message
+    /// Expiry Interval, a Subscription Identifier or a Topic Alias; the encoder does not look at them again.
+    /// </summary>
+    public ReadOnlySpan<byte> Properties { get; init; }
 }

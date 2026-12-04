@@ -8,8 +8,10 @@ Updated on 2026-11-23 to step 4, the preview package (mo-esmp/mqttwire#7).
 Amended by [the client writes its answers when it runs out of input](2026-11-24-client-acknowledgement-batching-design.md)
 (6.9), [the client's send path](2026-11-25-client-send-path-design.md) (6.5, 6.9),
 [two target frameworks](2026-11-27-net11-target-design.md) (4; 10, item 12),
-[`TryPublish`](2026-11-29-client-try-publish-design.md) (6.3, 6.9) and
-[the topic router](2026-12-01-topic-router-design.md) (3, 6.2, 6.10, 6.11, 6.13).
+[`TryPublish`](2026-11-29-client-try-publish-design.md) (6.3, 6.9),
+[the topic router](2026-12-01-topic-router-design.md) (3, 6.2, 6.10, 6.11, 6.13) and
+[the properties of a PUBLISH](2026-12-03-publish-properties-design.md) (3, 6.2, 6.3, 6.4, 6.6,
+6.7, 6.8, 6.9, 6.11, 6.13, 6.14).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.
@@ -65,9 +67,11 @@ Non-goals:
   nothing is sent a second time. QoS 1 and 2 are complete, standard exchanges inside one
   connection; they add no guarantee across reconnects.
 - **Retained messages** in the server. It stores no message: it passes the retain flag and the
-  Message Expiry Interval of a publish, and the retain options of a subscription, to the host,
-  and writes the retain flag the host gives a message. The optional `MqttTopicRouter` keeps
-  them for a host that wants it ([their design](2026-12-01-retained-messages-design.md)).
+  properties of a publish, its Message Expiry Interval among them, and the retain options of a
+  subscription, to the host, and writes the retain flag, the lifetime and the properties the host
+  gives a message. The optional `MqttTopicRouter` keeps
+  them for a host that wants it ([their design](2026-12-01-retained-messages-design.md)), with
+  their properties ([the properties' design](2026-12-03-publish-properties-design.md)).
 - Will messages, topic aliases, shared subscriptions, subscription identifiers, enhanced
   authentication (AUTH), WebSocket compression.
 - A raw TCP endpoint, MQTT 3.x.
@@ -210,6 +214,10 @@ public sealed class MqttWireConnection
     public object? State { get; }             // what the host returned from OnConnectAsync
     public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos);
     public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain);
+    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
+        TimeSpan? expiresIn);
+    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
+        TimeSpan? expiresIn, MqttMessageProperties properties);
     public void Close(MqttReasonCode reason, string? reasonString = null);
 }
 
@@ -229,9 +237,10 @@ public sealed class MqttWireServer
 | `MqttAdmitResult` | Accept or refuse (reason code and string). When `replaces` is not null and the host accepts, the new connection takes over and the old one is closed with "session taken over" (6.6). |
 | `MqttSubscribeResult` | Grant at a QoS, or refuse with a reason code and string. The SUBACK carries the lowest of the host's grant, the QoS the client asked for that filter and `MaxQoS`: a client is never granted more than it asked for (MQTT 5, 3.9.3), whatever the host answers. MqttWire keeps no record of subscriptions: what a subscription means, and remembering it, is the host's. |
 | `MqttSubscribeOptions` | What the client asked for one filter: the QoS, and the options No Local, Retain As Published and Retain Handling (MQTT 5, 3.8.3.1). The server does nothing with the three options itself: what they mean is the host's, as the QoS is. `WithQoS` gives the same options at another QoS ([the retained messages' design](2026-12-01-retained-messages-design.md), 5.1). |
-| `MqttPublish` | Topic, payload, QoS, the retain flag, and the Message Expiry Interval, which is `null` when the PUBLISH carries none. A view; valid during the call only. |
+| `MqttPublish` | Topic, payload, QoS, the retain flag, the Message Expiry Interval, which is `null` when the PUBLISH carries none, and the other properties: `PayloadFormat`, `ContentType` and `ResponseTopic` as UTF-8 bytes (with `GetContentType()` and `GetResponseTopic()` for strings), `CorrelationData`, and `UserProperties`, enumerated in order without allocating. A property the PUBLISH does not carry reads as the default or empty. A view; valid during the call only ([the properties' design](2026-12-03-publish-properties-design.md), 5.1). |
+| `MqttMessageProperties` | The properties of a message that a host keeps and sends: a `readonly struct` over one array of their wire bytes, with the readers `MqttPublish` has. `CopyFrom(in MqttPublish)` copies a publish's properties, leaving out the Message Expiry Interval, the Subscription Identifier and the Topic Alias, which are never sent on; `Create(in MqttPublishProperties)` builds them from values. The default value holds none ([the properties' design](2026-12-03-publish-properties-design.md), 5.2). |
 | `MqttPublishResult` | Accept, or refuse with a reason code and string. MqttWire sends the answer in the form the QoS calls for. |
-| `TrySend` | Hands a message for this connection to MqttWire and **returns at once**; it never waits for the network (6.6). Safe to call from any thread. The payload and the topic are not copied: the caller must not change them afterwards, and one payload may be handed to any number of connections. The result says: taken, connection not open, too large, or the connection was just evicted. "Taken" means accepted, not delivered. A QoS above `MaxQoS` is lowered to it; `default(MqttTopic)` and a QoS that is not 0, 1 or 2 throw `ArgumentException`; an empty payload is a valid message. The overload with `retain` writes the PUBLISH with the retain flag as given, and is the same call otherwise; without it the flag is 0. What the flag must be is the host's to know: 1 on a message sent because of a new subscription, and on a forwarded message the publish's flag for a subscriber that asked for Retain As Published (MQTT 5, 3.3.1.3). |
+| `TrySend` | Hands a message for this connection to MqttWire and **returns at once**; it never waits for the network (6.6). Safe to call from any thread. The payload and the topic are not copied: the caller must not change them afterwards, and one payload may be handed to any number of connections. The result says: taken, connection not open, too large, or the connection was just evicted. "Taken" means accepted, not delivered. A QoS above `MaxQoS` is lowered to it; `default(MqttTopic)` and a QoS that is not 0, 1 or 2 throw `ArgumentException`; an empty payload is a valid message. The overload with `retain` writes the PUBLISH with the retain flag as given, and is the same call otherwise; without it the flag is 0. What the flag must be is the host's to know: 1 on a message sent because of a new subscription, and on a forwarded message the publish's flag for a subscriber that asked for Retain As Published (MQTT 5, 3.3.1.3). The overload with `expiresIn` writes what is left of the message's lifetime as its Message Expiry Interval, and the one with `properties` writes them behind it, unaltered; the properties count against `MaxOutgoingBytes` with the topic and the payload, and in the packet's size for `TooLarge` ([the properties' design](2026-12-03-publish-properties-design.md), 5.3). |
 | `MqttTopic` | A topic name encoded once. A host that sends to the same topic often keeps the value; one that does not builds it per call. It accepts at most 65,526 bytes of UTF-8, 9 fewer than MQTT allows, so that the header of every PUBLISH fits one 64 KB buffer (6.6). `Utf8` and `ToString` read it back. |
 | `Close` | Ends the connection as 6.6 describes. Safe from any thread, any number of times. |
 | `State` | The host's own object for this connection. MqttWire never looks at it. |
@@ -311,6 +320,11 @@ MqttRequestResult published = await client.PublishAsync("some/topic", payload, M
 
 // Or, when the acknowledgement does not matter; nothing is kept for it:
 bool taken = client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out MqttRequestStatus failure);
+
+// With a lifetime and properties: here a request, with where to answer and what ties the answer to it.
+MqttRequestResult asked = await client.PublishAsync("some/request", payload, MqttQoS.AtLeastOnce,
+    expiresIn: TimeSpan.FromSeconds(30),
+    new MqttPublishProperties { ResponseTopic = "some/answers", CorrelationData = requestId });
 ```
 
 - **`ConnectAsync` reports every outcome in the `MqttConnectAck` it returns.** Connected;
@@ -349,6 +363,13 @@ bool taken = client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out M
   the end of the connection, ends the exchange without anyone being told, so a server's refusal
   is not reported. It allocates nothing in the steady state at every QoS. The payload is a
   `ReadOnlySpan<byte>`. The reconnecting client has the same method.
+- **`PublishAsync` and `TryPublish` each have an overload with `TimeSpan? expiresIn` and
+  `in MqttPublishProperties properties`** ([the properties' design](2026-12-03-publish-properties-design.md),
+  5.5): the Payload Format Indicator, Content Type, Response Topic, Correlation Data and user
+  properties, checked and encoded before the call returns, and the lifetime as the Message
+  Expiry Interval in whole seconds, at least 1. A bad value throws and sends nothing; the
+  properties count in the packet's size. The default values send the bytes of the overloads
+  without them. The reconnecting client has the same two.
 - A publish that has no room in the server's receive window, or is larger than the server's
   maximum packet size, fails at once and is not sent. So does a publish while 1 MiB of earlier
   publishes waits to be written, because the link is slower than the caller: it fails with
@@ -375,7 +396,8 @@ bool taken = client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out M
 | `MqttConnectAck` | `IsConnected`; `Failure` (an `MqttClientCloseReason`, null when connected); the CONNACK's `ReasonCode`, `ReasonString` and `UserProperties` (`MqttWireUserProperty`: `Name`, `Value`); and `Exception`, the network error behind `Unreachable`. |
 | `MqttClientCloseInfo` | Why a connection ended: `Reason`; the `ReasonCode` of the DISCONNECT received or sent; the server's `ReasonString`; and the `Exception` behind the end, if any. Passed to `OnClosed`, and to the reconnecting client's `OnDisconnected`. |
 | `MqttClientCloseReason` | `None`, `Disposed`, `ServerDisconnected`, `ConnectionLost`, `WriteFailed`, `Unreachable`, `ConnectTimedOut`, `ConnectRefused`, `ProtocolError`, `KeepAliveTimedOut`, `AcknowledgementTimedOut`, `MessageHandlerThrew`. `MqttConnectAck.Failure` uses the connect ones. |
-| `MqttPublish` | A `ref struct` view valid only during the call to `OnMessage` (`MqttMessageHandler(in MqttPublish)`): `Topic` and `Payload` as bytes, `GetTopic()` for the topic as a string, `QoS`, `Retain`, and `MessageExpiryInterval`, the lifetime the publisher gave the message, or `null`. |
+| `MqttPublish` | A `ref struct` view valid only during the call to `OnMessage` (`MqttMessageHandler(in MqttPublish)`): `Topic` and `Payload` as bytes, `GetTopic()` for the topic as a string, `QoS`, `Retain`, `MessageExpiryInterval`, the lifetime the publisher gave the message, or `null`, and the other properties as the server's `MqttPublish` reads them (6.2). |
+| `MqttPublishProperties` | The properties a publisher gives a message: `PayloadFormat` (`MqttPayloadFormat.Unspecified` or `Utf8`), `ContentType`, `ResponseTopic`, `CorrelationData` and `UserProperties`, as a `readonly ref struct` of `init` properties, so that the byte values and the user properties are spans the caller keeps. One left at its default is not sent. |
 | `MqttReasonCode` | Every MQTT 5 reason code, named. |
 
 #### The reconnecting client (opt-in)
@@ -487,6 +509,11 @@ Internal to `MqttWire`. Reads and writes MQTT 5 packets; pure functions over spa
   otherwise pay for the scan three thousand times. The Remaining Length of a PUBLISH can also be
   measured from the lengths alone, in 64 bits, so that a caller can refuse a packet too large to
   exist without asking for a size, which throws.
+- **A PUBLISH is written with its properties.** The property length is a Variable Byte Integer,
+  one to four bytes: the Message Expiry Interval when there is a lifetime, then the other
+  properties, already encoded by the caller, copied as they are. Both sides use it: the server
+  for its deliveries, the client for its publishes
+  ([the properties' design](2026-12-03-publish-properties-design.md), 5.6).
 
 | Packet | Server reads | Server writes | Client reads | Client writes |
 |---|---|---|---|---|
@@ -759,8 +786,10 @@ the slowest recipient.
 
 A message to a client is a PUBLISH with the topic, the payload and the QoS the host gave, and
 the retain flag the host gave: 0 from `TrySend` without the flag. The flag travels with the
-message while it waits and is set when the packet is encoded. DUP is never set, and the packet
-has no properties.
+message while it waits and is set when the packet is encoded. DUP is never set. The packet
+carries the Message Expiry Interval when the host gave the message a lifetime (what is left of
+it when the packet is encoded), and the properties the host gave it, unaltered; from `TrySend`
+without them it has no properties ([the properties' design](2026-12-03-publish-properties-design.md), 5.3).
 
 A WebSocket allows one write at a time, so the connection has one send path, and **a write is
 in progress whenever the send path is taken**: a piece or a close is with the link, a caller is
@@ -809,9 +838,10 @@ instant.
   write is taken when a write does not complete at once and returned when that write has
   ended. At most 1,024 of each are retained, and a queue that grew past 64 entries is not
   retained. An idle connection holds none of them.
-- **A rented encoding buffer is never larger than 64 KB.** A message whose whole packet is at
+- **A rented encoding buffer is never larger than 64 KB**, but for the header of a message whose
+  properties take it past that, which `MaxOutgoingBytes` bounds. A message whose whole packet is at
   most 16 KB is copied behind its header into one buffer and written at once. For a larger one
-  the header is written from a buffer of its own and the payload is then written straight from
+  the header (with the topic and the properties) is written from a buffer of its own and the payload is then written straight from
   the memory the host handed over, in pieces of at most 64 KB, so no second copy of a large
   payload ever exists.
 - **A writer that throws inside MqttWire** (an encoding, the array pool, an object pool, the
@@ -847,20 +877,22 @@ window is stuck behind the delivery that waits for the window. So what waits is 
   for room in a QoS window.
 - `MaxOutgoingBytes` is a **hard bound** on the bytes this connection keeps alive on the way
   out: every waiting delivery, the delivery being written, and the waiting control packets.
-- **A delivery is counted with its topic as well as its payload:** the UTF-8 bytes of the topic
-  plus the bytes of the payload, because a delivery that waits keeps both alive, and a host may
+- **A delivery is counted with its topic and its properties as well as its payload:** the UTF-8
+  bytes of the topic, the encoded properties and the bytes of the payload, because a delivery that
+  waits keeps them alive, and a host may
   give every message a topic of its own of up to 64 KB with an empty payload. The one number is
   added when the message is taken, whether it is written at once or waits, and taken away when
   its write has ended (with the last piece of a large payload); a delivery dropped by the end of
   the connection leaves with the count, which is then cleared. A topic or a payload that several
   deliveries share is counted for each of them: the server does not look at who else holds the
   memory. So the count is never less than what the connection keeps alive, and may be more.
-- **A single message larger than `MaxOutgoingBytes` is never sent,** where "larger" is its topic
-  and its payload together. `TrySend` says "too large", and the connection is closed with
+- **A single message larger than `MaxOutgoingBytes` is never sent,** where "larger" is its topic,
+  its properties and its payload together. `TrySend` says "too large", and the connection is closed with
   `0x95`. What to log about it is the host's (it knows what the message was).
 - **Nor is one that MQTT cannot carry, and that is judged from the packet the message would
   really be:** its Remaining Length, computed in 64 bits from the real length of the topic, the
-  packet identifier (at QoS 1 and 2), the one byte of the property length and the payload, must
+  packet identifier (at QoS 1 and 2), the property length (one to four bytes), the properties
+  (with the Message Expiry Interval when there is a lifetime) and the payload, must
   be at most 268,435,455. No topic length is assumed: behind a one-byte topic at QoS 0 a payload
   of 268,435,451 bytes is sendable, where `MaxOutgoingBytes` allows it. The same measurement,
   with the fixed header, is what is held to the client's "maximum packet size" (below); it reads
@@ -903,7 +935,7 @@ asked of the pool, not the length of the array; `LargestArray` is that length, a
 | Before CONNECT is complete | one read buffer: 4,096 bytes for the first read, then the CONNECT's own length, at most 16,384; for at most 10 s; when packets came behind the CONNECT in it, the same buffer through Authenticating, for at most 10 s more | an array of 4,096 bytes, then one of the next power of two of the CONNECT's length, 8,192 or 16,384. The buffer grows once, and while it does both arrays are held: at most 4,096 + 16,384 = 20,480 bytes |
 | The request given to `OnConnectAsync` | what a CONNECT of at most 16,384 bytes decodes to: the client id, the user name, the password and the user properties; for the authentication deadline (10 s), longer only while a host that ignores its token keeps the request | strings and objects of their own on the heap, not pooled: about 150 KB when the CONNECT is nothing but short user properties |
 | Read buffer while a packet is arriving | 4,096 bytes for the first read, then the packet's own length: for a PUBLISH at most `MaxPublishPayloadBytes` + 5 KiB and its fixed header (70,660 bytes), for any other packet at most 16,384; for at most 10 s without a complete packet. A PUBLISH that is skipped passes through the buffer as it is, which does not grow for it | the next power of two: an array of 131,072 bytes for the largest PUBLISH, and in general up to twice the size asked for (a payload limit of 16 MiB reads into an array of 32 MiB). While the buffer grows, its old array is held too: 4,096 + 131,072 bytes, and at the very most 65,536 + 131,072 = 196,608, when a packet of more than 32,768 bytes was read just before the largest in the same read |
-| On the way out | `MaxOutgoingBytes` (1 MiB): the topic and the payload of every delivery taken and not yet written, and the waiting control packets; plus one encoding buffer, asked for at the size of what it carries: a whole PUBLISH of at most 16,384 bytes, or the header of a larger one, at most 65,536 | the topics and payloads are the host's memory, referenced and never copied into a pool: held as the host allocated them, once however many deliveries share them, though counted for each. The encoding buffer: the next power of two, at most 65,536 bytes, which is one. Not counted: the slots of the queue of waiting deliveries, 32 bytes each, in a ring that doubles to the next power of two of what waits: 1,024 slots, 32 KiB, for 1,000 messages |
+| On the way out | `MaxOutgoingBytes` (1 MiB): the topic, the properties and the payload of every delivery taken and not yet written, and the waiting control packets; plus one encoding buffer, asked for at the size of what it carries: a whole PUBLISH of at most 16,384 bytes, or the header of a larger one, at most 65,536 unless its properties take it past that ([the properties' design](2026-12-03-publish-properties-design.md), 5.3) | the topics and payloads are the host's memory, referenced and never copied into a pool: held as the host allocated them, once however many deliveries share them, though counted for each. The encoding buffer: the next power of two, at most 65,536 bytes, which is one. Not counted: the slots of the queue of waiting deliveries, 40 bytes each, in a ring that doubles to the next power of two of what waits: 1,024 slots, 40 KiB, for 1,000 messages |
 | QoS exchange records | 256 for what the client sends, 256 for what the server sends | 16 bytes each, in two arrays that double up to 256 records: at most 2 times 4,096 bytes, in an object pooled per server |
 | Waiting control packets | 1,024 packets and 65,536 bytes, counted in `MaxOutgoingBytes` | one control buffer: an array of the next power of two of what first waits, doubled as more waits, at most 65,536 bytes; while it grows, the old array too, at most 32,768 + 65,536. The buffer an answer is encoded into before it is added (at most 5,465 bytes, an UNSUBACK for as many filters as an UNSUBSCRIBE of 16,384 bytes holds, in an array of 8,192) and the one for the reason codes of a SUBSCRIBE of more than 256 filters (an array of 4,096 at most) are held for that step only |
 | How long a stalled connection holds any of it | the write deadline (15 s) | |
@@ -1082,8 +1114,8 @@ Where MQTT names a more specific reason code, that one is used.
 
 | Property | Treatment |
 |---|---|
-| Message Expiry Interval (PUBLISH) | Passed to the host and to the client's message handler (`MqttPublish.MessageExpiryInterval`); the server does nothing with it itself, and does not send it on. An `MqttTopicRouter` keeps a retained message no longer than it says ([the retained messages' design](2026-12-01-retained-messages-design.md)). |
-| Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Property (PUBLISH) | Ignored; not passed to the host in the first version. |
+| Message Expiry Interval (PUBLISH) | Passed to the host and to the client's message handler (`MqttPublish.MessageExpiryInterval`); the server does nothing with it itself. A host sends it with `TrySend`'s `expiresIn`, and an `MqttTopicRouter` sends what is left of it on, live and retained, and keeps a retained message no longer than it says ([the retained messages' design](2026-12-01-retained-messages-design.md); [the properties' design](2026-12-03-publish-properties-design.md), 5.4). The client writes it from `expiresIn`. |
+| Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Property (PUBLISH) | Passed to the host and to the client's message handler (`MqttPublish`); the server checks them and does nothing with them itself. A host keeps and sends them with `MqttMessageProperties`, an `MqttTopicRouter` sends them on unaltered, live and retained, and the client writes them from `MqttPublishProperties` ([the properties' design](2026-12-03-publish-properties-design.md)). |
 | Topic Alias | Refused: DISCONNECT `0x94`. The server announces no alias maximum. |
 | Subscription Identifier in a PUBLISH | Protocol error (`0x82`). |
 | Subscription Identifier in a SUBSCRIBE | Refused: DISCONNECT `0xA1`. |
@@ -1178,6 +1210,10 @@ The inside of `MqttWireClient`.
     treated as lost**, even while PINGRESPs arrive.
 - **No re-sending.** A caller that wants a publish repeated after a lost connection sends it
   again on a new connection.
+- **Publish:** the PUBLISH carries the Message Expiry Interval when the caller gave a lifetime,
+  and the properties the caller gave, which the client checks and encodes before the call
+  returns, into a scratch buffer on the stack, or rented beyond 256 bytes, once the message has
+  been taken ([the properties' design](2026-12-03-publish-properties-design.md), 5.5).
 - **Receive:** a PUBLISH's payload is handed to `OnMessage` as a view, with no copy when it
   lies in one buffer. At QoS 1 it is handed on and answered with PUBACK. At QoS 2 it is handed
   on once and answered with PUBREC; its identifier is remembered until the server's PUBREL,
@@ -1294,8 +1330,9 @@ its lock and sends after releasing it.
   a host that keeps its own ([its design](2026-12-01-retained-messages-design.md)). CONNACK
   still does not announce "retain available", so nothing changed on the wire for a host that
   keeps no retained message. Still open: the client's side of it, the retain flag of a publish
-  and the options of a subscribe; and sending the lifetime that is left of a message on, which
-  is with the other properties of a PUBLISH. Stored history for clients that come back is a
+  and the options of a subscribe. Sending the lifetime that is left of a message on, with the
+  other properties of a PUBLISH, is built since
+  ([the properties' design](2026-12-03-publish-properties-design.md)). Stored history for clients that come back is a
   matter for the application above MqttWire.
 - **Own WebSocket framing**, behind the link of 6.5, if the floor of 6.14 turns out to be most
   of the cost.
@@ -1451,6 +1488,10 @@ followed by event 21, which `OnClosed` receives as a lost connection).
    client can rely on, and no longer than its lifetime; No Local and Retain As Published; and
    both against MQTTnet and MQTT.js. They are in
    [their design](2026-12-01-retained-messages-design.md), section 9.
+   **The properties of a PUBLISH:** the five properties and the lifetime reach the host and the
+   client's handler; `TrySend`, the router and the client write them; they count against the
+   limits; and all of it against MQTTnet and MQTT.js. They are in
+   [their design](2026-12-03-publish-properties-design.md), section 9.
 9. **The client in a browser:** the sample is run once in Blazor WebAssembly by hand.
 
 ### 6.14 Measurement and the memory target
@@ -1523,6 +1564,11 @@ pool keeps; the report says what was not measured.
 The benchmark's connections ping before every measurement: the server gives a client that asks
 for no keep-alive 60 seconds and drops it after 90 of silence (6.6), so a connection that only
 sat there would be closed during the run.
+
+**The properties of a PUBLISH** ([their design](2026-12-03-publish-properties-design.md)) add
+nothing to an idle connection: its state holds no property, and the slot of a waiting delivery,
+now 40 bytes, exists only while deliveries wait. What carrying them costs on the way through is
+measured in [their report](../bench/2026-12-publish-properties.md).
 
 ### 6.15 Documentation, versions, maintenance
 

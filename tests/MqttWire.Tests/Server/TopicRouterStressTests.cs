@@ -201,6 +201,99 @@ public sealed class TopicRouterStressTests
     }
 
     /// <summary>
+    /// Proves that one properties value can be sent by several threads at once with no lock: every publisher sends
+    /// its numbered messages with the same <see cref="MqttMessageProperties"/>, and every subscriber is written each
+    /// message once, in each publisher's order, with the properties' bytes unaltered.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Publish_OnePropertiesValueFromSeveralThreads_IsWrittenUnalteredToEverySubscriber()
+    {
+        // Arrange
+        const int total = Publishers * MessagesPerPublisher;
+        int propertiesLength = ServerPackets.EveryPropertyBytes.Length;
+        int packetLength = PacketLength + propertiesLength;
+        ServerHarness harness = ServerHarness.Create(options =>
+        {
+            options.MaxOutgoingMessages = total;
+            options.MaxOutgoingBytes = total * (3 + PayloadLength + propertiesLength);
+        });
+        harness.Handler.RecordsCalls = false;
+        MqttTopicRouter router = new();
+        MqttMessageProperties properties = ServerPackets.EveryProperty;
+        TestConnection[] subscribers = new TestConnection[StableSubscribers];
+        for (int i = 0; i < StableSubscribers; i++)
+        {
+            subscribers[i] = harness.Connect($"stable{i}");
+            router.Subscribe(subscribers[i].Connection.ShouldNotBeNull(), "a/b", MqttQoS.AtMostOnce).ShouldBeTrue();
+        }
+
+        ConcurrentQueue<Exception> failures = [];
+        int ready = 0;
+        int taken = 0;
+        List<Thread> threads = [];
+        for (int p = 0; p < Publishers; p++)
+        {
+            int publisher = p;
+            threads.Add(new Thread(() => Guard(failures, () =>
+            {
+                Gate.Wait(ref ready, Publishers);
+                for (int sequence = 0; sequence < MessagesPerPublisher; sequence++)
+                {
+                    Interlocked.Add(ref taken, router.Publish(ServerHarness.Topic, Numbered(publisher, sequence),
+                        MqttQoS.AtMostOnce, expiresIn: null, properties));
+                }
+            })));
+        }
+
+        // Act
+        foreach (Thread thread in threads)
+        {
+            thread.Start();
+        }
+
+        foreach (Thread thread in threads)
+        {
+            thread.Join(BoundedWaits.Limit).ShouldBeTrue("A thread of the stress test did not end.");
+        }
+
+        // Assert: each delivery is 30 29, the topic, the properties' length 1B, the 27 bytes, and the payload.
+        failures.ShouldBeEmpty();
+        taken.ShouldBe(StableSubscribers * total);
+        byte[] header = [0x30, (byte)(packetLength - 2), 0x00, 0x03, 0x61, 0x2F, 0x62, (byte)propertiesLength,
+            .. ServerPackets.EveryPropertyBytes];
+        foreach (TestConnection subscriber in subscribers)
+        {
+            await subscriber.WhenSendPathIdleAsync();
+            byte[] written = subscriber.TakeWritten();
+            written.Length.ShouldBe(total * packetLength);
+            List<int>[] sequences = new List<int>[Publishers];
+            for (int p = 0; p < Publishers; p++)
+            {
+                sequences[p] = [];
+            }
+
+            for (int offset = 0; offset < written.Length; offset += packetLength)
+            {
+                written.AsSpan(offset, header.Length).SequenceEqual(header).ShouldBeTrue($"the delivery at {offset}");
+                ReadOnlySpan<byte> payload = written.AsSpan(offset + header.Length, PayloadLength);
+                sequences[BinaryPrimitives.ReadInt32BigEndian(payload)]
+                    .Add(BinaryPrimitives.ReadInt32BigEndian(payload[4..]));
+            }
+
+            for (int p = 0; p < Publishers; p++)
+            {
+                sequences[p].ShouldBe(Enumerable.Range(0, MessagesPerPublisher), $"publisher {p}");
+            }
+        }
+
+        properties.Span.ToArray().ShouldBe(ServerPackets.EveryPropertyBytes);
+        harness.AssertBounds();
+    }
+
+    /// <summary>
     /// Proves the retained messages under threads: one thread for each of two topics retains and publishes rising
     /// numbers while other threads subscribe connections once, and others again subscribe and unsubscribe theirs.
     /// A connection that subscribed once is handed the topic's retained message before any publish; what a

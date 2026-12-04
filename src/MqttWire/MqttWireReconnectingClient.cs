@@ -1,5 +1,6 @@
 using System.Buffers;
 using MqttWire.Client;
+using MqttWire.Codec;
 using MqttWire.Link;
 
 namespace MqttWire;
@@ -424,7 +425,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// The quality of service.
     /// </param>
     /// <returns>
-    /// The outcome, as <see cref="MqttWireClient.PublishAsync"/> reports it. When there is no connection it fails
+    /// The outcome, as <see cref="MqttWireClient.PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/> reports it. When there is no connection it fails
     /// at once with <see cref="MqttRequestStatus.NotConnected"/> and nothing is sent: there is no queue. A publish
     /// in flight when the connection is lost completes with <see cref="MqttRequestStatus.ConnectionLost"/>: the
     /// server may or may not have it, and it is not sent again.
@@ -439,28 +440,60 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="qos"/> is above 2.
     /// </exception>
-    public ValueTask<MqttRequestResult> PublishAsync(string topic, ReadOnlyMemory<byte> payload, MqttQoS qos)
-    {
-        ArgumentNullException.ThrowIfNull(topic);
-        if (qos > MqttQoS.ExactlyOnce)
-        {
-            // Not ThrowIfGreaterThan: an enum is not IComparable<T>, and a cast would name "(byte)qos".
-            throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
-        }
+    public ValueTask<MqttRequestResult> PublishAsync(string topic, ReadOnlyMemory<byte> payload, MqttQoS qos) =>
+        PublishAsync(topic, payload, qos, expiresIn: null, default);
 
+    /// <summary>
+    /// Publishes a message with a lifetime and properties on the current connection, as
+    /// <see cref="MqttWireClient.PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS, TimeSpan?, in MqttPublishProperties)"/>
+    /// does.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; copied before this returns.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="expiresIn">
+    /// The message's lifetime; <see langword="null"/> for a message that does not expire.
+    /// </param>
+    /// <param name="properties">
+    /// The properties; the default value sends none.
+    /// </param>
+    /// <returns>
+    /// The outcome, as for <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/>: without a
+    /// connection it fails at once with <see cref="MqttRequestStatus.NotConnected"/>.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> or <paramref name="properties"/> cannot be sent. Thrown whether connected or not;
+    /// nothing is sent.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2, <paramref name="expiresIn"/> is zero or less, or the Payload Format
+    /// Indicator is not one MQTT names. Thrown whether connected or not; nothing is sent.
+    /// </exception>
+    public ValueTask<MqttRequestResult> PublishAsync(string topic, ReadOnlyMemory<byte> payload, MqttQoS qos,
+        TimeSpan? expiresIn, in MqttPublishProperties properties)
+    {
         if (_current is MqttWireClient client)
         {
-            return client.PublishAsync(topic, payload, qos);
+            return client.PublishAsync(topic, payload, qos, expiresIn, properties);
         }
 
         // Checked here too, so that a caller's bug does not depend on the network.
-        TopicChecks.ThrowIfInvalidTopicName(topic, ArrayPool<byte>.Shared);
+        CheckPublish(topic, qos, expiresIn, properties);
         return NotConnected();
     }
 
     /// <summary>
     /// Publishes a message on the current connection and reports only whether it was taken; nothing is kept for the
-    /// caller, as with <see cref="MqttWireClient.TryPublish"/>.
+    /// caller, as with <see cref="MqttWireClient.TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/>.
     /// </summary>
     /// <param name="topic">
     /// The topic name.
@@ -473,7 +506,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// </param>
     /// <param name="failure">
     /// Why nothing was sent, when the result is <see langword="false"/>, as
-    /// <see cref="MqttWireClient.TryPublish"/> reports it; <see cref="MqttRequestStatus.NotConnected"/> when there
+    /// <see cref="MqttWireClient.TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/> reports it; <see cref="MqttRequestStatus.NotConnected"/> when there
     /// is no connection, or the connection ends while the call runs: there is no queue.
     /// <see cref="MqttRequestStatus.Completed"/> when the result is <see langword="true"/>.
     /// </param>
@@ -492,7 +525,92 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="qos"/> is above 2.
     /// </exception>
-    public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, out MqttRequestStatus failure)
+    public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, out MqttRequestStatus failure) =>
+        TryPublish(topic, payload, qos, expiresIn: null, default, out failure);
+
+    /// <summary>
+    /// Publishes a message with a lifetime and properties on the current connection and reports only whether it was
+    /// taken, as
+    /// <see cref="MqttWireClient.TryPublish(string, ReadOnlySpan{byte}, MqttQoS, TimeSpan?, in MqttPublishProperties, out MqttRequestStatus)"/>
+    /// does.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; copied before this returns.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="expiresIn">
+    /// The message's lifetime; <see langword="null"/> for a message that does not expire.
+    /// </param>
+    /// <param name="properties">
+    /// The properties; the default value sends none.
+    /// </param>
+    /// <param name="failure">
+    /// Why nothing was sent, when the result is <see langword="false"/>, as for
+    /// <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/>;
+    /// <see cref="MqttRequestStatus.Completed"/> when the result is <see langword="true"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the message was taken and handed to the connection's send path;
+    /// <see langword="false"/> when nothing was sent.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> or <paramref name="properties"/> cannot be sent. Thrown whether connected or not;
+    /// nothing is sent.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2, <paramref name="expiresIn"/> is zero or less, or the Payload Format
+    /// Indicator is not one MQTT names. Thrown whether connected or not; nothing is sent.
+    /// </exception>
+    public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, TimeSpan? expiresIn,
+        in MqttPublishProperties properties, out MqttRequestStatus failure)
+    {
+        if (_current is MqttWireClient client)
+        {
+            return client.TryPublish(topic, payload, qos, expiresIn, properties, out failure);
+        }
+
+        // Checked here too, so that a caller's bug does not depend on the network.
+        CheckPublish(topic, qos, expiresIn, properties);
+        failure = MqttRequestStatus.NotConnected;
+        return false;
+    }
+
+    /// <summary>
+    /// Checks the arguments of a publish as <see cref="MqttWireClient"/> does, for a call made without a
+    /// connection, so that a caller's bug does not depend on the network. Allocates nothing.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="expiresIn">
+    /// The message's lifetime.
+    /// </param>
+    /// <param name="properties">
+    /// The properties.
+    /// </param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> or <paramref name="properties"/> cannot be sent.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2, <paramref name="expiresIn"/> is zero or less, or the Payload Format
+    /// Indicator is not one MQTT names.
+    /// </exception>
+    private static void CheckPublish(string topic, MqttQoS qos, TimeSpan? expiresIn,
+        in MqttPublishProperties properties)
     {
         ArgumentNullException.ThrowIfNull(topic);
         if (qos > MqttQoS.ExactlyOnce)
@@ -501,15 +619,10 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
         }
 
-        if (_current is MqttWireClient client)
-        {
-            return client.TryPublish(topic, payload, qos, out failure);
-        }
-
-        // Checked here too, so that a caller's bug does not depend on the network.
+        // In the client's order: the lifetime, the properties, then the topic.
+        _ = Lifetimes.ToMessageExpiry(expiresIn);
+        _ = PublishPropertiesWriter.Measure(properties);
         TopicChecks.ThrowIfInvalidTopicName(topic, ArrayPool<byte>.Shared);
-        failure = MqttRequestStatus.NotConnected;
-        return false;
     }
 
     /// <summary>

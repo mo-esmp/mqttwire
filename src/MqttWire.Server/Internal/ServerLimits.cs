@@ -74,7 +74,8 @@ internal static class ServerLimits
     public const int MaxControlPacketBytes = 16_384;
 
     /// <summary>
-    /// The largest buffer used to encode one packet for sending, in bytes.
+    /// The largest buffer used to encode one packet for sending, in bytes; the header of a PUBLISH with properties
+    /// is the one exception, rented at its own size.
     /// </summary>
     public const int MaxEncodingBufferBytes = 65_536;
 
@@ -125,8 +126,10 @@ internal static class ServerLimits
 
     /// <summary>
     /// The longest topic a host may send to (<see cref="MqttTopic"/>), in UTF-8 bytes: 9 fewer than MQTT allows, so
-    /// that the header of every PUBLISH fits one buffer of <see cref="MaxEncodingBufferBytes"/>. What a client sends
-    /// is bounded by the packet limits instead.
+    /// that the header of a PUBLISH without properties fits one buffer of <see cref="MaxEncodingBufferBytes"/>. A
+    /// header with properties is rented at its own size, which
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> bounds. What a client sends is bounded by the packet
+    /// limits instead.
     /// </summary>
     public const int MaxTopicBytes = 65_526;
 

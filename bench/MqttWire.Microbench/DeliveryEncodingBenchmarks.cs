@@ -51,6 +51,11 @@ public class DeliveryEncodingBenchmarks
     private byte[] _buffer = [];
 
     /// <summary>
+    /// The encoded properties of <see cref="BenchPackets.Properties"/>, as a host's message holds them.
+    /// </summary>
+    private byte[] _properties = [];
+
+    /// <summary>
     /// Gets or sets the length of the topic, in bytes: a short one and one near the longest a host may send to.
     /// </summary>
     [Params(20, 60_000)]
@@ -71,6 +76,7 @@ public class DeliveryEncodingBenchmarks
         _topic[^1] = (byte)'z';
         _payload = new byte[PayloadSize];
         _buffer = new byte[65_536];
+        _properties = BenchPackets.EncodeProperties();
     }
 
     /// <summary>
@@ -116,6 +122,38 @@ public class DeliveryEncodingBenchmarks
             QoS = MqttQoS.AtLeastOnce,
             PacketIdentifier = PacketIdentifier,
             IsTopicValidated = true,
+        };
+        int size = PublishCodec.GetSize(fields, _payload.Length);
+        int written = size <= CopyThresholdBytes
+            ? PublishCodec.Write(_buffer, fields, _payload)
+            : PublishCodec.WriteHeader(_buffer, fields, _payload.Length);
+        return offered + size + written;
+    }
+
+    /// <summary>
+    /// What the server does for one recipient of a message with properties: as <see cref="SizeSizeWrite_Vouched"/>,
+    /// with a Message Expiry Interval and the encoded properties of a request, <see cref="BenchPackets.Properties"/>,
+    /// counted in the sizes and copied into the packet as one block.
+    /// </summary>
+    /// <returns>
+    /// The sizes and the bytes written, added up so that nothing is optimised away.
+    /// </returns>
+    [Benchmark]
+    public int SizeSizeWrite_VouchedWithProperties()
+    {
+        long remainingLength = PublishCodec.MeasureRemainingLength(_topic.Length, MqttQoS.AtLeastOnce, _payload.Length,
+            hasMessageExpiry: true, _properties.Length);
+        int offered = remainingLength > VariableByteInteger.MaxValue
+            ? 0
+            : PacketHeader.GetLength((int)remainingLength) + (int)remainingLength;
+        PublishFields fields = new()
+        {
+            Topic = _topic,
+            QoS = MqttQoS.AtLeastOnce,
+            PacketIdentifier = PacketIdentifier,
+            IsTopicValidated = true,
+            MessageExpiryInterval = 3600,
+            Properties = _properties,
         };
         int size = PublishCodec.GetSize(fields, _payload.Length);
         int written = size <= CopyThresholdBytes

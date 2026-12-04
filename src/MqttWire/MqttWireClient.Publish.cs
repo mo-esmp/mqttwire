@@ -1,24 +1,20 @@
 ﻿using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using MqttWire.Client;
 using MqttWire.Codec;
 
 namespace MqttWire;
 
 /// <content>
-/// Publishing: <see cref="PublishAsync"/> and <see cref="TryPublish"/>, and the PUBACK, PUBREC and PUBCOMP that end
+/// Publishing: <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/> and <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/>, and the PUBACK, PUBREC and PUBCOMP that end
 /// their exchanges.
 /// </content>
 public sealed partial class MqttWireClient
 {
     /// <summary>
-    /// The size of a PUBLISH's packet identifier, present at QoS 1 and 2.
+    /// The most bytes of properties encoded on the stack; more are encoded into a buffer rented from the pool.
     /// </summary>
-    private const int PacketIdentifierBytes = 2;
-
-    /// <summary>
-    /// The size of an empty property block: its one-byte length, 0.
-    /// </summary>
-    private const int NoPropertiesBytes = 1;
+    private const int StackPropertyBytes = 256;
 
     /// <summary>
     /// The lowest reason code that reports a failure.
@@ -52,7 +48,7 @@ public sealed partial class MqttWireClient
     /// <see cref="MqttRequestStatus.NoFreePacketIdentifier"/>. A QoS 1 or 2 publish still in flight when the
     /// connection ends completes with <see cref="MqttRequestStatus.ConnectionLost"/>: the server may or may not
     /// have it, and it is not sent again. The task must be awaited at most once; a caller that does not care about
-    /// the acknowledgement need not await it, and is better served by <see cref="TryPublish"/>.
+    /// the acknowledgement need not await it, and is better served by <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/>.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="topic"/> is <see langword="null"/>.
@@ -68,11 +64,88 @@ public sealed partial class MqttWireClient
     /// A QoS 0 publish allocates nothing in the steady state, also when it waits behind another write or its write
     /// does not complete at once (always in the browser). A QoS 1 or 2 publish takes a pooled completion, which goes
     /// back to the pool only when its result is read: a publish whose task is dropped therefore leaves its completion
-    /// to the garbage collector, one object per publish. <see cref="TryPublish"/> keeps none.
+    /// to the garbage collector, one object per publish. <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/> keeps none.
     /// </remarks>
     public ValueTask<MqttRequestResult> PublishAsync(string topic, ReadOnlyMemory<byte> payload, MqttQoS qos)
     {
-        MqttRequestStatus status = Publish(topic, payload.Span, qos, reportsEnd: true, out RequestCompletion? completion);
+        // The most common publish takes no hop through the overload with properties, and measures none.
+        CheckPublishArguments(topic, qos);
+        MqttRequestStatus status = PublishTopic(topic, payload.Span, qos, messageExpiry: null, default,
+            propertiesLength: 0, reportsEnd: true, out RequestCompletion? completion);
+        return ToPublishResult(status, completion);
+    }
+
+    /// <summary>
+    /// Publishes a message with a lifetime and properties: a request with its Response Topic and Correlation Data,
+    /// say, or a payload marked as UTF-8 with its Content Type. Everything else is as for
+    /// <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/>: the topic, the payload and the properties
+    /// are checked and encoded before this returns, so the caller may reuse every buffer it passed at once.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; copied before this returns.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="expiresIn">
+    /// The message's lifetime, written as its Message Expiry Interval in whole seconds, rounded down, at least 1
+    /// and at most 4,294,967,295; <see langword="null"/> for a message that does not expire.
+    /// </param>
+    /// <param name="properties">
+    /// The properties; one left at its default is not sent. The default value sends none, and with a
+    /// <see langword="null"/> <paramref name="expiresIn"/> the packet is the one the overload without them writes.
+    /// They count in the packet's size, for <see cref="MqttRequestStatus.PacketTooLarge"/> and
+    /// <see cref="MqttRequestStatus.SendQueueFull"/>.
+    /// </param>
+    /// <returns>
+    /// The outcome, as for <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/>.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> cannot be a topic name, as for the overload without properties; a string of
+    /// <paramref name="properties"/> holds U+0000 or an unpaired surrogate, or is over 65,535 UTF-8 bytes; the
+    /// Response Topic is empty or holds <c>+</c> or <c>#</c>; or the Correlation Data is over 65,535 bytes. Nothing
+    /// is sent and no packet identifier is used.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2, <paramref name="expiresIn"/> is zero or less, or the Payload Format
+    /// Indicator is not 0 or 1. Nothing is sent and no packet identifier is used.
+    /// </exception>
+    /// <remarks>
+    /// The properties are encoded into a scratch buffer on the stack up to 256 bytes, and into one rented from the
+    /// pool beyond: nothing is allocated when the user properties are a span over an array the caller keeps.
+    /// </remarks>
+    public ValueTask<MqttRequestResult> PublishAsync(string topic, ReadOnlyMemory<byte> payload, MqttQoS qos,
+        TimeSpan? expiresIn, in MqttPublishProperties properties)
+    {
+        MqttRequestStatus status = PublishWithProperties(topic, payload.Span, qos, expiresIn, properties,
+            reportsEnd: true, out RequestCompletion? completion);
+        return ToPublishResult(status, completion);
+    }
+
+    /// <summary>
+    /// Turns what a publish of <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/> came to into the
+    /// task its caller awaits.
+    /// </summary>
+    /// <param name="status">
+    /// <see cref="MqttRequestStatus.Completed"/> when the message was taken; otherwise why nothing was sent.
+    /// </param>
+    /// <param name="completion">
+    /// The completion of a QoS 1 or 2 publish that was taken, which its acknowledgement or the end of the connection
+    /// completes; <see langword="null"/> otherwise.
+    /// </param>
+    /// <returns>
+    /// The completion's task; otherwise a result already completed, with success for a QoS 0 publish that was
+    /// taken and with <paramref name="status"/> for one that was not.
+    /// </returns>
+    private static ValueTask<MqttRequestResult> ToPublishResult(MqttRequestStatus status,
+        RequestCompletion? completion)
+    {
         if (completion is not null)
         {
             // Completed by the acknowledgement, or by the end of the connection.
@@ -90,7 +163,7 @@ public sealed partial class MqttWireClient
     /// caller, so the server's acknowledgement of a QoS 1 or 2 message, or the end of the connection, ends the
     /// exchange without anyone being told. The topic and payload are checked and encoded before this returns, so the
     /// caller may reuse the payload at once, and the message goes out after every message of an earlier call, of
-    /// this method or of <see cref="PublishAsync"/>.
+    /// this method or of <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/>.
     /// </summary>
     /// <param name="topic">
     /// The topic name.
@@ -135,35 +208,95 @@ public sealed partial class MqttWireClient
     /// and its place in the server's Receive Maximum until it is acknowledged, and one left unacknowledged for
     /// twice the keep-alive still ends the connection (<see cref="MqttClientCloseReason.AcknowledgementTimedOut"/>).
     /// A server's refusal in a PUBACK or PUBREC (a reason code of 0x80 or more) is not reported: a caller that needs
-    /// it uses <see cref="PublishAsync"/>.
+    /// it uses <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/>.
     /// </remarks>
     public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, out MqttRequestStatus failure)
     {
-        failure = Publish(topic, payload, qos, reportsEnd: false, out _);
+        CheckPublishArguments(topic, qos);
+        failure = PublishTopic(topic, payload, qos, messageExpiry: null, default, propertiesLength: 0,
+            reportsEnd: false, out _);
         return failure == MqttRequestStatus.Completed;
     }
 
     /// <summary>
-    /// Measures a PUBLISH without properties.
+    /// Publishes a message with a lifetime and properties and reports only whether it was taken, as
+    /// <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/> does. The properties are
+    /// as for <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS, TimeSpan?, in MqttPublishProperties)"/>.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; copied before this returns.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="expiresIn">
+    /// The message's lifetime, written as its Message Expiry Interval in whole seconds, rounded down, at least 1
+    /// and at most 4,294,967,295; <see langword="null"/> for a message that does not expire.
+    /// </param>
+    /// <param name="properties">
+    /// The properties; one left at its default is not sent, and the default value sends none.
+    /// </param>
+    /// <param name="failure">
+    /// Why nothing was sent, when the result is <see langword="false"/>, as for the overload without properties;
+    /// <see cref="MqttRequestStatus.Completed"/> when the result is <see langword="true"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the send path took the message; <see langword="false"/> when nothing was sent,
+    /// and no packet identifier is used.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> or <paramref name="properties"/> cannot be sent, as for
+    /// <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS, TimeSpan?, in MqttPublishProperties)"/>.
+    /// Nothing is sent and no packet identifier is used.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2, <paramref name="expiresIn"/> is zero or less, or the Payload Format
+    /// Indicator is not 0 or 1. Nothing is sent and no packet identifier is used.
+    /// </exception>
+    /// <remarks>
+    /// It allocates nothing in the steady state, as the overload without properties, when the user properties are
+    /// a span over an array the caller keeps.
+    /// </remarks>
+    public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, TimeSpan? expiresIn,
+        in MqttPublishProperties properties, out MqttRequestStatus failure)
+    {
+        failure = PublishWithProperties(topic, payload, qos, expiresIn, properties, reportsEnd: false, out _);
+        return failure == MqttRequestStatus.Completed;
+    }
+
+    /// <summary>
+    /// Measures a PUBLISH.
     /// </summary>
     /// <param name="topicLength">
     /// The topic's UTF-8 bytes, without the length prefix.
     /// </param>
+    /// <param name="qos">
+    /// The QoS, which decides whether a packet identifier is written.
+    /// </param>
     /// <param name="payloadLength">
     /// The payload's length.
     /// </param>
-    /// <param name="qos">
-    /// The QoS, which decides whether a packet identifier is written.
+    /// <param name="hasMessageExpiry">
+    /// Whether the packet carries a Message Expiry Interval.
+    /// </param>
+    /// <param name="propertiesLength">
+    /// The length of the other properties, encoded or measured.
     /// </param>
     /// <returns>
     /// The whole packet's size, or <see cref="long.MaxValue"/> when its remaining length is over the largest MQTT
     /// allows, so that no server can take it.
     /// </returns>
-    private static long MeasurePublish(int topicLength, int payloadLength, MqttQoS qos)
+    private static long MeasurePublish(int topicLength, MqttQoS qos, int payloadLength, bool hasMessageExpiry,
+        long propertiesLength)
     {
-        long remaining = FieldSize.LengthPrefix + topicLength
-                                                + (qos == MqttQoS.AtMostOnce ? 0 : PacketIdentifierBytes)
-                                                + NoPropertiesBytes + (long)payloadLength;
+        long remaining = PublishCodec.MeasureRemainingLength(topicLength, qos, payloadLength, hasMessageExpiry,
+            propertiesLength);
         return remaining > VariableByteInteger.MaxValue
             ? long.MaxValue
             : PacketHeader.GetLength((int)remaining) + remaining;
@@ -327,8 +460,11 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Checks the arguments of a publish, encodes its topic and publishes it: what <see cref="PublishAsync"/> and
-    /// <see cref="TryPublish"/> share.
+    /// Checks the arguments of a publish, encodes its topic and publishes it: what the
+    /// <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS, TimeSpan?, in MqttPublishProperties)"/> and
+    /// <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, TimeSpan?, in MqttPublishProperties, out MqttRequestStatus)"/>
+    /// overloads share; those without properties go straight to <see cref="PublishTopic"/>. The properties are
+    /// checked and measured here, and encoded only once the packet is taken.
     /// </summary>
     /// <param name="topic">
     /// The topic name.
@@ -338,6 +474,12 @@ public sealed partial class MqttWireClient
     /// </param>
     /// <param name="qos">
     /// The quality of service.
+    /// </param>
+    /// <param name="expiresIn">
+    /// The message's lifetime; <see langword="null"/> for none.
+    /// </param>
+    /// <param name="properties">
+    /// The properties to send.
     /// </param>
     /// <param name="reportsEnd">
     /// Whether a caller waits for the end of a QoS 1 or 2 exchange; see the other overload.
@@ -354,17 +496,45 @@ public sealed partial class MqttWireClient
     /// <paramref name="topic"/> is <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// <paramref name="topic"/> cannot be a topic name. Nothing is sent and no packet identifier is used.
+    /// <paramref name="topic"/> cannot be a topic name, or <paramref name="properties"/> cannot be sent. Nothing is
+    /// sent and no packet identifier is used.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// <paramref name="qos"/> is above 2. Nothing is sent and no packet identifier is used.
+    /// <paramref name="qos"/> is above 2, <paramref name="expiresIn"/> is zero or less, or the Payload Format
+    /// Indicator is not one MQTT names. Nothing is sent and no packet identifier is used.
     /// </exception>
-    private MqttRequestStatus Publish(
+    private MqttRequestStatus PublishWithProperties(
         string topic,
         ReadOnlySpan<byte> payload,
         MqttQoS qos,
+        TimeSpan? expiresIn,
+        in MqttPublishProperties properties,
         bool reportsEnd,
         out RequestCompletion? completion)
+    {
+        CheckPublishArguments(topic, qos);
+        uint? messageExpiry = Lifetimes.ToMessageExpiry(expiresIn);
+        long propertiesLength = PublishPropertiesWriter.Measure(properties);
+        return PublishTopic(topic, payload, qos, messageExpiry, properties, propertiesLength, reportsEnd,
+            out completion);
+    }
+
+    /// <summary>
+    /// Checks the arguments every publish has, before anything else is checked.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2.
+    /// </exception>
+    private static void CheckPublishArguments(string topic, MqttQoS qos)
     {
         ArgumentNullException.ThrowIfNull(topic);
         if (qos > MqttQoS.ExactlyOnce)
@@ -372,7 +542,52 @@ public sealed partial class MqttWireClient
             // Not ThrowIfGreaterThan: an enum is not IComparable<T>, and a cast would name "(byte)qos".
             throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
         }
+    }
 
+    /// <summary>
+    /// Encodes and checks the topic of a publish whose other arguments were checked, and publishes it.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name, not <see langword="null"/>.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; copied before this returns.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service, 0, 1 or 2.
+    /// </param>
+    /// <param name="messageExpiry">
+    /// The Message Expiry Interval in seconds, from 1 up; <see langword="null"/> for none.
+    /// </param>
+    /// <param name="properties">
+    /// The other properties, already checked.
+    /// </param>
+    /// <param name="propertiesLength">
+    /// Their size, from <see cref="PublishPropertiesWriter.Measure"/>; 0 for none.
+    /// </param>
+    /// <param name="reportsEnd">
+    /// Whether a caller waits for the end of a QoS 1 or 2 exchange.
+    /// </param>
+    /// <param name="completion">
+    /// The completion the end of the exchange completes: for a QoS 1 or 2 publish that was taken, when
+    /// <paramref name="reportsEnd"/> is <see langword="true"/>; otherwise <see langword="null"/>.
+    /// </param>
+    /// <returns>
+    /// <see cref="MqttRequestStatus.Completed"/> when the message was taken; otherwise why nothing was sent.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> cannot be a topic name. Nothing is sent and no packet identifier is used.
+    /// </exception>
+    private MqttRequestStatus PublishTopic(
+        string topic,
+        ReadOnlySpan<byte> payload,
+        MqttQoS qos,
+        uint? messageExpiry,
+        in MqttPublishProperties properties,
+        long propertiesLength,
+        bool reportsEnd,
+        out RequestCompletion? completion)
+    {
         int topicLength = TopicChecks.MeasureTopicName(topic);
         byte[]? rentedTopic = topicLength <= TopicChecks.StackTopicBytes ? null : _pool.Rent(topicLength);
         Span<byte> utf8Topic = rentedTopic ?? stackalloc byte[TopicChecks.StackTopicBytes];
@@ -382,7 +597,8 @@ public sealed partial class MqttWireClient
             utf8Topic = utf8Topic[..FieldSize.StrictUtf8.GetBytes(topic, utf8Topic)];
             TopicChecks.CheckTopicName(utf8Topic);
 
-            return Publish(utf8Topic, payload, qos, reportsEnd, out completion);
+            return Publish(utf8Topic, payload, qos, messageExpiry, properties, propertiesLength, reportsEnd,
+                out completion);
         }
         finally
         {
@@ -406,11 +622,20 @@ public sealed partial class MqttWireClient
     /// <param name="qos">
     /// The quality of service.
     /// </param>
+    /// <param name="messageExpiry">
+    /// The Message Expiry Interval in seconds, from 1 up; <see langword="null"/> for none.
+    /// </param>
+    /// <param name="properties">
+    /// The other properties, already checked.
+    /// </param>
+    /// <param name="propertiesLength">
+    /// Their size, from <see cref="PublishPropertiesWriter.Measure"/>; 0 for none.
+    /// </param>
     /// <param name="reportsEnd">
     /// Whether a caller waits for the end of a QoS 1 or 2 exchange. When not, the record holds no completion: the
     /// acknowledgement, or the end of the connection, only frees it. It also decides what a hand-over that the send
     /// path refuses means, the end having begun after the check against the connection. With
-    /// <see langword="true"/> the outcome is <see cref="PublishAsync"/>'s: the publish counts as handed over, and
+    /// <see langword="true"/> the outcome is <see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/>'s: the publish counts as handed over, and
     /// at QoS 1 and 2 the end of the connection completes it with <see cref="MqttRequestStatus.ConnectionLost"/>.
     /// With <see langword="false"/> nobody would be told, so the record is removed again and the outcome is
     /// <see cref="MqttRequestStatus.NotConnected"/>.
@@ -427,10 +652,13 @@ public sealed partial class MqttWireClient
         ReadOnlySpan<byte> topic,
         ReadOnlySpan<byte> payload,
         MqttQoS qos,
+        uint? messageExpiry,
+        in MqttPublishProperties properties,
+        long propertiesLength,
         bool reportsEnd,
         out RequestCompletion? completion)
     {
-        long size = MeasurePublish(topic.Length, payload.Length, qos);
+        long size = MeasurePublish(topic.Length, qos, payload.Length, messageExpiry.HasValue, propertiesLength);
         MqttRequestStatus refusal = ReservePublish(size, qos, reportsEnd, out completion, out OutgoingRecord? added,
             out ushort packetIdentifier);
         if (refusal != MqttRequestStatus.Completed)
@@ -438,10 +666,27 @@ public sealed partial class MqttWireClient
             return refusal;
         }
 
-        // Within the largest packet the server takes, which is never above the largest MQTT allows.
+        // Within the largest packet the server takes, which is never above the largest MQTT allows, so the
+        // properties fit in an int. They are encoded only now, once the packet is taken.
         byte[] packet = _pool.Rent((int)size);
-        PublishFields fields = new() { Topic = topic, QoS = qos, PacketIdentifier = packetIdentifier };
-        int length = PublishCodec.Write(packet, fields, payload);
+        int length;
+        if (propertiesLength == 0)
+        {
+            PublishFields fields = new()
+            {
+                Topic = topic,
+                QoS = qos,
+                PacketIdentifier = packetIdentifier,
+                MessageExpiryInterval = messageExpiry,
+            };
+            length = PublishCodec.Write(packet, fields, payload);
+        }
+        else
+        {
+            length = WritePublishWithProperties(packet, topic, payload, qos, packetIdentifier, messageExpiry,
+                properties, (int)propertiesLength);
+        }
+
         Debug.Assert(length == size, "The publish was measured differently from how it was written.");
 
         // The send path writes it now or queues it, in call order, and returns the buffer once the write has ended.
@@ -464,7 +709,75 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Removes the record of a publish that the send path refused, so that a <see cref="TryPublish"/> that reports
+    /// Encodes a PUBLISH that has properties: they are written into a scratch buffer, on the stack up to
+    /// <see cref="StackPropertyBytes"/> and rented from the pool beyond, and copied behind the header. It is a method
+    /// of its own, never inlined, so that a publish without properties pays neither for the scratch buffer nor for
+    /// the <see langword="finally"/> that returns it.
+    /// </summary>
+    /// <param name="packet">
+    /// The buffer of the packet, at least its measured size.
+    /// </param>
+    /// <param name="topic">
+    /// The topic as UTF-8, already checked.
+    /// </param>
+    /// <param name="payload">
+    /// The payload.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The packet identifier, at QoS 1 and 2; 0 at QoS 0.
+    /// </param>
+    /// <param name="messageExpiry">
+    /// The Message Expiry Interval in seconds, from 1 up; <see langword="null"/> for none.
+    /// </param>
+    /// <param name="properties">
+    /// The other properties, already checked.
+    /// </param>
+    /// <param name="propertiesLength">
+    /// Their size, from <see cref="PublishPropertiesWriter.Measure"/>; more than 0.
+    /// </param>
+    /// <returns>
+    /// The packet's length.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int WritePublishWithProperties(
+        byte[] packet,
+        ReadOnlySpan<byte> topic,
+        ReadOnlySpan<byte> payload,
+        MqttQoS qos,
+        ushort packetIdentifier,
+        uint? messageExpiry,
+        in MqttPublishProperties properties,
+        int propertiesLength)
+    {
+        byte[]? rentedProperties = propertiesLength > StackPropertyBytes ? _pool.Rent(propertiesLength) : null;
+        Span<byte> scratch = rentedProperties ?? stackalloc byte[StackPropertyBytes];
+        try
+        {
+            int written = PublishPropertiesWriter.Write(scratch, properties);
+            PublishFields fields = new()
+            {
+                Topic = topic,
+                QoS = qos,
+                PacketIdentifier = packetIdentifier,
+                MessageExpiryInterval = messageExpiry,
+                Properties = scratch[..written],
+            };
+            return PublishCodec.Write(packet, fields, payload);
+        }
+        finally
+        {
+            if (rentedProperties is not null)
+            {
+                _pool.Return(rentedProperties);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes the record of a publish that the send path refused, so that a <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/> that reports
     /// nothing sent holds no packet identifier and no place in the Receive Maximum. Its packet was never written, so
     /// no acknowledgement is due.
     /// </summary>
@@ -491,8 +804,8 @@ public sealed partial class MqttWireClient
 
     /// <summary>
     /// Handles a PUBACK, PUBREC or PUBCOMP from the server. The acknowledgement a publish waits for frees its record
-    /// and completes it with the server's reason code, when a caller waits for it (<see cref="PublishAsync"/>, not
-    /// <see cref="TryPublish"/>); a PUBREC under 0x80 is answered with PUBREL and the publish waits for
+    /// and completes it with the server's reason code, when a caller waits for it (<see cref="PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/>, not
+    /// <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/>); a PUBREC under 0x80 is answered with PUBREL and the publish waits for
     /// PUBCOMP. For an identifier not in use, a PUBACK, a PUBCOMP and a PUBREC of 0x80 or more are ignored, and a
     /// PUBREC under 0x80 is answered with PUBREL 0x92.
     /// </summary>

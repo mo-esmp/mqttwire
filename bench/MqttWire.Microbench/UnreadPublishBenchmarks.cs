@@ -6,8 +6,8 @@ namespace MqttWire.Microbench;
 
 /// <summary>
 /// Measures a QoS 1 publish whose acknowledgement the caller does not read, with its PUBACK, over a
-/// <see cref="LoopbackLink"/>: <see cref="MqttWireClient.PublishAsync"/> with its task dropped, which leaves the
-/// request's completion to the garbage collector, against <see cref="MqttWireClient.TryPublish"/>, which keeps none
+/// <see cref="LoopbackLink"/>: <see cref="MqttWireClient.PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/> with its task dropped, which leaves the
+/// request's completion to the garbage collector, against <see cref="MqttWireClient.TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/>, which keeps none
 /// (issue #53). The link leaves the publishes unacknowledged, and each benchmark plays the PUBACK back itself, so
 /// the whole exchange runs on the benchmark's thread and has ended when the method returns, with one publish in
 /// flight at a time. Both benchmarks are checked the same way, at the link: the PUBACK carries the identifier of
@@ -97,7 +97,7 @@ public class UnreadPublishBenchmarks
     }
 
     /// <summary>
-    /// Publishes 64 bytes at QoS 1 with <see cref="MqttWireClient.PublishAsync"/> and drops the task without
+    /// Publishes 64 bytes at QoS 1 with <see cref="MqttWireClient.PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/> and drops the task without
     /// touching it, then handles the PUBACK: the completion the publish took is completed and never read, so it
     /// does not go back to its pool.
     /// </summary>
@@ -115,7 +115,7 @@ public class UnreadPublishBenchmarks
     }
 
     /// <summary>
-    /// Publishes 64 bytes at QoS 1 with <see cref="MqttWireClient.TryPublish"/>, then handles the PUBACK: the record
+    /// Publishes 64 bytes at QoS 1 with <see cref="MqttWireClient.TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/>, then handles the PUBACK: the record
     /// holds no completion, and the PUBACK only frees it.
     /// </summary>
     /// <returns>
@@ -128,6 +128,23 @@ public class UnreadPublishBenchmarks
     public ushort TryPublish()
     {
         _client.TryPublish(Topic, _payload, MqttQoS.AtLeastOnce, out _);
+        return Acknowledge();
+    }
+
+    /// <summary>
+    /// Publishes as <see cref="TryPublish"/> does, with a lifetime of an hour and the properties of a request,
+    /// <see cref="BenchPackets.Properties"/>, which are measured, checked, encoded and copied into the packet.
+    /// </summary>
+    /// <returns>
+    /// The packet identifier of the PUBLISH the link received and acknowledged.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The publish did not reach the link.
+    /// </exception>
+    [Benchmark]
+    public ushort TryPublishWithProperties()
+    {
+        _client.TryPublish(Topic, _payload, MqttQoS.AtLeastOnce, TimeSpan.FromHours(1), BenchPackets.Properties, out _);
         return Acknowledge();
     }
 

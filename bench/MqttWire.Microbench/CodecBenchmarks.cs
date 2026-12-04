@@ -96,6 +96,22 @@ public class CodecBenchmarks
     private byte[] _connAckDestination = [];
 
     /// <summary>
+    /// The encoded properties of <see cref="BenchPackets.Properties"/>, as a PUBLISH carries them.
+    /// </summary>
+    private byte[] _properties = [];
+
+    /// <summary>
+    /// The encoded QoS 1 PUBLISH with a Message Expiry Interval and <see cref="_properties"/> that
+    /// <see cref="DecodePublishQoS1WithProperties"/> reads.
+    /// </summary>
+    private byte[] _publishWithProperties = [];
+
+    /// <summary>
+    /// The buffer that <see cref="EncodePublishQoS1WithProperties"/> writes into.
+    /// </summary>
+    private byte[] _destinationWithProperties = [];
+
+    /// <summary>
     /// Builds every input once, before any benchmark runs.
     /// </summary>
     [GlobalSetup]
@@ -109,6 +125,12 @@ public class CodecBenchmarks
         _publish = new byte[PublishCodec.GetSize(fields, _payload.Length)];
         PublishCodec.Write(_publish, fields, _payload);
         _destination = new byte[_publish.Length];
+
+        _properties = BenchPackets.EncodeProperties();
+        PublishFields withProperties = CreateFieldsWithProperties();
+        _publishWithProperties = new byte[PublishCodec.GetSize(withProperties, _payload.Length)];
+        PublishCodec.Write(_publishWithProperties, withProperties, _payload);
+        _destinationWithProperties = new byte[_publishWithProperties.Length];
 
         _longTopic = new byte[LongTopicSize];
         for (int index = 0; index < _longTopic.Length; index++)
@@ -188,6 +210,46 @@ public class CodecBenchmarks
         int size = PublishCodec.GetSize(fields, _payload.Length);
 
         return PublishCodec.Write(_destination.AsSpan(0, size), fields, _payload);
+    }
+
+    /// <summary>
+    /// Decodes the QoS 1 PUBLISH with a Message Expiry Interval and the properties of a request,
+    /// <see cref="BenchPackets.Properties"/>, and reads each of them as a handler does; the difference from
+    /// <see cref="DecodePublishQoS1"/> is the cost of validating them and of finding each one.
+    /// </summary>
+    /// <returns>
+    /// The reason code and the lengths read, so the work cannot be discarded.
+    /// </returns>
+    [Benchmark]
+    public int DecodePublishQoS1WithProperties()
+    {
+        MqttReasonCode reason = PublishCodec.TryDecode(_publishWithProperties, PacketSource.Client, out PublishPacket packet);
+        MqttPublish publish = new(packet.Topic, packet.Payload, packet.QoS, packet.Retain, packet.Properties);
+        int total = (int)reason + publish.Topic.Length + (int)publish.PayloadFormat + publish.ContentType.Length
+            + publish.ResponseTopic.Length + publish.CorrelationData.Length
+            + (publish.MessageExpiryInterval.HasValue ? 1 : 0);
+        foreach (MqttUtf8UserProperty property in publish.UserProperties)
+        {
+            total += property.Name.Length + property.Value.Length;
+        }
+
+        return total;
+    }
+
+    /// <summary>
+    /// Encodes the same QoS 1 PUBLISH with a Message Expiry Interval and the encoded properties of
+    /// <see cref="BenchPackets.Properties"/> into a preallocated buffer; the difference from
+    /// <see cref="EncodePublishQoS1"/> is the cost of copying the block of properties.
+    /// </summary>
+    /// <returns>
+    /// The number of bytes written.
+    /// </returns>
+    [Benchmark]
+    public int EncodePublishQoS1WithProperties()
+    {
+        PublishFields fields = CreateFieldsWithProperties();
+
+        return PublishCodec.Write(_destinationWithProperties, fields, _payload);
     }
 
     /// <summary>
@@ -300,6 +362,22 @@ public class CodecBenchmarks
         Topic = topic,
         QoS = MqttQoS.AtLeastOnce,
         PacketIdentifier = PublishPacketIdentifier,
+    };
+
+    /// <summary>
+    /// Builds the fields of the benchmark PUBLISH with a Message Expiry Interval of an hour and the encoded
+    /// properties prepared in setup.
+    /// </summary>
+    /// <returns>
+    /// The QoS 1 fields; a ref struct, so it is built inside each benchmark.
+    /// </returns>
+    private PublishFields CreateFieldsWithProperties() => new()
+    {
+        Topic = _topic,
+        QoS = MqttQoS.AtLeastOnce,
+        PacketIdentifier = PublishPacketIdentifier,
+        MessageExpiryInterval = 3600,
+        Properties = _properties,
     };
 
     /// <summary>

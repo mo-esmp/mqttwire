@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Http;
+﻿using System.Diagnostics;
+using Microsoft.AspNetCore.Http;
 using MqttWire.Link;
 using MqttWire.Server.Internal;
 
@@ -367,8 +368,10 @@ public sealed partial class MqttWireConnection
             throw new ArgumentException("The QoS is not 0, 1 or 2.", nameof(qos));
         }
 
+        // The most common send takes no hop through the overloads that carry a lifetime and properties.
         MqttQoS maxQoS = _server.Options.MaxQoS;
-        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond: 0);
+        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond: 0,
+            properties: default);
     }
 
     /// <summary>
@@ -416,13 +419,53 @@ public sealed partial class MqttWireConnection
     /// 2 (the caller's bug); nothing changes.
     /// </exception>
     public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
-        TimeSpan? expiresIn)
-    {
-        if (expiresIn is not { } lifetime)
-        {
-            return TrySend(topic, payload, qos, retain);
-        }
+        TimeSpan? expiresIn) =>
+        expiresIn is null
+            ? TrySend(topic, payload, qos, retain)
+            : TrySend(topic, payload, qos, retain, expiresIn, properties: default);
 
+    /// <summary>
+    /// Hands a message with properties for this connection to the server, and returns at once. Everything else is
+    /// as for <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?)"/>, which this is with
+    /// the default <paramref name="properties"/>, and which sends no property but the lifetime.
+    /// </summary>
+    /// <remarks>
+    /// The PUBLISH carries the properties as they were encoded, behind the Message Expiry Interval when the message
+    /// has a lifetime. While the server holds the message they count against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> with its topic and its payload, and they count in the
+    /// size of its packet: a message they make too large is <see cref="MqttSendResult.TooLarge"/>, and its user
+    /// properties are never left out to make it fit, since MQTT does not allow that for a PUBLISH (3.1.2.11.4).
+    /// </remarks>
+    /// <param name="topic">
+    /// The topic of the message.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; it is referenced, not copied.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS to deliver with, which the server lowers only to <see cref="MqttWireServerOptions.MaxQoS"/>.
+    /// </param>
+    /// <param name="retain">
+    /// The retain flag of the PUBLISH the client is written.
+    /// </param>
+    /// <param name="expiresIn">
+    /// What is left of the message's lifetime, counted from this call; <see langword="null"/> for a message that
+    /// does not expire.
+    /// </param>
+    /// <param name="properties">
+    /// The properties the PUBLISH carries; referenced, not copied, and the default value for none. One value may be
+    /// handed to any number of connections.
+    /// </param>
+    /// <returns>
+    /// As <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?)"/>.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> is the default value, which holds no topic, or <paramref name="qos"/> is not 0, 1 or
+    /// 2 (the caller's bug); nothing changes.
+    /// </exception>
+    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
+        TimeSpan? expiresIn, MqttMessageProperties properties)
+    {
         if (topic.IsDefault)
         {
             throw new ArgumentException("The topic is the default value, which holds no topic.", nameof(topic));
@@ -433,13 +476,57 @@ public sealed partial class MqttWireConnection
             throw new ArgumentException("The QoS is not 0, 1 or 2.", nameof(qos));
         }
 
-        if (lifetime <= TimeSpan.Zero)
+        uint expiresAtSecond = 0;
+        if (expiresIn is { } lifetime)
         {
-            return MqttSendResult.Expired;
+            if (lifetime <= TimeSpan.Zero)
+            {
+                return MqttSendResult.Expired;
+            }
+
+            expiresAtSecond = GetEndSecond(lifetime);
         }
 
         MqttQoS maxQoS = _server.Options.MaxQoS;
-        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, GetEndSecond(lifetime));
+        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond, properties);
+    }
+
+    /// <summary>
+    /// Hands a message the router sends on to the server, as
+    /// <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?, MqttMessageProperties)"/> does,
+    /// without its checks: the router's topic is never the default value, its QoS is one a subscription was granted,
+    /// and a lifetime of zero or less was dropped before any recipient. A message without a lifetime costs no
+    /// arithmetic.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic, the router's own.
+    /// </param>
+    /// <param name="payload">
+    /// The payload, which the router keeps unchanged.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS, 0, 1 or 2; lowered only to <see cref="MqttWireServerOptions.MaxQoS"/>.
+    /// </param>
+    /// <param name="retain">
+    /// The retain flag to write.
+    /// </param>
+    /// <param name="expiresIn">
+    /// What is left of the message's lifetime, more than zero; <see langword="null"/> for one that does not expire.
+    /// </param>
+    /// <param name="properties">
+    /// The properties to send, which the router keeps unchanged.
+    /// </param>
+    /// <returns>
+    /// As for <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?, MqttMessageProperties)"/>.
+    /// </returns>
+    internal MqttSendResult SendRouted(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
+        TimeSpan? expiresIn, MqttMessageProperties properties)
+    {
+        Debug.Assert(!topic.IsDefault && qos <= MqttQoS.ExactlyOnce, "The router checked the topic and the QoS.");
+        Debug.Assert(expiresIn is not { } left || left > TimeSpan.Zero, "The router dropped an expired message.");
+        uint expiresAtSecond = expiresIn is { } lifetime ? GetEndSecond(lifetime) : 0;
+        MqttQoS maxQoS = _server.Options.MaxQoS;
+        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond, properties);
     }
 
     /// <summary>

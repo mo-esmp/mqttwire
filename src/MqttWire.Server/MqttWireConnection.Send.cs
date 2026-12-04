@@ -86,6 +86,9 @@ public sealed partial class MqttWireConnection
     /// The second at which the message's lifetime ends (<see cref="PendingDelivery.ExpiresAtSecond"/>), or 0 for a
     /// message that does not expire.
     /// </param>
+    /// <param name="properties">
+    /// The properties the PUBLISH carries; referenced until it has been written, as the payload is.
+    /// </param>
     /// <returns>
     /// <see cref="MqttSendResult.Taken"/> when the message was written or waits; otherwise why it was not taken. A
     /// message that was not taken is held nowhere. A fault inside MqttWire while the message is decided on or encoded
@@ -93,14 +96,14 @@ public sealed partial class MqttWireConnection
     /// and the result is <see cref="MqttSendResult.NotOpen"/>.
     /// </returns>
     private MqttSendResult TakeDelivery(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
-        uint expiresAtSecond)
+        uint expiresAtSecond, MqttMessageProperties properties)
     {
         MqttWireServerOptions options = _server.Options;
         int payloadLength = payload.Length;
         bool tooLarge = IsTooLargeToSend(topic.Utf8.Length, payloadLength, qos, options.MaxOutgoingBytes,
-            _clientMaxPacketSize, hasMessageExpiry: expiresAtSecond != 0);
+            _clientMaxPacketSize, hasMessageExpiry: expiresAtSecond != 0, properties.Length);
         long now = qos == MqttQoS.AtMostOnce ? 0 : _server.Time.GetTimestamp();
-        PendingDelivery delivery = new(topic, payload, qos, retain, expiresAtSecond);
+        PendingDelivery delivery = new(topic, payload, qos, retain, expiresAtSecond, properties);
         MqttSendResult result;
         bool write;
         ushort packetIdentifier;
@@ -142,8 +145,8 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// The one hold of the lock in which <see cref="TakeDelivery"/> decides what becomes of a message: refused, to
     /// be written now by this caller (the send path taken, the message counted and its exchange record taken), or
-    /// added to what waits. A message that is taken is counted in the same hold, with the bytes of its topic and of
-    /// its payload (<see cref="GetCharge"/>), whether it is written now or waits; one more that would take the count
+    /// added to what waits. A message that is taken is counted in the same hold, with the bytes of its topic, of its
+    /// payload and of its properties (<see cref="GetCharge"/>), whether it is written now or waits; one more that would take the count
     /// past <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> evicts. Whatever can throw in it, the pool of the
     /// records or of the queues, is asked before anything changes.
     /// </summary>
@@ -187,7 +190,8 @@ public sealed partial class MqttWireConnection
                 return MqttSendResult.TooLarge;
             }
 
-            // The topic and the payload: the same number is taken away when the delivery's write has ended.
+            // The topic, the payload and the properties: the same number is taken away when the delivery's write
+            // has ended.
             int charge = GetCharge(delivery);
             if (!_writing && _waiting is null && HasWindowRoom(delivery.QoS))
             {
@@ -251,11 +255,11 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Tells whether a message is too large to send to a client, from its lengths alone and from the packet it
-    /// would really be: a topic and a payload that are together over
+    /// would really be: a topic, a payload and properties that are together over
     /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>, which is what the message is charged while it is held
     /// (<see cref="GetCharge"/>), so it could never be taken; or a PUBLISH whose
-    /// Remaining Length, measured from the real length of its topic, its packet identifier at QoS 1 and 2 and its
-    /// property length and its Message Expiry Interval when it has a lifetime
+    /// Remaining Length, measured from the real length of its topic, its packet identifier at QoS 1 and 2, its
+    /// property length, its Message Expiry Interval when it has a lifetime and its other properties
     /// (<see cref="PublishCodec.MeasureRemainingLength"/>), is over the 268,435,455 that MQTT can
     /// carry; or whose whole packet, fixed header included, is over the Maximum Packet Size the client announced.
     /// Nothing is assumed about the topic: a short one leaves the payload all the room MQTT has. It reads no byte of
@@ -280,20 +284,23 @@ public sealed partial class MqttWireConnection
     /// <param name="hasMessageExpiry">
     /// Whether the message has a lifetime, so that its PUBLISH carries the five bytes of a Message Expiry Interval.
     /// </param>
+    /// <param name="propertiesLength">
+    /// The length of the other properties its PUBLISH carries (<see cref="MqttMessageProperties.Length"/>).
+    /// </param>
     /// <returns>
     /// <see langword="true"/> when the message can never be sent to this client; <see langword="false"/> when its
     /// PUBLISH can be encoded and the client accepts it.
     /// </returns>
     internal static bool IsTooLargeToSend(int topicLength, int payloadLength, MqttQoS qos, int maxOutgoingBytes,
-        int clientMaxPacketSize, bool hasMessageExpiry = false)
+        int clientMaxPacketSize, bool hasMessageExpiry = false, int propertiesLength = 0)
     {
-        if ((long)topicLength + payloadLength > maxOutgoingBytes)
+        if ((long)topicLength + payloadLength + propertiesLength > maxOutgoingBytes)
         {
             return true;
         }
 
         long remainingLength = PublishCodec.MeasureRemainingLength(topicLength, qos, payloadLength,
-            hasMessageExpiry);
+            hasMessageExpiry, propertiesLength);
         if (remainingLength > VariableByteInteger.MaxValue)
         {
             return true;
@@ -305,8 +312,8 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Gets what a delivery is charged against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> for as long as
-    /// the connection holds it: the UTF-8 bytes of its topic and the bytes of its payload, both of which a waiting
-    /// delivery keeps alive. A topic shared by several deliveries is charged for each of them. The one number is
+    /// the connection holds it: the UTF-8 bytes of its topic, the bytes of its payload and those of its properties,
+    /// all of which a waiting delivery keeps alive. A topic shared by several deliveries is charged for each of them. The one number is
     /// added when the delivery is taken, to be written now or to wait, and taken away when its write has ended
     /// (its last piece, for a large payload); a delivery dropped by the end of the connection goes with the count,
     /// which the Closing step clears. Called only for a delivery that is not too large to send
@@ -319,7 +326,7 @@ public sealed partial class MqttWireConnection
     /// The bytes charged.
     /// </returns>
     private static int GetCharge(in PendingDelivery delivery) =>
-        delivery.Topic.Utf8.Length + delivery.Payload.Length;
+        delivery.Topic.Utf8.Length + delivery.Payload.Length + delivery.Properties.Length;
 
     /// <summary>
     /// Gives the whole second, counted from the server's start, in which a timestamp of the server's clock lies:

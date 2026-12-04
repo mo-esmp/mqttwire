@@ -28,6 +28,13 @@ as written; section 12 lists what the building and the measurement settled. The 
 the pull request, on 2026-12-02, changed four things, which section 13 lists; where it and an
 earlier section differ, section 13 holds.
 
+Amended since: [the properties of a PUBLISH](2026-12-03-publish-properties-design.md), for
+issue #38, amends section 2 (a publish the router forwards live is now sent with what is left of
+its lifetime, and with its other properties), section 5.2 (a retained message keeps its
+properties, which count against `MaxRetainedBytes` and in `Unchanged`) and section 13 (a waiting
+delivery's slot, `PendingDelivery`, grows from 32 bytes to 40, where 5.2 and 13 say it stays 32).
+The text below is as it was approved.
+
 ## 1. Intent
 
 A client that subscribes to a topic gets nothing until the next publish on it. MQTT's retained

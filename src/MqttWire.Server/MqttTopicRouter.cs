@@ -1,4 +1,5 @@
 ﻿using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using MqttWire.Codec;
 using MqttWire.Server.Internal;
 
@@ -174,10 +175,14 @@ public sealed partial class MqttTopicRouter
     /// </summary>
     /// <param name="publish">
     /// The message. Its payload is copied once, when the topic has a subscriber to send to, and every recipient
-    /// shares the copy; nothing is copied for a topic nobody is subscribed to. The topic is not copied: every
-    /// delivery uses the topic the router encoded when the topic got its first subscriber. A subscriber that asked
-    /// for Retain As Published gets the message with the retain flag the publish has, and every other subscriber
-    /// with the flag 0 (MQTT-3.3.1-12, MQTT-3.3.1-13). Nothing is stored: that is
+    /// shares the copy; nothing is copied for a topic nobody is subscribed to. Its properties are sent on unaltered,
+    /// in the order they came, and copied with the payload when it has some
+    /// (<see cref="MqttMessageProperties.CopyFrom(in MqttPublish)"/>); and what is left of its lifetime, its
+    /// Message Expiry Interval, is sent with it and counted down while a delivery waits (MQTT-3.3.2-5,
+    /// MQTT-3.3.2-6). A publish whose interval is 0 has expired already and is sent to nobody. The topic is not
+    /// copied: every delivery uses the topic the router encoded when the topic got its first subscriber. A
+    /// subscriber that asked for Retain As Published gets the message with the retain flag the publish has, and
+    /// every other subscriber with the flag 0 (MQTT-3.3.1-12, MQTT-3.3.1-13). Nothing is stored: that is
     /// <see cref="Retain(in MqttPublish)"/>, which the host calls first.
     /// </param>
     /// <param name="except">
@@ -194,10 +199,7 @@ public sealed partial class MqttTopicRouter
     /// No subscriber waits for another: the call returns without waiting for the network.
     /// </returns>
     public int Publish(in MqttPublish publish, MqttWireConnection? except = null) =>
-        _routesByUtf8.TryGetValue(publish.Topic, out TopicRoute? route)
-            ? Send(route, publish.Payload, payload: default, copy: true, publish.QoS, publish.Retain, except,
-                publisher: null)
-            : 0;
+        Forward(publish, except, publisher: null);
 
     /// <summary>
     /// Sends a message of the host's own to every connection subscribed to a topic, each at the lower of
@@ -226,7 +228,46 @@ public sealed partial class MqttTopicRouter
     /// <paramref name="topic"/> is the default value, which holds no topic, or <paramref name="qos"/> is not 0, 1 or
     /// 2 (the caller's bug); nothing is sent.
     /// </exception>
-    public int Publish(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, MqttWireConnection? except = null)
+    public int Publish(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, MqttWireConnection? except = null) =>
+        Publish(topic, payload, qos, expiresIn: null, properties: default, except);
+
+    /// <summary>
+    /// Sends a message of the host's own with a lifetime and properties to every connection subscribed to a topic,
+    /// each at the lower of <paramref name="qos"/> and the QoS its subscription was granted, such as a message
+    /// <see cref="Retain(in MqttPublish, out MqttRetainedMessage)"/> handed out. Every subscriber gets it with the
+    /// retain flag 0.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic.
+    /// </param>
+    /// <param name="payload">
+    /// The payload. It is referenced, not copied: the caller must not change it afterwards.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS of the message.
+    /// </param>
+    /// <param name="expiresIn">
+    /// The message's lifetime, counted from this call, as by
+    /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?)"/>;
+    /// <see langword="null"/> for a message that does not expire. Zero or less has expired already: nobody is sent
+    /// it.
+    /// </param>
+    /// <param name="properties">
+    /// The properties every subscriber is sent; referenced, not copied. The default value sends none.
+    /// </param>
+    /// <param name="except">
+    /// A connection that does not get the message although it is subscribed, or <see langword="null"/>.
+    /// </param>
+    /// <returns>
+    /// The number of connections that took the message; see
+    /// <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>. 0 for a lifetime of zero or less.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> is the default value, which holds no topic, or <paramref name="qos"/> is not 0, 1 or
+    /// 2 (the caller's bug); nothing is sent.
+    /// </exception>
+    public int Publish(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, TimeSpan? expiresIn,
+        MqttMessageProperties properties, MqttWireConnection? except = null)
     {
         if (topic.IsDefault)
         {
@@ -238,8 +279,14 @@ public sealed partial class MqttTopicRouter
             throw new ArgumentException("The QoS is not 0, 1 or 2.", nameof(qos));
         }
 
+        if (expiresIn <= TimeSpan.Zero)
+        {
+            return 0;
+        }
+
         return _routesByUtf8.TryGetValue(topic.Utf8, out TopicRoute? route)
-            ? Send(route, source: default, payload, copy: false, qos, retain: false, except, publisher: null)
+            ? Send(route, source: default, sourceProperties: default, payload, properties, copy: false, qos,
+                retain: false, expiresIn, except, publisher: null)
             : 0;
     }
 
@@ -270,10 +317,48 @@ public sealed partial class MqttTopicRouter
     public int PublishFrom(MqttWireConnection publisher, in MqttPublish publish)
     {
         ArgumentNullException.ThrowIfNull(publisher);
-        return _routesByUtf8.TryGetValue(publish.Topic, out TopicRoute? route)
-            ? Send(route, publish.Payload, payload: default, copy: true, publish.QoS, publish.Retain, except: null,
-                publisher)
-            : 0;
+        return Forward(publish, except: null, publisher);
+    }
+
+    /// <summary>
+    /// Sends a message a client published on to the subscribers of its topic, with its properties and what is left
+    /// of its lifetime.
+    /// </summary>
+    /// <param name="publish">
+    /// The message.
+    /// </param>
+    /// <param name="except">
+    /// A member that is skipped whatever it asked for, or <see langword="null"/>.
+    /// </param>
+    /// <param name="publisher">
+    /// The connection that published it, for No Local; or <see langword="null"/> when No Local is not looked at.
+    /// </param>
+    /// <returns>
+    /// The number of connections that took the message; 0 for a topic without a subscriber, and for a publish
+    /// whose Message Expiry Interval is 0, which has expired already.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int Forward(in MqttPublish publish, MqttWireConnection? except, MqttWireConnection? publisher)
+    {
+        if (!_routesByUtf8.TryGetValue(publish.Topic, out TopicRoute? route))
+        {
+            return 0;
+        }
+
+        PropertyBlock properties = publish.Properties;
+        if (properties.IsEmpty)
+        {
+            // No lifetime to read and nothing to copy: a publish without properties costs what it did.
+            return Send(route, publish.Payload, PropertyBlock.Empty, payload: default, properties: default,
+                copy: true, publish.QoS, publish.Retain, expiresIn: null, except, publisher);
+        }
+
+        // MQTTnet takes 0 as "no expiry"; to MQTT it is a message that has expired already, and the router drops it.
+        TimeSpan? expiresIn = publish.MessageExpiryInterval;
+        return expiresIn == TimeSpan.Zero
+            ? 0
+            : Send(route, publish.Payload, publish.Properties, payload: default, properties: default, copy: true,
+                publish.QoS, publish.Retain, expiresIn, except, publisher);
     }
 
     /// <summary>
@@ -338,11 +423,19 @@ public sealed partial class MqttTopicRouter
     /// The payload as a view that is valid only during the call, when <paramref name="copy"/> is
     /// <see langword="true"/>.
     /// </param>
+    /// <param name="sourceProperties">
+    /// The properties of the publish, valid only during the call, when <paramref name="copy"/> is
+    /// <see langword="true"/>; those that are sent on are copied with the payload.
+    /// </param>
     /// <param name="payload">
     /// The payload as memory the caller keeps unchanged, when <paramref name="copy"/> is <see langword="false"/>.
     /// </param>
+    /// <param name="properties">
+    /// The properties the caller keeps, when <paramref name="copy"/> is <see langword="false"/>.
+    /// </param>
     /// <param name="copy">
-    /// Whether <paramref name="source"/> is copied, once, for the first member that is sent to.
+    /// Whether <paramref name="source"/> and <paramref name="sourceProperties"/> are copied, once, for the first
+    /// member that is sent to.
     /// </param>
     /// <param name="qos">
     /// The QoS of the message.
@@ -350,6 +443,9 @@ public sealed partial class MqttTopicRouter
     /// <param name="retain">
     /// The retain flag the message was published with: a member that asked for Retain As Published is sent it, and
     /// every other member the flag 0.
+    /// </param>
+    /// <param name="expiresIn">
+    /// What is left of the message's lifetime, more than zero; <see langword="null"/> for one that does not expire.
     /// </param>
     /// <param name="except">
     /// A member that is skipped whatever it asked for, or <see langword="null"/>.
@@ -361,8 +457,9 @@ public sealed partial class MqttTopicRouter
     /// <returns>
     /// The number of members that took the message.
     /// </returns>
-    private static int Send(TopicRoute route, ReadOnlySpan<byte> source, ReadOnlyMemory<byte> payload, bool copy,
-        MqttQoS qos, bool retain, MqttWireConnection? except, MqttWireConnection? publisher)
+    private static int Send(TopicRoute route, ReadOnlySpan<byte> source, in PropertyBlock sourceProperties,
+        ReadOnlyMemory<byte> payload, MqttMessageProperties properties, bool copy, MqttQoS qos, bool retain,
+        TimeSpan? expiresIn, MqttWireConnection? except, MqttWireConnection? publisher)
     {
         MqttTopic topic = route.Topic;
         int taken = 0;
@@ -388,15 +485,21 @@ public sealed partial class MqttTopicRouter
 
             if (copy)
             {
-                // One copy, shared by every recipient: the view is valid only during the host's OnPublish, and
-                // TrySend keeps what it is given.
+                // One copy of each, shared by every recipient: the views are valid only during the host's
+                // OnPublish, and TrySend keeps what it is given. A publish without properties copies none.
                 payload = source.ToArray();
+                if (!sourceProperties.IsEmpty)
+                {
+                    properties = MqttMessageProperties.CopyFrom(sourceProperties);
+                }
+
                 copy = false;
             }
 
             MqttQoS granted = (MqttQoS)(options & SubscribeCodec.QosMask);
             bool asPublished = retain && (options & SubscribeCodec.RetainAsPublishedFlag) != 0;
-            if (connection.TrySend(topic, payload, qos < granted ? qos : granted, asPublished) == MqttSendResult.Taken)
+            if (connection.SendRouted(topic, payload, qos < granted ? qos : granted, asPublished, expiresIn, properties)
+                == MqttSendResult.Taken)
             {
                 taken++;
             }

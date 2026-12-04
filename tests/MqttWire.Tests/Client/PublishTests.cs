@@ -1267,6 +1267,346 @@ public sealed class PublishTests
     }
 
     /// <summary>
+    /// Proves that <c>PublishAsync</c> and <c>TryPublish</c> with a lifetime and properties write the properties in
+    /// the order of the standard behind the Message Expiry Interval, and without it when there is no lifetime.
+    /// </summary>
+    /// <param name="tryPublish">
+    /// Whether to publish with <c>TryPublish</c> rather than <c>PublishAsync</c>.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PublishAsync_WithLifetimeAndProperties_WritesThemBehindTheLifetime(bool tryPublish)
+    {
+        // Arrange
+        CountingPool pool = new();
+        ClientHarness harness = await ConnectAsync(pool: pool);
+
+        // Act
+        PublishWithEveryProperty(harness.Client, MqttQoS.AtMostOnce, TimeSpan.FromSeconds(60), tryPublish);
+        byte[] withLifetime = harness.NextPacket();
+        PublishWithEveryProperty(harness.Client, MqttQoS.AtLeastOnce, expiresIn: null, tryPublish);
+        byte[] withoutLifetime = harness.NextPacket();
+
+        // Assert
+        // Message Expiry Interval 60, Payload Format Indicator 1, Content Type "text", Response Topic "r/1",
+        // Correlation Data 01 02, user property k=v.
+        withLifetime.ShouldBe(Hex.Parse(
+            "30 28 00 03 61 2F 62 20 02 00 00 00 3C 01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 "
+            + "26 00 01 6B 00 01 76 68 69"));
+        withoutLifetime.ShouldBe(Hex.Parse(
+            "32 25 00 03 61 2F 62 00 01 1B 01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 "
+            + "26 00 01 6B 00 01 76 68 69"));
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a lifetime is written as whole seconds rounded down, at least 1 and at most
+    /// <see cref="uint.MaxValue"/>, by <c>PublishAsync</c> and by <c>TryPublish</c>.
+    /// </summary>
+    /// <param name="ticks">
+    /// The lifetime in ticks.
+    /// </param>
+    /// <param name="expected">
+    /// The Message Expiry Interval written, four bytes in hex.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(1L, "00 00 00 01")]
+    [InlineData(9_990_000L, "00 00 00 01")]
+    [InlineData(19_990_000L, "00 00 00 01")]
+    [InlineData(905_000_000L, "00 00 00 5A")]
+    [InlineData(42_949_672_950_000_000L, "FF FF FF FF")]
+    [InlineData(42_949_672_960_000_000L, "FF FF FF FF")]
+    [InlineData(long.MaxValue, "FF FF FF FF")]
+    public async Task PublishAsync_Lifetime_IsWrittenAsWholeSecondsRoundedDown(long ticks, string expected)
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync();
+        TimeSpan lifetime = TimeSpan.FromTicks(ticks);
+        byte[] packet = Hex.Parse("30 0D 00 03 61 2F 62 05 02 " + expected + " 68 69");
+
+        // Act
+        await harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce, lifetime, default);
+        byte[] published = harness.NextPacket();
+        harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtMostOnce, lifetime, default, out _);
+        byte[] tried = harness.NextPacket();
+
+        // Assert
+        published.ShouldBe(packet);
+        tried.ShouldBe(packet);
+    }
+
+    /// <summary>
+    /// Proves that a lifetime of zero or less throws <see cref="ArgumentOutOfRangeException"/> naming it, before
+    /// anything is written or any packet identifier is used: the next QoS 1 publish still gets identifier 1.
+    /// </summary>
+    /// <param name="ticks">
+    /// The lifetime in ticks.
+    /// </param>
+    /// <param name="tryPublish">
+    /// Whether to publish with <c>TryPublish</c> rather than <c>PublishAsync</c>.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(0L, false)]
+    [InlineData(-1L, false)]
+    [InlineData(long.MinValue, false)]
+    [InlineData(0L, true)]
+    [InlineData(-1L, true)]
+    public async Task PublishAsync_LifetimeZeroOrLess_ThrowsAndUsesNoIdentifier(long ticks, bool tryPublish)
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync();
+        TimeSpan lifetime = TimeSpan.FromTicks(ticks);
+
+        // Act
+        Exception? exception = Record.Exception(() =>
+        {
+            if (tryPublish)
+            {
+                harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtLeastOnce, lifetime, default, out _);
+            }
+            else
+            {
+                _ = harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce, lifetime, default);
+            }
+        });
+        byte[] writtenAfterTheThrow = harness.Link.TakeWritten();
+        _ = harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+
+        // Assert
+        exception.ShouldBeOfType<ArgumentOutOfRangeException>().ParamName.ShouldBe("expiresIn");
+        writtenAfterTheThrow.ShouldBeEmpty();
+        harness.NextPacket().ShouldBe(ClientPackets.PublishQoS1);
+    }
+
+    /// <summary>
+    /// Proves that properties MQTT cannot carry throw an <see cref="ArgumentException"/> naming them, before anything
+    /// is written, rented or any packet identifier is used: the next QoS 1 publish still gets identifier 1.
+    /// </summary>
+    /// <param name="fault">
+    /// The fault, numbered for <see cref="PublishWithFault"/>.
+    /// </param>
+    /// <param name="tryPublish">
+    /// Whether to publish with <c>TryPublish</c> rather than <c>PublishAsync</c>.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    [InlineData(4, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    [InlineData(4, true)]
+    public async Task PublishAsync_PropertiesCannotBeSent_ThrowsAndWritesNothing(int fault, bool tryPublish)
+    {
+        // Arrange
+        CountingPool pool = new();
+        ClientHarness harness = await ConnectAsync(pool: pool);
+
+        // Act
+        Exception? exception = Record.Exception(() => PublishWithFault(harness.Client, fault, tryPublish));
+        byte[] writtenAfterTheThrow = harness.Link.TakeWritten();
+        _ = harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+
+        // Assert
+        exception.ShouldBeAssignableTo<ArgumentException>()!.ParamName.ShouldBe("properties");
+        writtenAfterTheThrow.ShouldBeEmpty();
+        harness.NextPacket().ShouldBe(ClientPackets.PublishQoS1);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the properties count in the server's Maximum Packet Size: with a user property, a publish one
+    /// byte over it fails with <see cref="MqttRequestStatus.PacketTooLarge"/> and sends nothing, while one of
+    /// exactly that size goes out, through <c>PublishAsync</c> and <c>TryPublish</c> alike.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task PublishAsync_PropertiesOverMaximumPacketSize_FailsWithPacketTooLarge()
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync(ClientPackets.ConnAckMaximumPacketSize32);
+        MqttWireUserProperty[] userProperty = [new("k", "v")];
+
+        // Act
+        MqttRequestResult tooLarge = await harness.Client.PublishAsync("a/b", new byte[18], MqttQoS.AtMostOnce, null,
+            new MqttPublishProperties { UserProperties = userProperty });
+        bool triedTooLarge = harness.Client.TryPublish("a/b", new byte[18], MqttQoS.AtMostOnce, null,
+            new MqttPublishProperties { UserProperties = userProperty }, out MqttRequestStatus failure);
+        byte[] writtenAfterTooLarge = harness.Link.TakeWritten();
+        MqttRequestResult fits = await harness.Client.PublishAsync("a/b", new byte[17], MqttQoS.AtMostOnce, null,
+            new MqttPublishProperties { UserProperties = userProperty });
+        byte[] fitting = harness.NextPacket();
+
+        // Assert
+        tooLarge.Status.ShouldBe(MqttRequestStatus.PacketTooLarge);
+        triedTooLarge.ShouldBeFalse();
+        failure.ShouldBe(MqttRequestStatus.PacketTooLarge);
+        writtenAfterTooLarge.ShouldBeEmpty();
+        fits.Status.ShouldBe(MqttRequestStatus.Completed);
+        fitting.Length.ShouldBe(32);
+    }
+
+    /// <summary>
+    /// Proves that a publish with no lifetime and default properties writes exactly the bytes of the overload
+    /// without them, at QoS 0, 1 and 2, through <c>PublishAsync</c> and <c>TryPublish</c>.
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(MqttQoS.AtMostOnce)]
+    [InlineData(MqttQoS.AtLeastOnce)]
+    [InlineData(MqttQoS.ExactlyOnce)]
+    public async Task PublishAsync_NoLifetimeAndDefaultProperties_WritesTheBytesOfTheShorterOverload(MqttQoS qos)
+    {
+        // Arrange
+        ClientHarness before = await ConnectAsync();
+        ClientHarness after = await ConnectAsync();
+        ClientHarness triedBefore = await ConnectAsync();
+        ClientHarness triedAfter = await ConnectAsync();
+
+        // Act
+        _ = before.Client.PublishAsync("a/b", s_hi, qos);
+        _ = after.Client.PublishAsync("a/b", s_hi, qos, null, default);
+        triedBefore.Client.TryPublish("a/b", s_hi, qos, out _);
+        triedAfter.Client.TryPublish("a/b", s_hi, qos, null, default, out _);
+
+        // Assert
+        byte[] expected = before.NextPacket();
+        after.NextPacket().ShouldBe(expected);
+        triedBefore.NextPacket().ShouldBe(expected);
+        triedAfter.NextPacket().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that properties longer than the stack scratch are encoded into a buffer rented from the client's pool,
+    /// written whole, and the buffer returned.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task PublishAsync_PropertiesOver256Bytes_WritesThemAndReturnsEveryBuffer()
+    {
+        // Arrange
+        CountingPool pool = new();
+        List<int> rents = [];
+        pool.Renting = rents.Add;
+        ClientHarness harness = await ConnectAsync(pool: pool);
+        string contentType = new('c', 300);
+        rents.Clear();
+
+        // Act
+        await harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce, null,
+            new MqttPublishProperties { ContentType = contentType });
+        byte[] written = harness.NextPacket();
+
+        // Assert
+        // A remaining length of 312 and a property length of 303, each a two-byte Variable Byte Integer.
+        written.Length.ShouldBe(315);
+        written.AsSpan(0, 10).ToArray().ShouldBe(Hex.Parse("30 B8 02 00 03 61 2F 62 AF 02"));
+        written.AsSpan(10, 3).ToArray().ShouldBe(Hex.Parse("03 01 2C"));
+        written.AsSpan(13, 300).ToArray().ShouldAllBe(b => b == (byte)'c');
+        written.AsSpan(313).ToArray().ShouldBe(s_hi);
+        rents.ShouldContain(303);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Publishes "hi" to "a/b" with every property a client sends: Payload Format Indicator 1, Content Type "text",
+    /// Response Topic "r/1", Correlation Data 01 02 and the user property k=v.
+    /// </summary>
+    /// <param name="client">
+    /// The connected client.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS.
+    /// </param>
+    /// <param name="expiresIn">
+    /// The lifetime, or <see langword="null"/> for none.
+    /// </param>
+    /// <param name="tryPublish">
+    /// Whether to publish with <c>TryPublish</c> rather than <c>PublishAsync</c>.
+    /// </param>
+    private static void PublishWithEveryProperty(MqttWireClient client, MqttQoS qos, TimeSpan? expiresIn, bool tryPublish)
+    {
+        MqttPublishProperties properties = new()
+        {
+            PayloadFormat = MqttPayloadFormat.Utf8,
+            ContentType = "text",
+            ResponseTopic = "r/1",
+            CorrelationData = [1, 2],
+            UserProperties = new MqttWireUserProperty[] { new("k", "v") },
+        };
+        if (tryPublish)
+        {
+            client.TryPublish("a/b", s_hi, qos, expiresIn, properties, out _).ShouldBeTrue();
+        }
+        else
+        {
+            _ = client.PublishAsync("a/b", s_hi, qos, expiresIn, properties);
+        }
+    }
+
+    /// <summary>
+    /// Publishes at QoS 1 with properties MQTT cannot carry, which throws.
+    /// </summary>
+    /// <param name="client">
+    /// The connected client.
+    /// </param>
+    /// <param name="fault">
+    /// 0, a Payload Format Indicator of 2; 1, a Content Type with U+0000; 2, a Response Topic with a wildcard; 3,
+    /// Correlation Data over 65,535 bytes; 4, a user property value with an unpaired surrogate.
+    /// </param>
+    /// <param name="tryPublish">
+    /// Whether to publish with <c>TryPublish</c> rather than <c>PublishAsync</c>.
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="fault"/> is not one of the faults.
+    /// </exception>
+    private static void PublishWithFault(MqttWireClient client, int fault, bool tryPublish)
+    {
+        MqttPublishProperties properties = fault switch
+        {
+            0 => new MqttPublishProperties { PayloadFormat = (MqttPayloadFormat)2 },
+            1 => new MqttPublishProperties { ContentType = "a\0b" },
+            2 => new MqttPublishProperties { ResponseTopic = "a/+" },
+            3 => new MqttPublishProperties { CorrelationData = new byte[65_536] },
+            4 => new MqttPublishProperties { UserProperties = new MqttWireUserProperty[] { new("k", "\uDC00") } },
+            _ => throw new ArgumentOutOfRangeException(nameof(fault), fault, "No such fault."),
+        };
+        if (tryPublish)
+        {
+            client.TryPublish("a/b", s_hi, MqttQoS.AtLeastOnce, null, properties, out _);
+        }
+        else
+        {
+            _ = client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce, null, properties);
+        }
+    }
+
+    /// <summary>
     /// Creates a client and connects it with the given CONNACK, taking the CONNECT it wrote.
     /// </summary>
     /// <param name="connAck">

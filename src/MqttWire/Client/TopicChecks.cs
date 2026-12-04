@@ -103,7 +103,7 @@ internal static class TopicChecks
     }
 
     /// <summary>
-    /// Checks a topic name as <see cref="MqttWireClient.PublishAsync"/> does, without sending it. Allocates nothing:
+    /// Checks a topic name as <see cref="MqttWireClient.PublishAsync(string, ReadOnlyMemory{byte}, MqttQoS)"/> does, without sending it. Allocates nothing:
     /// a long topic is encoded into a buffer rented from the pool and returned.
     /// </summary>
     /// <param name="topic">

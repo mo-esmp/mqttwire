@@ -103,7 +103,9 @@ public sealed class ExactTopicHandler : IMqttWireHandler
     /// <summary>
     /// Keeps a message with the retain flag as its topic's retained message, and sends the message to every
     /// connection subscribed to its topic, at the lower of the publish's QoS and the granted QoS; the sender gets it
-    /// too, unless its subscription asked for No Local. The router copies the payload and sends with no lock held; a
+    /// too, unless its subscription asked for No Local. The message keeps its properties, unaltered, and what is left
+    /// of its lifetime, live and retained; one whose lifetime is 0 is sent to nobody. The router copies the payload
+    /// and sends with no lock held; a
     /// recipient that closed meanwhile is skipped, and one that cannot take the message (too large, evicted) is
     /// closed by the server while the others still get it.
     /// </summary>

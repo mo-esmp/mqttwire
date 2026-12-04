@@ -738,7 +738,7 @@ public sealed class ServerAllocationTests
         // What one message's object takes on the heap, measured rather than assumed.
         long beforeOne = GC.GetAllocatedBytesForCurrentThread();
         RetainedMessage one = new(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, lifetime: null,
-            expiresAt: RetainedMessage.Never);
+            expiresAt: RetainedMessage.Never, properties: default);
         long messageBytes = GC.GetAllocatedBytesForCurrentThread() - beforeOne;
 
         // Act
@@ -923,6 +923,194 @@ public sealed class ServerAllocationTests
         // Assert
         AssertNothingAllocated(after - before);
         seconds.ShouldBe(2 * Iterations * 5);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with a lifetime and properties allocates nothing in an optimized build when it is
+    /// written at once: the properties are the host's own bytes, copied behind the lifetime into the rented buffer.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithLifetimeAndProperties_AllocatesNothing()
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MemoryLink link = connection.Link;
+        TimeSpan lifetime = TimeSpan.FromSeconds(60);
+        MqttMessageProperties properties = ServerPackets.EveryProperty;
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, lifetime, properties);
+        }
+
+        link.TakeWritten();
+        byte[] expected = Repeat(
+            [.. Hex.Parse("30 28 00 03 61 2F 62 20 02 00 00 00 3C"), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69],
+            Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, lifetime, properties);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        link.TakeWritten().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with properties that waits behind a held write allocates nothing in an optimized
+    /// build once the queue exists: the properties lie in the waiting slot as the payload does. Each hold of 50
+    /// deliveries is started and released outside the measurement.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithPropertiesBehindAHeldWrite_AllocatesNothingOnceTheQueueExists()
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MemoryLink link = connection.Link;
+        MqttMessageProperties properties = ServerPackets.EveryProperty;
+        byte[] withProperties =
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, ServerPackets.EveryPropertyBytes, "hi"u8);
+        byte[] hold = [.. ClientPackets.PublishQoS0, .. Repeat(withProperties, DeliveriesPerHold)];
+        byte[] expected = Repeat(hold, Iterations / DeliveriesPerHold);
+        SendBehindHeldWrites(connection, server, properties);
+        link.TakeWritten();
+
+        // Act
+        long allocated = SendBehindHeldWrites(connection, server, properties);
+
+        // Assert
+        AssertNothingAllocated(allocated);
+        link.TakeWritten().ShouldBe(expected);
+        server.GetCounts().WaitingDeliveries.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that receiving a PUBLISH with every property a host can read, and reading each in the host's
+    /// <c>OnPublish</c>, allocates nothing in an optimized build: every reader is a view of the packet's bytes.
+    /// </summary>
+    [Fact]
+    public void Receive_PublishReadingEveryProperty_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        long read = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            read += (int)publish.PayloadFormat + publish.ContentType.Length + publish.ResponseTopic.Length
+                + publish.CorrelationData.Length + (long)(publish.MessageExpiryInterval?.TotalSeconds ?? 0);
+            foreach (MqttUtf8UserProperty property in publish.UserProperties)
+            {
+                read += property.Name.Length + property.Value.Length;
+            }
+
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        byte[] packet = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0,
+            [0x02, 0x00, 0x00, 0x00, 0x05, .. ServerPackets.EveryPropertyBytes], "hi"u8);
+        DeliverEach(link, packet);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, packet);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert: 1, 4, 3, 2, 5 and 1 + 1 for each publish.
+        AssertNothingAllocated(after - before);
+        read.ShouldBe(2 * Iterations * (1 + 4 + 3 + 2 + 5 + 2));
+    }
+
+    /// <summary>
+    /// Proves that <see cref="MqttTopicRouter.PublishFrom"/> of a client's publish with properties allocates, in an
+    /// optimized build, the one copy of the payload and the one copy of the properties that its two subscribers
+    /// share, and no more.
+    /// </summary>
+    [Fact]
+    public void RouterPublishFrom_ClientMessageWithProperties_AllocatesOnlyThePayloadAndPropertiesCopies()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        TestConnection second = harness.Connect("c2");
+        TestConnection third = harness.Connect("c3");
+        router.Subscribe(server, "a/b", new MqttSubscribeOptions(MqttQoS.AtMostOnce, noLocal: true)).ShouldBeTrue();
+        router.Subscribe(second.Connection.ShouldNotBeNull(), "a/b", new MqttSubscribeOptions(MqttQoS.AtMostOnce))
+            .ShouldBeTrue();
+        router.Subscribe(third.Connection.ShouldNotBeNull(), "a/b", new MqttSubscribeOptions(MqttQoS.AtMostOnce))
+            .ShouldBeTrue();
+        int taken = 0;
+        harness.Handler.Publish = (publisher, in publish) =>
+        {
+            taken += router.PublishFrom(publisher, publish);
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        byte[] packet =
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, ServerPackets.EveryPropertyBytes, "hi"u8);
+        DeliverEach(link, packet);
+        second.Link.TakeWritten();
+        third.Link.TakeWritten();
+        byte[] expected = Repeat(packet, Iterations);
+
+        // What the copy of the 27 bytes of the properties takes on the heap, measured rather than assumed.
+        long beforeOne = GC.GetAllocatedBytesForCurrentThread();
+        byte[] one = new byte[ServerPackets.EveryPropertyBytes.Length];
+        long propertiesCopyBytes = GC.GetAllocatedBytesForCurrentThread() - beforeOne;
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, packet);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        if (s_serverIsOptimized)
+        {
+            (after - before).ShouldBe(Iterations * (PayloadCopyBytes + propertiesCopyBytes));
+        }
+
+        one.Length.ShouldBe(27);
+        taken.ShouldBe(2 * 2 * Iterations);
+        link.TakeWritten().ShouldBeEmpty();
+        second.Link.TakeWritten().ShouldBe(expected);
+        third.Link.TakeWritten().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that a retained publish with properties that repeats what the router keeps, the same properties
+    /// included, allocates nothing in an optimized build and changes nothing.
+    /// </summary>
+    [Fact]
+    public void RouterRetain_PublishWithPropertiesThatRepeatsWhatIsKept_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        int unchanged = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            unchanged += router.Retain(publish) == MqttRetainResult.Unchanged ? 1 : 0;
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        byte[] retained = Retained(
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, ServerPackets.EveryPropertyBytes, "hi"u8));
+        DeliverEach(link, retained);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, retained);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert: every publish but the first, which stored the message, found it unchanged.
+        AssertNothingAllocated(after - before);
+        unchanged.ShouldBe((2 * Iterations) - 1);
+        router.RetainedCount.ShouldBe(1);
+        router.RetainedBytes.ShouldBe(3 + 2 + 27);
     }
 
     /// <summary>
@@ -1231,10 +1419,14 @@ public sealed class ServerAllocationTests
     /// <param name="server">
     /// The server's side of it.
     /// </param>
+    /// <param name="properties">
+    /// The properties the measured sends carry; the default value for none.
+    /// </param>
     /// <returns>
     /// The bytes the measured sends allocated, together.
     /// </returns>
-    private static long SendBehindHeldWrites(TestConnection connection, MqttWireConnection server)
+    private static long SendBehindHeldWrites(TestConnection connection, MqttWireConnection server,
+        MqttMessageProperties properties = default)
     {
         long allocated = 0;
         for (int hold = 0; hold < Iterations / DeliveriesPerHold; hold++)
@@ -1244,7 +1436,8 @@ public sealed class ServerAllocationTests
             long before = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < DeliveriesPerHold; i++)
             {
-                server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+                server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+                    properties);
             }
 
             allocated += GC.GetAllocatedBytesForCurrentThread() - before;

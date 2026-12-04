@@ -124,21 +124,26 @@ public sealed partial class MqttTopicRouter
     /// A message that carries a Message Expiry Interval (<see cref="MqttPublish.MessageExpiryInterval"/>) is kept
     /// until that time has passed, counted from this call. After that no subscriber is sent it. It is taken out of
     /// the store, and out of the limits, when it is next looked at: by a subscribe or a retained publish for its
-    /// topic, or by a call that would otherwise be <see cref="MqttRetainResult.Full"/>. The lifetime that is left is
-    /// not sent on to a subscriber, as no property of a PUBLISH is.
+    /// topic, or by a call that would otherwise be <see cref="MqttRetainResult.Full"/>. A subscriber is sent what is
+    /// left of the lifetime as the message's Message Expiry Interval.
+    /// </para>
+    /// <para>
+    /// The message keeps its other properties, unaltered, and a later subscriber is sent them with it. They count
+    /// against <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/> with the topic and the payload.
     /// </para>
     /// </remarks>
     /// <param name="publish">
-    /// The message. Its payload is copied when it is kept; the topic is copied once, for the first message of a
-    /// topic.
+    /// The message. Its payload and its properties are copied when it is kept; the topic is copied once, for the
+    /// first message of a topic.
     /// </param>
     /// <returns>
     /// <see cref="MqttRetainResult.NotRetained"/> for a publish without the retain flag, so that a host may call
     /// this for every publish, and for a topic the router adds no subscription for (one over 65,526 bytes, or one
     /// that begins with <c>$share/</c>). <see cref="MqttRetainResult.Stored"/> when the message is now the topic's
     /// retained message. <see cref="MqttRetainResult.Cleared"/> when an empty payload, or a lifetime of zero, removed
-    /// the topic's message. <see cref="MqttRetainResult.Unchanged"/> when the store is as it was: the payload and
-    /// the QoS are those of the message that is kept and neither has a lifetime, or there was no message to remove.
+    /// the topic's message. <see cref="MqttRetainResult.Unchanged"/> when the store is as it was: the payload, the
+    /// QoS and the properties are those of the message that is kept and neither has a lifetime, or there was no
+    /// message to remove.
     /// <see cref="MqttRetainResult.Full"/> when the message would take the store past a limit: nothing changed, and
     /// the message that was kept for the topic stays. It never throws for a publish, which comes from a client.
     /// </returns>
@@ -152,12 +157,12 @@ public sealed partial class MqttTopicRouter
     /// <remarks>
     /// <para>
     /// Such a host hands <paramref name="stored"/> to its own writer for <see cref="MqttRetainResult.Stored"/>, which
-    /// writes the topic (<see cref="MqttTopic.Utf8"/>), the payload, the QoS and, for a message with a lifetime, the
-    /// time it ends; for <see cref="MqttRetainResult.Cleared"/> it hands over the topic, to be deleted. The other
-    /// results are nothing to write. The writer does its work off the read path, since
+    /// writes the topic (<see cref="MqttTopic.Utf8"/>), the payload, the QoS, the properties and, for a message with
+    /// a lifetime, the time it ends; for <see cref="MqttRetainResult.Cleared"/> it hands over the topic, to be
+    /// deleted. The other results are nothing to write. The writer does its work off the read path, since
     /// <see cref="IMqttWireHandler.OnPublish"/> must return quickly: the router neither waits for that write nor
     /// knows of it. At start, before it takes connections, the host gives each record to
-    /// <see cref="Retain(MqttTopic, ReadOnlySpan{byte}, MqttQoS, TimeSpan?)"/>.
+    /// <see cref="Retain(MqttTopic, ReadOnlySpan{byte}, MqttQoS, TimeSpan?, MqttMessageProperties)"/>.
     /// </para>
     /// <para>
     /// Two clients that retain on one topic at the same moment can reach the host's writer in the other order than
@@ -183,7 +188,7 @@ public sealed partial class MqttTopicRouter
         stored = default;
         return publish.Retain
             ? Keep(publish.Topic, topic: default, publish.Payload, publish.QoS, publish.MessageExpiryInterval,
-                out stored)
+                publish.Properties, ownProperties: default, out stored)
             : MqttRetainResult.NotRetained;
     }
 
@@ -208,6 +213,11 @@ public sealed partial class MqttTopicRouter
     /// does not expire. Zero or less is a message that has expired already: the topic's message is removed, as by an
     /// empty payload.
     /// </param>
+    /// <param name="properties">
+    /// The properties a subscriber is sent with the message, such as those
+    /// <see cref="MqttRetainedMessage.Properties"/> handed out and the host made again with
+    /// <see cref="MqttMessageProperties.Create"/>; kept as they are, not copied. The default value keeps none.
+    /// </param>
     /// <returns>
     /// As <see cref="Retain(in MqttPublish)"/>, without the case of the retain flag:
     /// <see cref="MqttRetainResult.Stored"/>, <see cref="MqttRetainResult.Unchanged"/>,
@@ -220,7 +230,7 @@ public sealed partial class MqttTopicRouter
     /// 2 (the caller's bug); nothing changes.
     /// </exception>
     public MqttRetainResult Retain(MqttTopic topic, ReadOnlySpan<byte> payload, MqttQoS qos,
-        TimeSpan? expiresIn = null)
+        TimeSpan? expiresIn = null, MqttMessageProperties properties = default)
     {
         if (topic.IsDefault)
         {
@@ -232,7 +242,8 @@ public sealed partial class MqttTopicRouter
             throw new ArgumentException("The QoS is not 0, 1 or 2.", nameof(qos));
         }
 
-        return Keep(topic.Utf8, topic, payload, qos, expiresIn, out _);
+        return Keep(topic.Utf8, topic, payload, qos, expiresIn, PropertyBlock.FromValidated(properties.Span),
+            properties, out _);
     }
 
     /// <summary>
@@ -323,14 +334,14 @@ public sealed partial class MqttTopicRouter
         MqttQoS qos = message.QoS < granted ? message.QoS : granted;
         if (message.ExpiresAt == RetainedMessage.Never)
         {
-            connection.TrySend(message.Topic, message.Payload, qos, retain: true);
+            connection.TrySend(message.Topic, message.Payload, qos, retain: true, expiresIn: null, message.Properties);
             return;
         }
 
         // What is left on the router's clock; the connection counts it on from here on the server's. A message
         // whose time passed since the caller looked is not sent: the connection answers "expired" for it.
         TimeSpan left = _time.GetElapsedTime(_time.GetTimestamp(), message.ExpiresAt);
-        connection.TrySend(message.Topic, message.Payload, qos, retain: true, left);
+        connection.TrySend(message.Topic, message.Payload, qos, retain: true, left, message.Properties);
     }
 
     /// <summary>
@@ -382,6 +393,14 @@ public sealed partial class MqttTopicRouter
     /// <param name="lifetime">
     /// The lifetime of the message, or <see langword="null"/> for one that does not expire.
     /// </param>
+    /// <param name="properties">
+    /// The properties of the message as a block: those of a publish, which are valid only during the call, or a
+    /// block over <paramref name="ownProperties"/>.
+    /// </param>
+    /// <param name="ownProperties">
+    /// The host's properties, kept as they are; or the default value, for the properties of a publish, which are
+    /// copied when the message is kept.
+    /// </param>
     /// <param name="stored">
     /// What <see cref="Retain(in MqttPublish, out MqttRetainedMessage)"/> hands out.
     /// </param>
@@ -390,7 +409,8 @@ public sealed partial class MqttTopicRouter
     /// subscription for.
     /// </returns>
     private MqttRetainResult Keep(ReadOnlySpan<byte> utf8Topic, MqttTopic topic, ReadOnlySpan<byte> payload,
-        MqttQoS qos, TimeSpan? lifetime, out MqttRetainedMessage stored)
+        MqttQoS qos, TimeSpan? lifetime, PropertyBlock properties, MqttMessageProperties ownProperties,
+        out MqttRetainedMessage stored)
     {
         stored = default;
         if (utf8Topic.Length > ServerLimits.MaxTopicBytes || Topics.IsShared(utf8Topic))
@@ -416,15 +436,16 @@ public sealed partial class MqttTopicRouter
         if (lifetime is null
             && kept is { Lifetime: null }
             && kept.QoS == qos
-            && payload.SequenceEqual(kept.Payload))
+            && payload.SequenceEqual(kept.Payload)
+            && properties.ForwardedEquals(kept.Properties.Span))
         {
             stored = new MqttRetainedMessage(kept);
             return MqttRetainResult.Unchanged;
         }
 
-        // A first look with no lock, before the copy is made: a store that stays full costs the publishes it
+        // A first look with no lock, before the copies are made: a store that stays full costs the publishes it
         // refuses no allocation. The answer that counts is the one under the lock, below.
-        long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length);
+        long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length, properties.ForwardedLength);
         long keptCharge = kept?.Charge ?? 0;
         if (RetainedCount + (kept is null ? 1 : 0) > _maxRetainedMessages
             || RetainedBytes - keptCharge + charge > _maxRetainedBytes)
@@ -438,8 +459,13 @@ public sealed partial class MqttTopicRouter
             }
         }
 
-        // Outside the lock: the copy takes as long as the payload is large.
-        return Put(utf8Topic, topic, payload.ToArray(), qos, lifetime, out stored);
+        // Outside the lock: the copies take as long as the payload and the properties are large.
+        if (ownProperties.IsEmpty)
+        {
+            ownProperties = MqttMessageProperties.CopyFrom(properties);
+        }
+
+        return Put(utf8Topic, topic, payload.ToArray(), qos, lifetime, ownProperties, out stored);
     }
 
     /// <summary>
@@ -460,6 +486,9 @@ public sealed partial class MqttTopicRouter
     /// <param name="lifetime">
     /// The lifetime of the message, which starts now; or <see langword="null"/> for one that does not expire.
     /// </param>
+    /// <param name="properties">
+    /// The properties, which the store keeps: the router's own copy, or the host's value.
+    /// </param>
     /// <param name="stored">
     /// The message as it is kept; the default value when it was not.
     /// </param>
@@ -468,10 +497,10 @@ public sealed partial class MqttTopicRouter
     /// room since the caller looked; nothing changed then.
     /// </returns>
     private MqttRetainResult Put(ReadOnlySpan<byte> utf8Topic, MqttTopic topic, byte[] payload, MqttQoS qos,
-        TimeSpan? lifetime, out MqttRetainedMessage stored)
+        TimeSpan? lifetime, MqttMessageProperties properties, out MqttRetainedMessage stored)
     {
         stored = default;
-        long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length);
+        long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length, properties.Length);
         lock (_retainGate)
         {
             if (!MakeRoomLocked(utf8Topic, charge, out RetainedMessage? replaced))
@@ -482,7 +511,7 @@ public sealed partial class MqttTopicRouter
             // A message that replaces another keeps its topic, which is the key of the table.
             MqttTopic key = replaced?.Topic ?? (topic.IsDefault ? MqttTopic.CopyValidated(utf8Topic) : topic);
             long expiresAt = lifetime is { } span ? GetEndOf(span) : RetainedMessage.Never;
-            RetainedMessage message = new(key, payload, qos, lifetime, expiresAt);
+            RetainedMessage message = new(key, payload, qos, lifetime, expiresAt, properties);
 
             // The key is the topic's own array. It is not null: the topic was made from bytes, or is a value the
             // caller was refused the default of.

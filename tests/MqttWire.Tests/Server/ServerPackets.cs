@@ -1,4 +1,5 @@
 ﻿using System.Text;
+using MqttWire.Server;
 using MqttWire.Tests.Codec;
 
 namespace MqttWire.Tests.Server;
@@ -9,6 +10,27 @@ namespace MqttWire.Tests.Server;
 /// </summary>
 internal static class ServerPackets
 {
+    /// <summary>
+    /// The 27 bytes, without their length, of the properties <see cref="EveryProperty"/> holds, written by hand from
+    /// MQTT 5, 3.3.2.3: Payload Format Indicator 1, Content Type "text", Response Topic "r/1", Correlation Data
+    /// 01 02 and the user property k=v.
+    /// </summary>
+    public static readonly byte[] EveryPropertyBytes =
+        Hex.Parse("01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 26 00 01 6B 00 01 76");
+
+    /// <summary>
+    /// Properties that hold each property a host can send on: those whose bytes are <see cref="EveryPropertyBytes"/>.
+    /// The value never changes, so the tests share it.
+    /// </summary>
+    public static readonly MqttMessageProperties EveryProperty = MqttMessageProperties.Create(new MqttPublishProperties
+    {
+        PayloadFormat = MqttPayloadFormat.Utf8,
+        ContentType = "text",
+        ResponseTopic = "r/1",
+        CorrelationData = [1, 2],
+        UserProperties = new MqttWireUserProperty[] { new("k", "v") },
+    });
+
     /// <summary>
     /// CONNECT with client id "c1", keep-alive 30 and no properties.
     /// </summary>

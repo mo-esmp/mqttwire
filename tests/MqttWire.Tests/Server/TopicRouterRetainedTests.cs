@@ -782,23 +782,23 @@ public sealed class TopicRouterRetainedTests
     }
 
     /// <summary>
-    /// Proves that what a retained message counts with against the bytes limit is added in 64 bits: a topic and a
-    /// payload whose lengths together pass what an <see cref="int"/> holds give a number above every limit, not a
-    /// negative one that would pass for room and take the store's count down.
+    /// Proves that what a retained message counts with against the bytes limit is added in 64 bits: a topic, a
+    /// payload and properties whose lengths together pass what an <see cref="int"/> holds give a number above every
+    /// limit, not a negative one that would pass for room and take the store's count down.
     /// </summary>
     [Fact]
-    public void Charge_TopicAndPayloadPastWhatAnIntHolds_IsAddedIn64Bits()
+    public void Charge_TopicPayloadAndPropertiesPastWhatAnIntHolds_IsAddedIn64Bits()
     {
         // Arrange
         const int topicBytes = 65_526;
 
         // Act
-        long charge = RetainedMessage.GetCharge(topicBytes, int.MaxValue);
-        long small = RetainedMessage.GetCharge(3, 2);
+        long charge = RetainedMessage.GetCharge(topicBytes, int.MaxValue, int.MaxValue);
+        long small = RetainedMessage.GetCharge(3, 2, 4);
 
         // Assert
-        charge.ShouldBe(2_147_549_173L);
-        small.ShouldBe(5L);
+        charge.ShouldBe(4_295_032_820L);
+        small.ShouldBe(9L);
     }
 
     /// <summary>
@@ -926,6 +926,146 @@ public sealed class TopicRouterRetainedTests
         // Assert
         loaded.ShouldBe(MqttRetainResult.Stored);
         link.TakeWritten().ShouldBe(Flagged(ServerPackets.Delivery(MqttQoS.AtLeastOnce, packetIdentifier: 1, s_hi)));
+    }
+
+    /// <summary>
+    /// Proves that a retained message keeps the properties of its publish, but for its Topic Alias: a later
+    /// subscriber is written them after the buffer the publish was read from is overwritten, they count in
+    /// <see cref="MqttTopicRouter.RetainedBytes"/>, and <see cref="MqttRetainedMessage.Properties"/> reads them back.
+    /// </summary>
+    [Fact]
+    public void Retain_PublishWithProperties_IsSentToALaterSubscriberWithThem()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+        byte[] packet = Flagged(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
+            [0x23, 0x00, 0x01, .. ServerPackets.EveryPropertyBytes], "hi"u8));
+
+        // Act
+        MqttRetainResult result = router.Retain(Decode(packet), out MqttRetainedMessage stored);
+        Array.Fill(packet, (byte)0xEE);
+        router.Subscribe(connection, Topic, MqttQoS.AtMostOnce);
+
+        // Assert
+        result.ShouldBe(MqttRetainResult.Stored);
+        router.RetainedBytes.ShouldBe(3 + 2 + 27);
+        link.TakeWritten().ShouldBe(
+            [.. Hex.Parse("31 23 00 03 61 2F 62 1B"), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69]);
+        MqttMessageProperties properties = stored.Properties;
+        properties.Span.ToArray().ShouldBe(ServerPackets.EveryPropertyBytes);
+        properties.PayloadFormat.ShouldBe(MqttPayloadFormat.Utf8);
+        properties.GetContentType().ShouldBe("text");
+        properties.GetResponseTopic().ShouldBe("r/1");
+        properties.CorrelationData.ToArray().ShouldBe(new byte[] { 0x01, 0x02 });
+    }
+
+    /// <summary>
+    /// Proves that the properties take part in telling whether a retained publish changes the message that is kept:
+    /// the same properties, also with a Topic Alias, which is not kept, are <see cref="MqttRetainResult.Unchanged"/>,
+    /// and other properties, or none, are <see cref="MqttRetainResult.Stored"/> with the payload and QoS unchanged.
+    /// </summary>
+    [Fact]
+    public void Retain_SamePayloadWithSameOrOtherProperties_IsUnchangedOrStored()
+    {
+        // Arrange
+        MqttTopicRouter router = new();
+        router.Retain(WithProperties(ServerPackets.EveryPropertyBytes), out MqttRetainedMessage first);
+
+        // Act
+        MqttRetainResult same = router.Retain(WithProperties(ServerPackets.EveryPropertyBytes),
+            out MqttRetainedMessage kept);
+        MqttRetainResult sameWithAlias = router.Retain(
+            WithProperties([0x23, 0x00, 0x01, .. ServerPackets.EveryPropertyBytes]));
+        MqttRetainResult other = router.Retain(
+            WithProperties([.. ServerPackets.EveryPropertyBytes, 0x26, 0x00, 0x01, 0x6B, 0x00, 0x01, 0x77]),
+            out MqttRetainedMessage replaced);
+        long bytesWithOther = router.RetainedBytes;
+        MqttRetainResult none = router.Retain(Retained(s_hi), out MqttRetainedMessage withNone);
+
+        // Assert
+        same.ShouldBe(MqttRetainResult.Unchanged);
+        kept.Payload.Equals(first.Payload).ShouldBeTrue("the copy that was kept is still the one that is kept");
+        sameWithAlias.ShouldBe(MqttRetainResult.Unchanged);
+        other.ShouldBe(MqttRetainResult.Stored);
+        replaced.Properties.Length.ShouldBe(27 + 7);
+        bytesWithOther.ShouldBe(3 + 2 + 27 + 7);
+        none.ShouldBe(MqttRetainResult.Stored);
+        withNone.Properties.IsEmpty.ShouldBeTrue();
+        router.RetainedBytes.ShouldBe(3 + 2);
+        router.RetainedCount.ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that the properties of a retained message count against
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/>: with room for the topic, the payload and 27 bytes of
+    /// properties, those 27 are stored, 34 are <see cref="MqttRetainResult.Full"/> and leave the kept message as it
+    /// was, from the client and from the host alike.
+    /// </summary>
+    [Fact]
+    public void Retain_PropertiesPastTheBytesLimit_AreFullAndKeepTheMessageThatWasThere()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { MaxRetainedBytes = 3 + 2 + 27 });
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+        byte[] tooMany = [.. ServerPackets.EveryPropertyBytes, 0x26, 0x00, 0x01, 0x6B, 0x00, 0x01, 0x77];
+        MqttMessageProperties tooManyOfTheHost = MqttMessageProperties.CopyFrom(WithProperties(tooMany));
+
+        // Act
+        MqttRetainResult fits = router.Retain(WithProperties(ServerPackets.EveryPropertyBytes));
+        MqttRetainResult full = router.Retain(WithProperties(tooMany));
+        MqttRetainResult fullOfTheHost = router.Retain(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce,
+            expiresIn: null, tooManyOfTheHost);
+        router.Subscribe(connection, Topic, MqttQoS.AtMostOnce);
+
+        // Assert
+        fits.ShouldBe(MqttRetainResult.Stored);
+        full.ShouldBe(MqttRetainResult.Full);
+        fullOfTheHost.ShouldBe(MqttRetainResult.Full);
+        router.RetainedBytes.ShouldBe(3 + 2 + 27);
+        link.TakeWritten().ShouldBe(
+            [.. Hex.Parse("31 23 00 03 61 2F 62 1B"), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69]);
+    }
+
+    /// <summary>
+    /// Proves the round trip a host's storage makes with properties: a QoS 1 message with a lifetime and properties
+    /// that one router kept and handed out is given to a second router through
+    /// <see cref="MqttTopicRouter.Retain(MqttTopic, ReadOnlySpan{byte}, MqttQoS, TimeSpan?, MqttMessageProperties)"/>,
+    /// after the buffer it was read from has been overwritten, and a subscriber of each router is written the same
+    /// bytes.
+    /// </summary>
+    [Fact]
+    public void Retain_StoredMessageWithPropertiesGivenToAnotherRouter_IsWrittenTheSame()
+    {
+        // Arrange: the routers' clock and the server's are the harness's one clock, so that no time passes.
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter first = new(new MqttTopicRouterOptions(), harness.Time);
+        MqttTopicRouter second = new(new MqttTopicRouterOptions(), harness.Time);
+        (TestConnection firstLink, MqttWireConnection firstConnection) = Open(harness, "c1");
+        (TestConnection secondLink, MqttWireConnection secondConnection) = Open(harness, "c2");
+        byte[] packet = Flagged(ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, packetIdentifier: 7,
+            [0x02, 0x00, 0x00, 0x00, 0x3C, .. ServerPackets.EveryPropertyBytes], "hi"u8));
+        first.Retain(Decode(packet), out MqttRetainedMessage stored);
+        Array.Fill(packet, (byte)0xEE);
+
+        // Act
+        MqttRetainResult loaded = second.Retain(MqttTopic.Create(stored.Topic.Utf8), stored.Payload.Span, stored.QoS,
+            stored.MessageExpiryInterval, stored.Properties);
+        first.Subscribe(firstConnection, Topic, new MqttSubscribeOptions(MqttQoS.ExactlyOnce));
+        second.Subscribe(secondConnection, Topic, new MqttSubscribeOptions(MqttQoS.ExactlyOnce));
+
+        // Assert
+        byte[] expected =
+        [
+            .. Hex.Parse("33 2A 00 03 61 2F 62 00 01 20 02 00 00 00 3C"), .. ServerPackets.EveryPropertyBytes,
+            0x68, 0x69,
+        ];
+        loaded.ShouldBe(MqttRetainResult.Stored);
+        firstLink.TakeWritten().ShouldBe(expected);
+        secondLink.TakeWritten().ShouldBe(expected);
+        second.RetainedBytes.ShouldBe(first.RetainedBytes);
     }
 
     /// <summary>
@@ -1406,6 +1546,20 @@ public sealed class TopicRouterRetainedTests
     private static MqttPublish Expiring(byte seconds, ReadOnlySpan<byte> payload) =>
         Decode(Flagged(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
             properties: [0x02, 0x00, 0x00, 0x00, seconds], payload)));
+
+    /// <summary>
+    /// Builds a retained publish to <see cref="Topic"/> of "hi" at QoS 0 with the given properties, as the server
+    /// hands it to a host: decoded from the packet's bytes.
+    /// </summary>
+    /// <param name="properties">
+    /// The properties' bytes, without their length.
+    /// </param>
+    /// <returns>
+    /// The message, a view of a packet built for it.
+    /// </returns>
+    private static MqttPublish WithProperties(ReadOnlySpan<byte> properties) =>
+        Decode(Flagged(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0, properties,
+            "hi"u8)));
 
     /// <summary>
     /// Decodes a PUBLISH a client sent into the message a host is handed.

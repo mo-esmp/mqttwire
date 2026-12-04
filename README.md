@@ -139,6 +139,8 @@ public sealed class EchoHandler : IMqttWireHandler
   `TrySend(topic, payload, qos, retain)` writes the PUBLISH with the retain flag you give; without
   it the flag is 0. `TrySend(topic, payload, qos, retain, expiresIn)` gives the message a lifetime:
   it is written with what is left of it, and dropped should it still wait when it ends.
+  `TrySend(topic, payload, qos, retain, expiresIn, properties)` writes properties too
+  ([below](#properties-a-request-and-its-answer)).
 - `MqttWireServer` (from dependency injection; your handler may take it in its constructor)
   finds a connection by client id with `TryGetConnection` and counts the connections with
   `ConnectionCount`. Both include a
@@ -173,7 +175,7 @@ come before the endpoint.
 | `MaxQoS` | `ExactlyOnce` | The highest QoS accepted from clients and used towards them: `AtLeastOnce` or `ExactlyOnce`. |
 | `MaxPublishPayloadBytes` | 65,536 | The largest payload a client may publish, from 1 to 16,777,216. |
 | `MaxOutgoingMessages` | 1,000 | How many messages may wait for one client. A client that falls further behind is disconnected. |
-| `MaxOutgoingBytes` | 1,048,576 | How many bytes may wait for one client, at least 65,536: the topic and the payload of every message taken and not yet written, and the acknowledgements that wait. A client that falls further behind is disconnected. |
+| `MaxOutgoingBytes` | 1,048,576 | How many bytes may wait for one client, at least 65,536: the topic, the properties and the payload of every message taken and not yet written, and the acknowledgements that wait. A client that falls further behind is disconnected. |
 
 An invalid option throws `OptionsValidationException` when the server is first resolved (in a
 `WebApplication`, at `MapMqttWire`), or at the latest when the host starts, which then does not
@@ -233,7 +235,10 @@ public sealed class ChatHandler : IMqttWireHandler
   the retain flag of the publish, and the others 0. It returns how many connections took the
   message. `Publish(publish, except: connection)` is for a rule of your own: it leaves that
   connection out whatever it asked for. `Publish(MqttTopic, ReadOnlyMemory<byte>, MqttQoS)`
-  sends a message of your own, and copies nothing.
+  sends a message of your own, and copies nothing; the overload with `expiresIn` and
+  `MqttMessageProperties` sends it with a lifetime and properties. A publish is sent on with its
+  properties, unaltered, and with what is left of its lifetime; one whose Message Expiry
+  Interval is 0 has expired, and goes to nobody.
 - **Finding the subscribers takes no lock and makes no string.** A publish finds them by the
   topic's bytes, so publishes never wait for each other at the table, and a subscriber that
   cannot take a message is closed by `TrySend` without stopping the others. `Subscribe`,
@@ -287,8 +292,8 @@ gets it at once. One more call in `OnPublish`, before the publish is sent on:
   reach the client before the SUBACK, which MQTT allows. A message stored just as a connection
   subscribes can reach it twice: once from the store, with the flag 1, and once as the publish.
 - **There are limits, and a full store drops nothing.** `new MqttTopicRouter(new MqttTopicRouterOptions { ... })`
-  sets `MaxRetainedMessages` (10,000 by default) and `MaxRetainedBytes` (16 MiB, the topic and
-  the payload of each). A message that would pass one is `Full`, and what was kept stays. Refuse
+  sets `MaxRetainedMessages` (10,000 by default) and `MaxRetainedBytes` (16 MiB, the topic,
+  the payload and the properties of each). A message that would pass one is `Full`, and what was kept stays. Refuse
   that publish and do not send it on, as above: otherwise the subscribers of that moment hold one
   message and the next subscriber is sent another.
 - **A message is kept no longer than its Message Expiry Interval,** which a handler can also
@@ -298,8 +303,9 @@ gets it at once. One more call in `OnPublish`, before the publish is sent on:
   `Retain(publish, out MqttRetainedMessage stored)` and hand `stored` to a writer of your own
   for `Stored`, and its topic for `Cleared`: its topic and its payload are the router's own
   copies and stay valid after `OnPublish` returns. At start, give each record back with
-  `Retain(MqttTopic, ReadOnlySpan<byte>, MqttQoS, TimeSpan? expiresIn)`, which copies the
-  payload.
+  `Retain(MqttTopic, ReadOnlySpan<byte>, MqttQoS, TimeSpan? expiresIn, MqttMessageProperties properties)`,
+  which copies the payload. A retained message keeps the properties of its publish, and a
+  subscriber is sent them; `stored.Properties` hands them to your writer.
 - **A host without the router** has what it needs to keep its own: the options in `OnSubscribe`,
   `publish.Retain` and `publish.MessageExpiryInterval` in `OnPublish`, and the retain flag on
   `TrySend`.
@@ -307,6 +313,43 @@ gets it at once. One more call in `OnPublish`, before the publish is sent on:
   ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-retained-messages.md)).
   MqttWire's own client does not set the retain flag or the subscription options yet; other
   MQTT 5 clients do.
+
+### Properties: a request and its answer
+
+A publish carries properties beside its payload: the Payload Format Indicator, Content Type,
+Response Topic, Correlation Data and user properties. `MqttPublish` reads them, without
+allocating but for the strings you ask for, and the router sends them on unaltered. A host that
+answers a request itself reads where to answer and what ties the answer to the request:
+
+```csharp
+public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
+{
+    string? responseTopic = publish.GetResponseTopic();
+    if (responseTopic is not null)
+    {
+        // Kept and sent by value: the correlation data and the user properties are copied into one array.
+        MqttMessageProperties answerProperties = MqttMessageProperties.Create(new MqttPublishProperties
+        {
+            CorrelationData = publish.CorrelationData,
+            ContentType = "application/json",
+        });
+        connection.TrySend(MqttTopic.Create(responseTopic), Answer(publish.Payload), MqttQoS.AtLeastOnce,
+            retain: false, expiresIn: null, answerProperties);
+    }
+
+    return MqttPublishResult.Accepted;
+}
+```
+
+- `MqttMessageProperties` is what a host keeps and sends: one array of the encoded properties,
+  shared by every connection it is handed to. `CopyFrom(publish)` copies those of a publish,
+  leaving out the Message Expiry Interval, which `TrySend` takes as `expiresIn`; `Create` builds
+  them from values. It reads them back as `MqttPublish` does.
+- `publish.UserProperties` enumerates the user properties in order, as UTF-8 bytes
+  (`property.Name`, `property.Value`), with `GetName()` and `GetValue()` for strings.
+- The properties count against `MaxOutgoingBytes` with the topic and the payload, and in the
+  packet's size; a message they make too large is `TooLarge`.
+- A host that keeps none pays nothing: a message without properties is written as before.
 
 ### Sample: a group chat
 
@@ -375,6 +418,21 @@ if (!client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out MqttReque
 }
 ```
 
+Both take a lifetime and properties. A request, with where to answer and what ties the answer to
+it, and its answer read in `OnMessage`:
+
+```csharp
+MqttRequestResult asked = await client.PublishAsync("some/request", payload, MqttQoS.AtLeastOnce,
+    expiresIn: TimeSpan.FromSeconds(30),
+    new MqttPublishProperties { ResponseTopic = "some/answers", CorrelationData = requestId });
+
+// In OnMessage:
+if (message.CorrelationData.SequenceEqual(requestId))
+{
+    // The answer to the request; message.GetContentType() and message.UserProperties say more.
+}
+```
+
 - `ConnectAsync` returns an `MqttConnectAck` for every outcome: connected, refused by the server,
   or no valid CONNACK. It throws only for a caller bug or the caller's own cancellation.
 - `PublishAsync`, `SubscribeAsync` and `UnsubscribeAsync` return an `MqttRequestResult`: a
@@ -394,6 +452,9 @@ if (!client.TryPublish("some/topic", payload, MqttQoS.AtLeastOnce, out MqttReque
   a publish in flight when more are in flight than ever before, is kept and reused. A
   `PublishAsync` at QoS 1 or 2 whose result is never read costs one small object for every
   publish instead.
+- `expiresIn` is the message's Message Expiry Interval, in whole seconds, at least 1; the
+  properties are checked and encoded before the call returns, and a bad one throws and sends
+  nothing. They count in the packet's size. The overloads without them send no property.
 - An `MqttPublish` is valid only while `OnMessage` runs. Copy what must outlive the call. If
   `OnMessage` throws, the client ends the connection.
 - `MaxIncomingPacketBytes` (default 1 MiB) is the largest packet the client accepts.
