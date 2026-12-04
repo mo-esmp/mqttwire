@@ -38,10 +38,13 @@ added to the paths that were there, without properties, and what the new paths c
     bytes without.
 - **A waiting delivery costs 97 bytes, against 78,** in a batch of 100 that regrows its queue each
   time; a batch of 64, whose queue the server's pool keeps, allocates nothing before and after.
-- **The client's scratch buffer stays 256 bytes on the stack** (point 9 of section 7 of the
-  design): `TryPublishWithProperties` takes 233 to 256 ns and allocates nothing; the properties
-  are encoded into the scratch buffer and copied behind the header, so writing them straight into
-  the packet, at the price of a second walk of the values, was not done.
+- **The client's scratch buffer was replaced in review** (section 8): the properties are written
+  straight into the packet, and a publish with 65,535 bytes of Correlation Data takes 1.02 to
+  1.06 µs where it took 2.01 to 2.09.
+- **The review's other changes** (section 8): a kept value's Payload Format Indicator is read in
+  2.4 ns where it took 617, behind 128 user properties; a client's publish with a lifetime is
+  copied for its subscribers in 37 ns where it took 110 to 118; and the router sends it on to one
+  subscriber in 111 to 130 ns where it took 194 to 215, with one deadline for all of them.
 
 ## 2. What was measured
 
@@ -178,7 +181,8 @@ whose properties nobody reads costs what it did (section 4, `ReceiveQoS0`).
 
 The router copies the properties once, for all recipients: 136 bytes more than a publish without
 properties, the array of 106 bytes and its header. With them, a publish to one subscriber takes
-about 150 ns more, and each further recipient 13 to 18 ns more.
+about 150 ns more, and each further recipient 13 to 18 ns more. Section 8 brings the first figure
+down to about 55 ns.
 
 **A retained publish with properties** (`RetainedPublishBenchmarks`, 1 subscriber):
 
@@ -208,3 +212,84 @@ publish, plus what the run does not settle.
 - The client's receive of a publish whose properties are read in part: the design's cost is
   that of the properties read.
 - Linux: CI runs the tests there, not the benchmarks.
+
+## 8. Changed in review
+
+The review of the pull request changed seven things
+([the design](../specs/2026-12-03-publish-properties-design.md), section 11). This section
+measures the five that touch a hot path. "Before" is be58245, the pull request as it was
+reviewed. "After" is the commit that answers the review, on top of it. Both were built and run
+from worktrees of their own outside the repository, on the machine of section 2, with .NET SDK
+11.0.100 for both. The "before" worktree had the same benchmark files as the "after" one:
+`MessagePropertiesBenchmarks.cs` (new), the case added to `ClientBenchmarks.cs`, and the router's
+clock below.
+
+| What | Instrument | Runs |
+|---|---|---|
+| The readers, the copy and the client | `MessagePropertiesBenchmarks` (new), `ClientBenchmarks` (`PublishQoS0`, `PublishQoS0WithProperties`, `PublishQoS0WithLargestCorrelationData`, new) | One pair on 2026-12-04, before from 17:04, after from 17:13 |
+| The router | `RouterBenchmarks` (`Router_PublishFrom`, `Router_PublishFromWithProperties`), the router on the server's clock | Two pairs, before, after, before, after, from 17:45 to 18:02 |
+
+```
+dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*MessagePropertiesBenchmarks*" "*ClientBenchmarks.PublishQoS0*" "*RouterBenchmarks.Router_PublishFrom*"
+dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*RouterBenchmarks.Router_PublishFrom*"
+```
+
+**The readers of a kept value walk once.** `MessagePropertiesBenchmarks` keeps a value with a
+Payload Format Indicator, 4 bytes of Correlation Data and 128 short user properties behind them.
+
+| Benchmark | .NET 10 before | .NET 10 after | .NET 11 before | .NET 11 after | Allocated |
+|---|---|---|---|---|---|
+| `ReadPayloadFormat` | 616.9 | 2.44 | 617.6 | 2.46 | none |
+| `ReadCorrelationData` | 581.1 | 5.26 | 577.7 | 5.29 | none |
+| `CopyFromPublishWithLifetime` | 117.5 | 36.6 | 110.1 | 36.8 | 136 B, both |
+
+`CopyFromPublishWithLifetime` copies what a client's publish with a Message Expiry Interval and
+the five properties of section 2 sends on. It measures the interval out with no walk, and copies
+around it after a walk that stops at it. Both figures include the walk that rebuilds the block
+from its bytes, which the benchmark makes on each call.
+
+**The client writes the properties into the packet.**
+
+| Benchmark | .NET 10 before | .NET 10 after | .NET 11 before | .NET 11 after | Allocated |
+|---|---|---|---|---|---|
+| `PublishQoS0WithLargestCorrelationData` | 2,086 | 1,061 | 2,007 | 1,020 | none, both |
+| `PublishQoS0WithProperties` | 137.3 | 122.8 | 130.5 | 122.7 | none, both |
+| `PublishQoS0`, without properties | 73.2 | 70.3 | 75.5 | 73.6 | none, both |
+
+Before, 65,535 bytes of Correlation Data were encoded into a second buffer rented from the pool,
+and copied into the packet. Now the one rent is the packet's. The publish without properties
+did not change; its standard deviations are 0.8 to 6.7 ns.
+
+**The router, with one deadline for all subscribers.** The router of `RouterBenchmarks` ran on
+`TimeProvider.System`, and its server on a clock that stands still. So the benchmark measured a
+look at the system clock for each subscriber that the router reads, and none for the one the
+connection reads. A host has one clock for both: the registration gives the server
+`TimeProvider.System`, which the router's public constructor takes too. The first run of the
+fix measured on those two clocks, and cost about 16 ns more for each subscriber:
+5,051 ns before and 6,693 after at 100 subscribers on .NET 10. That was the router's look at
+the system clock, made in addition to the connection's. The fix now hands the connection's
+reading to the lifetime when the two clocks are one. The benchmark's router now takes the
+server's clock, as a host's does, in both worktrees, so the look at the clock costs the same
+before and after and is not in the difference.
+
+| Benchmark | Subscribers | .NET 10 before | .NET 10 after | .NET 11 before | .NET 11 after | Allocated |
+|---|---|---|---|---|---|---|
+| `Router_PublishFromWithProperties` | 1 | 208.9, 214.7 | 126.0, 118.0 | 194.7, 193.6 | 110.8, 129.7 | 224 B, both |
+| | 10 | 684.1, 691.6 | 591.7, 592.0 | 652.0, 660.5 | 574.4, 577.0 | 224 B, both |
+| | 100 | 5,052, 5,050 | 5,137, 5,060 | 4,875, 4,890 | 4,984, 4,999 | 224 B, both |
+| `Router_PublishFrom`, without properties | 1 | 59.4, 60.1 | 65.1, 65.4 | 60.8, 61.0 | 63.4, 63.1 | 88 B, both |
+| | 10 | 411.7, 459.6 | 418.7, 458.7 | 414.3, 414.0 | 429.0, 427.9 | 88 B, both |
+| | 100 | 3,909, 3,910 | 3,964, 3,963 | 3,930, 3,932 | 4,044, 4,046 | 88 B, both |
+
+- **A publish with a lifetime and properties costs about 85 to 95 ns less** at 1 and 10
+  subscribers. It is the walks of the block that are no longer made: the copy is measured with
+  no walk and copied after a walk that stops at the interval.
+- **For each further subscriber it costs about 1 ns more**: 10 to 110 ns at 100. That is the
+  lifetime counted once for the whole fan-out. Each subscriber is handed what is left of it,
+  where before it was handed the interval as it came.
+- **A publish without properties costs 2.5 to 6 ns more at 1 subscriber, and up to about
+  1 ns more for each further subscriber** (54 ns on .NET 10 and 114 ns on .NET 11 at 100). It
+  reads no clock, as before. What is left is the router's send, which is now an instance method
+  that carries the lifetime (an empty one here) to each connection and stops when a connection
+  answers that it has expired. Differences of a few nanoseconds can come from where the code
+  lies in memory ([an example](2026-11-net11.md)), but the two pairs agree on these.

@@ -288,7 +288,13 @@ public sealed partial class MqttWireConnection
 - **Encoding.** The properties always go into the rented buffer with the header; the payload goes
   behind them when the whole packet is at most 16 KiB, and is written from the host's memory in
   pieces otherwise, as today. The header buffer was at most 64 KiB, which `MaxTopicBytes`
-  ensured; with properties it is rented at the header's size, which `MaxOutgoingBytes` bounds.
+  ensured; with properties it is rented at the header's size. Three numbers bound it, and they
+  differ: the delivery's charge against `MaxOutgoingBytes` (topic, payload and properties); the
+  header asked for, which is the topic and the properties of that charge plus at most 18 bytes
+  of framing (`ServerLimits.MaxPublishFramingBytes`: the fixed header 5, the topic's length 2,
+  the packet identifier 2, the property length 4, the Message Expiry Interval 5); and the array
+  the pool holds it in, the next power of two of that. With `MaxOutgoingBytes` at 65,536, a
+  header of 65,545 bytes is asked for and held in 131,072 (section 11).
 - **The incoming side does not change:** the topic and the properties of a client's PUBLISH
   share the 5,120 bytes the server reads beyond `MaxPublishPayloadBytes` (`docs/mqtt-support.md`,
   section 6). A publish with a small payload may carry larger properties, up to the same total.
@@ -325,7 +331,11 @@ public readonly struct MqttRetainedMessage
 - **And with what is left of its lifetime** (MQTT-3.3.2-6): the publish's Message Expiry
   Interval is handed to `TrySend` as `expiresIn`, so a subscriber is written what is left of it,
   and a delivery that still waits when it ends is dropped (MQTT-3.3.2-5). A publish without one
-  is sent without one, as today.
+  is sent without one, as today, and costs no look at the clock. The lifetime starts once, when
+  the router starts sending, for all the subscribers: each is handed what is left of it when its
+  turn comes, less the whole seconds that have gone by, and once it has passed nobody further is
+  sent the message. A write that holds the router up does not give the subscribers after it a
+  lifetime of their own (section 11).
 - **A retained message keeps its properties,** and is sent with them to a later subscriber
   (3.3.1.3). They count against `MaxRetainedBytes`. A publish that repeats the kept message is
   `Unchanged` only when its properties are the same bytes as well; a request whose Correlation
@@ -372,18 +382,29 @@ public sealed partial class MqttWireClient   // and MqttWireReconnectingClient, 
   writes a property for the first time: the lifetime and the rest are in one block.
 - **The size:** the packet, properties included, is measured before anything is reserved, so
   `PacketTooLarge` counts them, and so does the 1 MiB of publishes that may wait.
-- **The cost.** The values are encoded into a scratch buffer on the stack up to 256 bytes, and
-  rented from the client's pool beyond, as a long topic is, then copied behind the header. Nothing
-  is allocated when the user properties are a span over an array the caller keeps.
+- **The cost.** The values are encoded straight into the packet, at the offset their measured
+  size gives: the codec writes the header and the payload around the room it leaves for them
+  (`PublishCodec.WriteLeavingPropertyRoom`), with no buffer of their own and no copy, whatever
+  their size. Nothing is allocated when the user properties are a span over an array the caller
+  keeps. Should they not have the size they were measured with when they are written (a caller
+  that changes one on another thread, its bug), the call throws `ArgumentException` and gives
+  back what it took, as a refused hand-over does: the record, the packet identifier, the bytes
+  among those waiting, and the buffer (section 11).
 - **The reconnecting client** checks the topic, the properties and the lifetime when it is not
-  connected too, as it checks the topic today, and passes the call on when it is.
+  connected too, as it checks the topic today, and passes the call on when it is. Its overloads
+  without properties pass the call to the client's own overloads without properties, which
+  measure none (section 11).
 
 ### 5.6 The codec, and what changes on each side
 
-- **`PropertyBlock`** gains the walk that rebuilds a block from bytes already checked (for the
-  readers of `MqttMessageProperties`), and the length and copy of the properties that are sent
-  on. When the presence mask shows none of the three that are left out, the copy is one copy of
-  the block. `TryRead` does not change.
+- **`PropertyBlock`** gains lookups over bytes already checked, which walk them once and stop at
+  the first match (for the readers of `MqttMessageProperties`), the walk that rebuilds a block
+  from such bytes, and the length and copy of the properties that are sent on. When the presence
+  mask shows none of the three that are left out, the copy is one copy of the block. When it
+  shows only the Message Expiry Interval, the only one of the three a client's publish brings to
+  the server's host, the length is the block's less 5 bytes with no walk, and the copy and the
+  comparison are two, around the interval, after a walk that stops at it. `TryRead` does not
+  change.
 - **`PublishFields`** gains `Properties`: the wire bytes of properties already checked, which
   never hold a Message Expiry Interval, a Subscription Identifier or a Topic Alias.
   `MessageExpiryInterval` is now set by both sides.
@@ -396,8 +417,8 @@ public sealed partial class MqttWireClient   // and MqttWireReconnectingClient, 
   measures, checks and writes the values of `MqttPublishProperties`, in the order Payload Format
   Indicator, Content Type, Response Topic, Correlation Data, User Properties, checking each
   string once.
-- **The client** uses the writer for its scratch buffer, and `PublishFields` for the packet; its
-  own `MeasurePublish` goes. **The server** uses the writer in `Create`, the copy in `CopyFrom`
+- **The client** uses the writer to write into the room the codec leaves in the packet, and
+  `PublishFields` for the packet; its own `MeasurePublish` goes. **The server** uses the writer in `Create`, the copy in `CopyFrom`
   and in the router, and `PublishFields` for every delivery. The lifetime's arithmetic that the
   server keeps in `Lifetimes` moves to the codec, since the client needs it too.
 - **On the wire, for a sender that uses no property, nothing changes,** on either side. The
@@ -469,7 +490,9 @@ did not move. The figures and what was done to bring them down are in
 8. **No check that a payload marked UTF-8 is UTF-8,** on either side (section 2).
 9. **The client's scratch buffer is 256 bytes on the stack.** The measurement (section 10)
    decides whether writing the properties straight into the packet is worth a second walk of
-   the values.
+   the values. Replaced in review (section 11): the properties are written straight into the
+   packet, with no scratch buffer and no second walk, since their measured size gives where
+   they go.
 10. **The test host and the sample need no change of code:** `ExactTopicHandler` and
     `GroupChat` call `Retain` and `PublishFrom`, which now send the properties on. Their remarks
     change.
@@ -602,6 +625,49 @@ The report, `docs/bench/2026-12-publish-properties.md`, names the commits, the m
 method and the run counts, and keeps every number it relies on.
 
 Settled while it was built (2026-12-04): the paths without properties moved, and the owner
-accepted what is left (section 5.7). Point 9 of section 7 stands: `TryPublishWithProperties`
-allocates nothing with the 256-byte scratch buffer on the stack, so writing the properties
-straight into the packet, which needs a second walk of the values, was not done.
+accepted what is left (section 5.7). Point 9 of section 7 stood at first: `TryPublishWithProperties`
+allocates nothing with the 256-byte scratch buffer on the stack. The review replaced it
+(section 11): the 106-byte case of the report missed the pooled case, where 65,535 bytes of
+Correlation Data were encoded into a second rented buffer and copied.
+
+## 11. Changed in review (2026-12-04)
+
+The review of the pull request found seven things; each is changed here, in the code, and in
+the tests, and the report measures them.
+
+1. **One deadline for the router's fan-out** (section 5.4). Each subscriber was handed the
+   publish's whole interval, counted from its own turn, so a write that held the router up gave
+   the subscribers after it a lifetime of their own: with two subscribers and 5 seconds, a first
+   write that took 6 left the second written all 5, and `Publish` answered 2. The router now
+   starts the lifetime once (`FanOutLifetime`), hands each subscriber what is left of it, and
+   stops when it has passed. What has gone by is taken off in whole seconds, the unit of the
+   interval and of a waiting delivery (`PendingDelivery.ExpiresAtSecond`), so a message sent on
+   at once keeps all of its interval, and none is ever given more than a second beyond what is
+   truly left. A publish without a lifetime reads no clock. One with a lifetime reads it once when
+   the router starts and once for each subscriber, as it did before: the subscriber's connection
+   reads its clock, and the lifetime uses that reading when it is the router's clock, as it is
+   for a host whose router and server both keep `TimeProvider.System`. A first version that read
+   the router's clock as well cost about 16 ns more for each subscriber, which the report shows.
+2. **The header buffer's bound** (section 5.3, design 6.8 and its table). The memory contract
+   said the header with properties was bounded by `MaxOutgoingBytes`; it is bounded by the
+   delivery's charge plus 18 bytes of framing, and held in the next power of two. A test pins
+   the boundary: a limit of 65,536, the topic `a/b`, an empty payload and 65,530 bytes of
+   Correlation Data are taken, asked for at 65,545 bytes and held in 131,072.
+3. **The client writes the properties into the packet** (section 5.5, section 7 point 9). A
+   large block was encoded into a second rented buffer and copied into the packet.
+4. **The readers of `MqttMessageProperties` walk once** (sections 5.2 and 5.6). Each rebuilt
+   the presence mask with a walk over every property and then searched: `PayloadFormat`, which
+   `Create` writes first, paid for every user property behind it. They now search the bytes once
+   and stop at the first match, and `UserProperties` reads the bytes directly.
+5. **A client's publish with a lifetime is not walked three times on its way on** (section 5.6).
+   Reading the interval, measuring what is sent on and copying it each walked the whole block.
+   When the block holds the interval and none of the other two, the measure is a subtraction and
+   the copy two copies around the interval, after a walk that stops at it; the retained store's
+   check and comparison gain the same.
+6. **The client gives back what it took when the properties are not the size measured**
+   (section 5.5). They are measured before the publish takes its place and written after, from a
+   span over the caller's array: a value changed in between overran the room, or left it part
+   empty and the bytes waiting counted for good. The written size is now compared with the
+   measured one in every build.
+7. **The reconnecting client's publish without properties takes the client's own overload
+   without them** (section 5.5), which measures none, as `MqttWireClient`'s does.

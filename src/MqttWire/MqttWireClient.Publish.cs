@@ -12,11 +12,6 @@ namespace MqttWire;
 public sealed partial class MqttWireClient
 {
     /// <summary>
-    /// The most bytes of properties encoded on the stack; more are encoded into a buffer rented from the pool.
-    /// </summary>
-    private const int StackPropertyBytes = 256;
-
-    /// <summary>
     /// The lowest reason code that reports a failure.
     /// </summary>
     private const byte FirstFailureCode = 0x80;
@@ -109,8 +104,9 @@ public sealed partial class MqttWireClient
     /// <exception cref="ArgumentException">
     /// <paramref name="topic"/> cannot be a topic name, as for the overload without properties; a string of
     /// <paramref name="properties"/> holds U+0000 or an unpaired surrogate, or is over 65,535 UTF-8 bytes; the
-    /// Response Topic is empty or holds <c>+</c> or <c>#</c>; or the Correlation Data is over 65,535 bytes. Nothing
-    /// is sent and no packet identifier is used.
+    /// Response Topic is empty or holds <c>+</c> or <c>#</c>; or the Correlation Data is over 65,535 bytes; or the
+    /// user properties changed on another thread while the call ran, so that they no longer have the size they were
+    /// measured with (the caller's bug). Nothing is sent and no packet identifier is used.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="qos"/> is above 2, <paramref name="expiresIn"/> is zero or less, or the Payload Format
@@ -669,23 +665,17 @@ public sealed partial class MqttWireClient
         // Within the largest packet the server takes, which is never above the largest MQTT allows, so the
         // properties fit in an int. They are encoded only now, once the packet is taken.
         byte[] packet = _pool.Rent((int)size);
-        int length;
-        if (propertiesLength == 0)
+        PublishFields fields = new()
         {
-            PublishFields fields = new()
-            {
-                Topic = topic,
-                QoS = qos,
-                PacketIdentifier = packetIdentifier,
-                MessageExpiryInterval = messageExpiry,
-            };
-            length = PublishCodec.Write(packet, fields, payload);
-        }
-        else
-        {
-            length = WritePublishWithProperties(packet, topic, payload, qos, packetIdentifier, messageExpiry,
-                properties, (int)propertiesLength);
-        }
+            Topic = topic,
+            QoS = qos,
+            PacketIdentifier = packetIdentifier,
+            MessageExpiryInterval = messageExpiry,
+        };
+        int length = propertiesLength == 0
+            ? PublishCodec.Write(packet, fields, payload)
+            : WritePublishWithProperties(packet, size, fields, payload, properties, (int)propertiesLength, added,
+                completion);
 
         Debug.Assert(length == size, "The publish was measured differently from how it was written.");
 
@@ -709,28 +699,29 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Encodes a PUBLISH that has properties: they are written into a scratch buffer, on the stack up to
-    /// <see cref="StackPropertyBytes"/> and rented from the pool beyond, and copied behind the header. It is a method
-    /// of its own, never inlined, so that a publish without properties pays neither for the scratch buffer nor for
-    /// the <see langword="finally"/> that returns it.
+    /// Encodes a PUBLISH that has properties, once and in place: the header and the payload leave room for the
+    /// properties at the offset their measured size gives, and they are written straight into it, whatever their
+    /// size, with no buffer of their own and no copy. It is a method of its own, never inlined, so that a publish
+    /// without properties pays nothing for the checks and the roll-back here.
     /// </summary>
+    /// <remarks>
+    /// The properties were measured before the publish took its place, and are written after: a caller that
+    /// changes a user property of theirs on another thread in between gives this other strings. Should they not
+    /// have the size they were measured with, the place the publish took is given back as a refused hand-over gives
+    /// it back (its record, its packet identifier, its bytes among those waiting, and the buffer), and nothing is
+    /// sent.
+    /// </remarks>
     /// <param name="packet">
     /// The buffer of the packet, at least its measured size.
     /// </param>
-    /// <param name="topic">
-    /// The topic as UTF-8, already checked.
+    /// <param name="size">
+    /// The measured size of the packet, which <see cref="ReservePublish"/> added to the bytes waiting.
+    /// </param>
+    /// <param name="fields">
+    /// The fields of the header, without properties.
     /// </param>
     /// <param name="payload">
     /// The payload.
-    /// </param>
-    /// <param name="qos">
-    /// The quality of service.
-    /// </param>
-    /// <param name="packetIdentifier">
-    /// The packet identifier, at QoS 1 and 2; 0 at QoS 0.
-    /// </param>
-    /// <param name="messageExpiry">
-    /// The Message Expiry Interval in seconds, from 1 up; <see langword="null"/> for none.
     /// </param>
     /// <param name="properties">
     /// The other properties, already checked.
@@ -738,42 +729,98 @@ public sealed partial class MqttWireClient
     /// <param name="propertiesLength">
     /// Their size, from <see cref="PublishPropertiesWriter.Measure"/>; more than 0.
     /// </param>
+    /// <param name="record">
+    /// The record <see cref="ReservePublish"/> put in place for a QoS 1 or 2 publish; otherwise
+    /// <see langword="null"/>.
+    /// </param>
+    /// <param name="completion">
+    /// The completion the record holds, when it has one; otherwise <see langword="null"/>.
+    /// </param>
     /// <returns>
-    /// The packet's length.
+    /// The packet's length, its measured size.
     /// </returns>
+    /// <exception cref="ArgumentException">
+    /// The properties did not have the size they were measured with, or what they hold could not be written; the
+    /// place the publish took is given back and nothing is sent.
+    /// </exception>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private int WritePublishWithProperties(
         byte[] packet,
-        ReadOnlySpan<byte> topic,
+        long size,
+        in PublishFields fields,
         ReadOnlySpan<byte> payload,
-        MqttQoS qos,
-        ushort packetIdentifier,
-        uint? messageExpiry,
         in MqttPublishProperties properties,
-        int propertiesLength)
+        int propertiesLength,
+        OutgoingRecord? record,
+        RequestCompletion? completion)
     {
-        byte[]? rentedProperties = propertiesLength > StackPropertyBytes ? _pool.Rent(propertiesLength) : null;
-        Span<byte> scratch = rentedProperties ?? stackalloc byte[StackPropertyBytes];
+        int length;
+        int written;
         try
         {
-            int written = PublishPropertiesWriter.Write(scratch, properties);
-            PublishFields fields = new()
-            {
-                Topic = topic,
-                QoS = qos,
-                PacketIdentifier = packetIdentifier,
-                MessageExpiryInterval = messageExpiry,
-                Properties = scratch[..written],
-            };
-            return PublishCodec.Write(packet, fields, payload);
+            length = PublishCodec.WriteLeavingPropertyRoom(packet, fields, propertiesLength, payload, out int at);
+            written = PublishPropertiesWriter.Write(packet.AsSpan(at, propertiesLength), properties);
         }
-        finally
+        catch
         {
-            if (rentedProperties is not null)
+            ForgetUnwrittenPublish(packet, size, record, fields.PacketIdentifier, completion);
+            throw;
+        }
+
+        if (written != propertiesLength)
+        {
+            ForgetUnwrittenPublish(packet, size, record, fields.PacketIdentifier, completion);
+            throw new ArgumentException(
+                "The properties changed on another thread while the publish was being sent.", nameof(properties));
+        }
+
+        return length;
+    }
+
+    /// <summary>
+    /// Gives back the place a publish took whose packet could not be written: its record and packet identifier,
+    /// with the completion the record held, its bytes among those waiting to be written, and its buffer. Nothing of
+    /// it reached the send path, so no acknowledgement is due and nobody is told.
+    /// </summary>
+    /// <param name="packet">
+    /// The packet's buffer, rented from the pool.
+    /// </param>
+    /// <param name="size">
+    /// The bytes <see cref="ReservePublish"/> added to those waiting.
+    /// </param>
+    /// <param name="record">
+    /// The record added for the publish, or <see langword="null"/> at QoS 0. It may have left the table since: the
+    /// end of the connection drains it, and completes its completion, which then is not handed back.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The identifier the record was added under.
+    /// </param>
+    /// <param name="completion">
+    /// The completion the record holds, never handed to a caller; or <see langword="null"/>.
+    /// </param>
+    private void ForgetUnwrittenPublish(byte[] packet, long size, OutgoingRecord? record, ushort packetIdentifier,
+        RequestCompletion? completion)
+    {
+        if (record is not null)
+        {
+            lock (_gate)
             {
-                _pool.Return(rentedProperties);
+                // Found by the identifier it was added under, as in ForgetRefusedPublish.
+                if (_records is { } records
+                    && records.TryGet(packetIdentifier, out OutgoingRecord? current)
+                    && ReferenceEquals(current, record))
+                {
+                    records.Remove(current);
+                    if (completion is not null)
+                    {
+                        records.ReturnCompletion(completion);
+                    }
+                }
             }
         }
+
+        Interlocked.Add(ref _pendingPublishBytes, -size);
+        _pool.Return(packet);
     }
 
     /// <summary>

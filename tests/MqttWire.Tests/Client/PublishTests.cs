@@ -1500,8 +1500,8 @@ public sealed class PublishTests
     }
 
     /// <summary>
-    /// Proves that properties longer than the stack scratch are encoded into a buffer rented from the client's pool,
-    /// written whole, and the buffer returned.
+    /// Proves that properties are encoded straight into the packet's buffer, with no buffer of their own: the one
+    /// rent is the packet's, which goes back to the pool once written.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -1529,7 +1529,104 @@ public sealed class PublishTests
         written.AsSpan(10, 3).ToArray().ShouldBe(Hex.Parse("03 01 2C"));
         written.AsSpan(13, 300).ToArray().ShouldAllBe(b => b == (byte)'c');
         written.AsSpan(313).ToArray().ShouldBe(s_hi);
-        rents.ShouldContain(303);
+        rents.ShouldBe([315]);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the largest Correlation Data, 65,535 bytes, is encoded into the packet at the offset its measured
+    /// size gives, with three-byte lengths in front of the packet and of the properties, and no buffer of its own:
+    /// the packet's is the one rent.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task PublishAsync_LargestCorrelationData_IsWrittenIntoThePacketWithNoBufferOfItsOwn()
+    {
+        // Arrange
+        CountingPool pool = new();
+        List<int> rents = [];
+        pool.Renting = rents.Add;
+        ClientHarness harness = await ConnectAsync(pool: pool);
+        byte[] correlationData = new byte[65_535];
+        correlationData.AsSpan().Fill(0x5A);
+        rents.Clear();
+
+        // Act
+        _ = harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce, null,
+            new MqttPublishProperties { CorrelationData = correlationData });
+        byte[] written = harness.NextPacket();
+
+        // Assert: a remaining length of 65,550 and a property length of 65,538.
+        written.ShouldBe(
+        [
+            .. Hex.Parse("32 8E 80 04 00 03 61 2F 62 00 01 82 80 04 09 FF FF"), .. correlationData, .. s_hi,
+        ]);
+        rents.ShouldBe([written.Length]);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a publish whose user properties a caller changes on another thread between their measuring and
+    /// their writing fails as a caller's bug and changes nothing: whether the new value is longer, which overruns the
+    /// room measured for it, or shorter, which leaves it part empty, the call throws, nothing is written, and the
+    /// record and its packet identifier, the bytes reserved among those waiting and the packet's buffer are given
+    /// back, and the next publish goes out.
+    /// </summary>
+    /// <param name="longer">
+    /// Whether the new value is longer than the one measured, rather than shorter.
+    /// </param>
+    /// <param name="tryPublish">
+    /// Whether to publish with <c>TryPublish</c> rather than <c>PublishAsync</c>.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task PublishAsync_UserPropertyChangedWhileSending_ThrowsAndGivesEverythingBack(bool longer,
+        bool tryPublish)
+    {
+        // Arrange: the value changes at the moment the packet's buffer is rented, after it was measured.
+        CountingPool pool = new();
+        ClientHarness harness = await ConnectAsync(pool: pool);
+        MqttWireUserProperty[] userProperties = [new("k", "value")];
+        pool.Renting = _ =>
+        {
+            pool.Renting = null;
+            userProperties[0] = new MqttWireUserProperty("k", longer ? "a much longer value" : "v");
+        };
+
+        // Act
+        Exception? exception = Record.Exception(() =>
+        {
+            MqttPublishProperties properties = new() { UserProperties = userProperties };
+            if (tryPublish)
+            {
+                harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtLeastOnce, null, properties, out _);
+            }
+            else
+            {
+                _ = harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce, null, properties);
+            }
+        });
+        byte[] writtenAfterTheThrow = harness.Link.TakeWritten();
+        int inFlight = harness.Client.RequestsInFlight;
+        long pending = harness.Client.PendingPublishBytes;
+        int outstanding = pool.Outstanding;
+        _ = harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+
+        // Assert
+        exception.ShouldBeAssignableTo<ArgumentException>().ShouldNotBeNull();
+        writtenAfterTheThrow.ShouldBeEmpty();
+        inFlight.ShouldBe(0);
+        pending.ShouldBe(0);
+        outstanding.ShouldBe(0);
+        harness.NextPacket().ShouldBe(Hex.Parse("32 0A 00 03 61 2F 62 00 02 00 68 69"));
         pool.Outstanding.ShouldBe(0);
     }
 

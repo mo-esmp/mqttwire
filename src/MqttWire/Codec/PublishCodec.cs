@@ -260,7 +260,8 @@ internal static class PublishCodec
     /// </exception>
     public static int GetHeaderSize(in PublishFields fields, int payloadLength)
     {
-        int remainingLength = GetRemainingLength(fields, payloadLength, out int variableHeaderLength);
+        int remainingLength = GetRemainingLength(fields, fields.Properties.Length, payloadLength,
+            out int variableHeaderLength);
         return PacketHeader.GetLength(remainingLength) + variableHeaderLength;
     }
 
@@ -282,7 +283,7 @@ internal static class PublishCodec
     /// </exception>
     public static int GetSize(in PublishFields fields, int payloadLength)
     {
-        int remainingLength = GetRemainingLength(fields, payloadLength, out _);
+        int remainingLength = GetRemainingLength(fields, fields.Properties.Length, payloadLength, out _);
         return PacketHeader.GetLength(remainingLength) + remainingLength;
     }
 
@@ -313,13 +314,14 @@ internal static class PublishCodec
     /// </exception>
     public static int WriteHeader(Span<byte> destination, in PublishFields fields, int payloadLength)
     {
-        int remainingLength = GetRemainingLength(fields, payloadLength, out int variableHeaderLength);
+        int remainingLength = GetRemainingLength(fields, fields.Properties.Length, payloadLength,
+            out int variableHeaderLength);
         if (destination.Length < PacketHeader.GetLength(remainingLength) + variableHeaderLength)
         {
             CodecThrow.DestinationTooSmall(nameof(destination));
         }
 
-        return WriteHeaderCore(destination, fields, remainingLength);
+        return WriteHeaderCore(destination, fields, remainingLength, fields.Properties.Length);
     }
 
     /// <summary>
@@ -344,15 +346,65 @@ internal static class PublishCodec
     /// </exception>
     public static int Write(Span<byte> destination, in PublishFields fields, ReadOnlySpan<byte> payload)
     {
-        int remainingLength = GetRemainingLength(fields, payload.Length, out _);
+        int remainingLength = GetRemainingLength(fields, fields.Properties.Length, payload.Length, out _);
         if (destination.Length < PacketHeader.GetLength(remainingLength) + remainingLength)
         {
             CodecThrow.DestinationTooSmall(nameof(destination));
         }
 
-        int headerLength = WriteHeaderCore(destination, fields, remainingLength);
+        int headerLength = WriteHeaderCore(destination, fields, remainingLength, fields.Properties.Length);
         payload.CopyTo(destination[headerLength..]);
         return headerLength + payload.Length;
+    }
+
+    /// <summary>
+    /// Writes a whole PUBLISH packet but its other properties, which the caller writes itself into the room this
+    /// leaves for them, so that they are encoded once, in place, instead of into a buffer of their own and copied.
+    /// The property length counts them, after the Message Expiry Interval when the fields carry one. The topic must
+    /// be well-formed UTF-8, which is not checked (see <see cref="PublishFields.Topic"/>).
+    /// </summary>
+    /// <param name="destination">
+    /// Where to write; it must hold the whole packet, the properties included.
+    /// </param>
+    /// <param name="fields">
+    /// The fields to encode; their <see cref="PublishFields.Properties"/> must be empty.
+    /// </param>
+    /// <param name="propertiesLength">
+    /// The size of the properties the caller will write, 0 or more.
+    /// </param>
+    /// <param name="payload">
+    /// The application message, copied behind the room.
+    /// </param>
+    /// <param name="propertiesOffset">
+    /// Where in <paramref name="destination"/> the room begins; the caller writes exactly
+    /// <paramref name="propertiesLength"/> bytes there.
+    /// </param>
+    /// <returns>
+    /// The number of bytes of the whole packet, the room included.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// A caller bug, as for <see cref="WriteHeader"/>, or a negative <paramref name="propertiesLength"/>; nothing is
+    /// written.
+    /// </exception>
+    public static int WriteLeavingPropertyRoom(Span<byte> destination, in PublishFields fields, int propertiesLength,
+        ReadOnlySpan<byte> payload, out int propertiesOffset)
+    {
+        Debug.Assert(fields.Properties.IsEmpty, "The fields carry properties as well as room for them.");
+        if (propertiesLength < 0)
+        {
+            CodecThrow.Invalid("The length of the properties is negative.", nameof(propertiesLength));
+        }
+
+        int remainingLength = GetRemainingLength(fields, propertiesLength, payload.Length, out _);
+        int length = PacketHeader.GetLength(remainingLength) + remainingLength;
+        if (destination.Length < length)
+        {
+            CodecThrow.DestinationTooSmall(nameof(destination));
+        }
+
+        propertiesOffset = WriteHeaderCore(destination, fields, remainingLength, propertiesLength);
+        payload.CopyTo(destination[(propertiesOffset + propertiesLength)..]);
+        return length;
     }
 
     /// <summary>
@@ -367,10 +419,15 @@ internal static class PublishCodec
     /// <param name="remainingLength">
     /// The remaining length from <see cref="GetRemainingLength"/>.
     /// </param>
+    /// <param name="propertiesLength">
+    /// The size of the properties after the Message Expiry Interval: those of <paramref name="fields"/>, which are
+    /// written, or the room a caller writes them into.
+    /// </param>
     /// <returns>
     /// The number of bytes written.
     /// </returns>
-    private static int WriteHeaderCore(Span<byte> destination, in PublishFields fields, int remainingLength)
+    private static int WriteHeaderCore(Span<byte> destination, in PublishFields fields, int remainingLength,
+        int propertiesLength)
     {
         int flags = ((int)fields.QoS << QosShift) | (fields.Dup ? DupFlag : 0) | (fields.Retain ? RetainFlag : 0);
         int fixedHeaderLength = PacketHeader.Write(destination, PacketType.Publish, (byte)flags, remainingLength);
@@ -387,25 +444,25 @@ internal static class PublishCodec
         ReadOnlySpan<byte> properties = fields.Properties;
         if (fields.MessageExpiryInterval is { } seconds)
         {
-            if (properties.IsEmpty)
+            if (propertiesLength == 0)
             {
                 writer.WriteVariableByteInteger(MessageExpirySize);
             }
             else
             {
-                writer.WriteVariableByteInteger(MessageExpirySize + properties.Length);
+                writer.WriteVariableByteInteger(MessageExpirySize + propertiesLength);
             }
 
             writer.WriteByte((byte)PropertyId.MessageExpiryInterval);
             writer.WriteUInt32(seconds);
         }
-        else if (properties.IsEmpty)
+        else if (propertiesLength == 0)
         {
             writer.WriteVariableByteInteger(0);
         }
         else
         {
-            writer.WriteVariableByteInteger(properties.Length);
+            writer.WriteVariableByteInteger(propertiesLength);
         }
 
         if (!properties.IsEmpty)
@@ -425,6 +482,10 @@ internal static class PublishCodec
     /// <param name="fields">
     /// The fields to check.
     /// </param>
+    /// <param name="propertiesLength">
+    /// The size of the properties after the Message Expiry Interval: those of <paramref name="fields"/>, or the room
+    /// a caller writes them into.
+    /// </param>
     /// <param name="payloadLength">
     /// The payload size.
     /// </param>
@@ -438,7 +499,8 @@ internal static class PublishCodec
     /// <exception cref="ArgumentException">
     /// See <see cref="WriteHeader"/>.
     /// </exception>
-    private static int GetRemainingLength(in PublishFields fields, int payloadLength, out int variableHeaderLength)
+    private static int GetRemainingLength(in PublishFields fields, int propertiesLength, int payloadLength,
+        out int variableHeaderLength)
     {
         if (fields.QoS > MqttQoS.ExactlyOnce)
         {
@@ -464,7 +526,7 @@ internal static class PublishCodec
 
         // Throws when the topic is over 65,535 bytes. Summed in a long: the properties may be as large as the payload.
         long length = FieldSize.Utf8String(fields.Topic)
-            + MeasurePropertySection(fields.MessageExpiryInterval.HasValue, fields.Properties.Length);
+            + MeasurePropertySection(fields.MessageExpiryInterval.HasValue, propertiesLength);
         if (hasIdentifier)
         {
             length += IdentifierSize;

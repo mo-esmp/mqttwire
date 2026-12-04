@@ -227,7 +227,7 @@ Topic with a wildcard, is a protocol error (`0x82`).
 
 | Property | Treatment |
 |---|---|
-| Message Expiry Interval (in a PUBLISH) | Passed to the host with the publish, and by the client to its message handler (`MqttPublish.MessageExpiryInterval`). The server does nothing with it itself. `MqttTopicRouter` keeps a retained message no longer than it says, and sends a publish on, live or retained, with what is left of it; a live publish whose interval is 0 has expired and is sent to nobody. |
+| Message Expiry Interval (in a PUBLISH) | Passed to the host with the publish, and by the client to its message handler (`MqttPublish.MessageExpiryInterval`). The server does nothing with it itself. `MqttTopicRouter` keeps a retained message no longer than it says, and sends a publish on, live or retained, with what is left of it, counted once for all the subscribers of a live publish: none is sent it once it has passed; a live publish whose interval is 0 has expired and is sent to nobody. |
 | Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Property (in a PUBLISH) | Passed to the host with the publish, and by the client to its message handler (`MqttPublish`). The server does nothing with them itself; it does not check that a payload marked UTF-8 is UTF-8, which MQTT allows. `MqttTopicRouter` sends them on, unaltered, live and retained. |
 | Topic Alias | Refused: DISCONNECT `0x94`. A Topic Alias of 0 is a protocol error (`0x82`). |
 | Subscription Identifier in a PUBLISH | Protocol error (`0x82`). |
@@ -263,7 +263,8 @@ a subscriber that asked for Retain As Published. A message handed over with prop
 (`TrySend` with an `MqttMessageProperties`, which `MqttTopicRouter` uses for a publish it sends
 on) carries them, unaltered, behind the Message Expiry Interval; they count against
 `MaxOutgoingBytes` and in the packet's size, and its user properties are never left out to make
-it fit. Acknowledgements and
+it fit. The header of such a message is encoded into a buffer of its own size, which may pass
+64 KiB: its topic and its properties, and up to 18 bytes of framing. Acknowledgements and
 DISCONNECT carry a reason code and, for a refusal, a Reason String of at most 256 bytes.
 
 **CONNECT, written by the client**

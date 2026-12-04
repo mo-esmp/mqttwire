@@ -446,6 +446,7 @@ public sealed partial class MqttTopicRouter
     /// </param>
     /// <param name="expiresIn">
     /// What is left of the message's lifetime, more than zero; <see langword="null"/> for one that does not expire.
+    /// It is counted from the start of this call, once for all the members (<see cref="FanOutLifetime"/>).
     /// </param>
     /// <param name="except">
     /// A member that is skipped whatever it asked for, or <see langword="null"/>.
@@ -457,12 +458,13 @@ public sealed partial class MqttTopicRouter
     /// <returns>
     /// The number of members that took the message.
     /// </returns>
-    private static int Send(TopicRoute route, ReadOnlySpan<byte> source, in PropertyBlock sourceProperties,
+    private int Send(TopicRoute route, ReadOnlySpan<byte> source, in PropertyBlock sourceProperties,
         ReadOnlyMemory<byte> payload, MqttMessageProperties properties, bool copy, MqttQoS qos, bool retain,
         TimeSpan? expiresIn, MqttWireConnection? except, MqttWireConnection? publisher)
     {
         MqttTopic topic = route.Topic;
         int taken = 0;
+        FanOutLifetime lifetime = new(_time, expiresIn);
 
         // The members as they are now. One that joins meanwhile takes a slot behind these or a slot of a newer
         // array, and is not sent this message, also when it is a connection that left a slot of these a moment
@@ -498,10 +500,16 @@ public sealed partial class MqttTopicRouter
 
             MqttQoS granted = (MqttQoS)(options & SubscribeCodec.QosMask);
             bool asPublished = retain && (options & SubscribeCodec.RetainAsPublishedFlag) != 0;
-            if (connection.SendRouted(topic, payload, qos < granted ? qos : granted, asPublished, expiresIn, properties)
-                == MqttSendResult.Taken)
+            MqttSendResult result = connection.SendRouted(topic, payload, qos < granted ? qos : granted, asPublished,
+                lifetime, properties);
+            if (result == MqttSendResult.Taken)
             {
                 taken++;
+            }
+            else if (result == MqttSendResult.Expired)
+            {
+                // The lifetime has passed, and the clock does not go back: no member after this one is sent it.
+                break;
             }
         }
 

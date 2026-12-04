@@ -56,9 +56,11 @@ public class RouterBenchmarks
     private readonly SnapshotTable _snapshots = new();
 
     /// <summary>
-    /// The router.
+    /// The router, on the server's clock, as a host's router and server share <see cref="TimeProvider.System"/>;
+    /// made in setup.
     /// </summary>
-    private readonly MqttTopicRouter _router = new();
+    // Set in [GlobalSetup], before any benchmark runs, so it is never read as null.
+    private MqttTopicRouter _router = null!;
 
     /// <summary>
     /// Gets or sets the number of connections subscribed to the topic.
@@ -75,6 +77,7 @@ public class RouterBenchmarks
         // A Message Expiry Interval of 3,600 seconds in front of the properties of a request.
         _properties = [0x02, 0x00, 0x00, 0x0E, 0x10, .. BenchPackets.EncodeProperties()];
         _server = new ServerConnections();
+        _router = new MqttTopicRouter(new MqttTopicRouterOptions(), _server.Time);
         for (int i = 0; i < Subscribers; i++)
         {
             MqttWireConnection connection = _server.Connect($"c{i}");

@@ -33,8 +33,10 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   `MqttWireReconnectingClient`, write `expiresIn` as the Message Expiry Interval and the
   properties of the new `MqttPublishProperties`: the Payload Format Indicator, Content Type,
   Response Topic, Correlation Data and user properties. They are checked and encoded before the
-  call returns; a bad one throws and nothing is sent. The overloads without them send the same
-  bytes as before
+  call returns; a bad one throws and nothing is sent, as does a call whose user properties
+  another thread changes while it runs. The properties are encoded straight into the packet,
+  whatever their size. The overloads without them send the same bytes as before, and the
+  reconnecting client's take the same path as `MqttWireClient`'s
   ([the design](docs/specs/2026-12-03-publish-properties-design.md),
   [the measurement](docs/bench/2026-12-publish-properties.md)).
 
@@ -94,12 +96,17 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
 - **Changed: `MqttTopicRouter` sends a publish on with its properties** (#38): `Publish(publish)` and
   `PublishFrom(publisher, publish)` send what is left of its Message Expiry Interval and its
   other properties, unaltered, where they sent neither before; a retained message keeps its
-  properties and a subscriber is sent them. A live publish whose Message Expiry Interval is 0
-  has expired, and is sent to nobody.
+  properties and a subscriber is sent them. The lifetime is counted once for all the
+  subscribers: each is sent what is left of it when its turn comes, and once it has passed
+  nobody further is sent the message. A live publish whose Message Expiry Interval is 0 has
+  expired, and is sent to nobody.
 - **Changed: the properties count against the limits** (#38): those of a delivery against
   `MaxOutgoingBytes`, with its topic and its payload, and in the packet's size; those of a
   retained message against `MaxRetainedBytes`, and a retained publish whose properties differ is
-  `Stored`, not `Unchanged`. A waiting delivery's slot grows from 32 bytes to 40.
+  `Stored`, not `Unchanged`. A waiting delivery's slot grows from 32 bytes to 40. The header of
+  a delivery with properties is encoded into a buffer of its own size: its topic and its
+  properties, at most `MaxOutgoingBytes`, and up to 18 bytes of framing, held in the next power
+  of two.
 - The `GroupChat` sample passes the subscription's options to its router and sends with
   `PublishFrom`.
 

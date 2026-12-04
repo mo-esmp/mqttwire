@@ -440,8 +440,18 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="qos"/> is above 2.
     /// </exception>
-    public ValueTask<MqttRequestResult> PublishAsync(string topic, ReadOnlyMemory<byte> payload, MqttQoS qos) =>
-        PublishAsync(topic, payload, qos, expiresIn: null, default);
+    public ValueTask<MqttRequestResult> PublishAsync(string topic, ReadOnlyMemory<byte> payload, MqttQoS qos)
+    {
+        // The client's own overload without properties: the most common publish measures none.
+        if (_current is MqttWireClient client)
+        {
+            return client.PublishAsync(topic, payload, qos);
+        }
+
+        // Checked here too, so that a caller's bug does not depend on the network.
+        CheckPublish(topic, qos);
+        return NotConnected();
+    }
 
     /// <summary>
     /// Publishes a message with a lifetime and properties on the current connection, as
@@ -525,8 +535,19 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="qos"/> is above 2.
     /// </exception>
-    public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, out MqttRequestStatus failure) =>
-        TryPublish(topic, payload, qos, expiresIn: null, default, out failure);
+    public bool TryPublish(string topic, ReadOnlySpan<byte> payload, MqttQoS qos, out MqttRequestStatus failure)
+    {
+        // The client's own overload without properties: the most common publish measures none.
+        if (_current is MqttWireClient client)
+        {
+            return client.TryPublish(topic, payload, qos, out failure);
+        }
+
+        // Checked here too, so that a caller's bug does not depend on the network.
+        CheckPublish(topic, qos);
+        failure = MqttRequestStatus.NotConnected;
+        return false;
+    }
 
     /// <summary>
     /// Publishes a message with a lifetime and properties on the current connection and reports only whether it was
@@ -612,17 +633,62 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     private static void CheckPublish(string topic, MqttQoS qos, TimeSpan? expiresIn,
         in MqttPublishProperties properties)
     {
+        ThrowIfNoTopicOrNoQoS(topic, qos);
+
+        // In the client's order: the lifetime, the properties, then the topic.
+        _ = Lifetimes.ToMessageExpiry(expiresIn);
+        _ = PublishPropertiesWriter.Measure(properties);
+        TopicChecks.ThrowIfInvalidTopicName(topic, ArrayPool<byte>.Shared);
+    }
+
+    /// <summary>
+    /// Checks the arguments of a publish without properties as <see cref="MqttWireClient"/> does, for a call made
+    /// without a connection. Allocates nothing.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> cannot be a topic name.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2.
+    /// </exception>
+    private static void CheckPublish(string topic, MqttQoS qos)
+    {
+        ThrowIfNoTopicOrNoQoS(topic, qos);
+        TopicChecks.ThrowIfInvalidTopicName(topic, ArrayPool<byte>.Shared);
+    }
+
+    /// <summary>
+    /// Checks the two arguments every publish checks first, in the client's order.
+    /// </summary>
+    /// <param name="topic">
+    /// The topic name.
+    /// </param>
+    /// <param name="qos">
+    /// The quality of service.
+    /// </param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topic"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2.
+    /// </exception>
+    private static void ThrowIfNoTopicOrNoQoS(string topic, MqttQoS qos)
+    {
         ArgumentNullException.ThrowIfNull(topic);
         if (qos > MqttQoS.ExactlyOnce)
         {
             // Not ThrowIfGreaterThan: an enum is not IComparable<T>, and a cast would name "(byte)qos".
             throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
         }
-
-        // In the client's order: the lifetime, the properties, then the topic.
-        _ = Lifetimes.ToMessageExpiry(expiresIn);
-        _ = PublishPropertiesWriter.Measure(properties);
-        TopicChecks.ThrowIfInvalidTopicName(topic, ArrayPool<byte>.Shared);
     }
 
     /// <summary>

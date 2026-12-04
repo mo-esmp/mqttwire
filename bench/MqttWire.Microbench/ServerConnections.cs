@@ -41,6 +41,11 @@ internal sealed class ServerConnections
     }
 
     /// <summary>
+    /// Gets the server's clock, which stands still, for a router that shares it as a host's does.
+    /// </summary>
+    public TimeProvider Time => _server.Time;
+
+    /// <summary>
     /// Connects a client and returns the server's connection for it.
     /// </summary>
     /// <param name="clientId">

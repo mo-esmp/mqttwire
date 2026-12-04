@@ -353,11 +353,25 @@ public sealed partial class MqttWireConnection
     /// <returns>
     /// The second, rounded down, and at least 1: 0 stands for a message that does not expire.
     /// </returns>
-    private uint GetEndSecond(TimeSpan lifetime)
+    private uint GetEndSecond(TimeSpan lifetime) => GetEndSecond(lifetime, _server.Time.GetTimestamp());
+
+    /// <summary>
+    /// Gives the second in which a lifetime that starts at a moment ends, for a caller that has read the clock
+    /// already.
+    /// </summary>
+    /// <param name="lifetime">
+    /// The lifetime, more than zero; more than <see cref="Lifetimes.Longest"/> is taken as that.
+    /// </param>
+    /// <param name="now">
+    /// A timestamp of the server's clock, read now.
+    /// </param>
+    /// <returns>
+    /// The second, rounded down, and at least 1: 0 stands for a message that does not expire.
+    /// </returns>
+    private uint GetEndSecond(TimeSpan lifetime, long now)
     {
-        TimeProvider time = _server.Time;
         TimeSpan bounded = lifetime > Lifetimes.Longest ? Lifetimes.Longest : lifetime;
-        long end = time.GetTimestamp() + Lifetimes.ToTimestampLength(bounded, time.TimestampFrequency);
+        long end = now + Lifetimes.ToTimestampLength(bounded, _server.Time.TimestampFrequency);
         return Math.Max(1u, GetSecond(end));
     }
 

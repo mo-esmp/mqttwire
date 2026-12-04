@@ -510,21 +510,34 @@ public sealed partial class MqttWireConnection
     /// <param name="retain">
     /// The retain flag to write.
     /// </param>
-    /// <param name="expiresIn">
-    /// What is left of the message's lifetime, more than zero; <see langword="null"/> for one that does not expire.
+    /// <param name="lifetime">
+    /// The message's lifetime, started once for all the members of the route; one that does not expire costs no
+    /// look at the clock, and one that does costs one.
     /// </param>
     /// <param name="properties">
     /// The properties to send, which the router keeps unchanged.
     /// </param>
     /// <returns>
-    /// As for <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?, MqttMessageProperties)"/>.
+    /// As for <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?, MqttMessageProperties)"/>;
+    /// <see cref="MqttSendResult.Expired"/> when the lifetime has passed, and nothing changes.
     /// </returns>
     internal MqttSendResult SendRouted(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
-        TimeSpan? expiresIn, MqttMessageProperties properties)
+        in FanOutLifetime lifetime, MqttMessageProperties properties)
     {
         Debug.Assert(!topic.IsDefault && qos <= MqttQoS.ExactlyOnce, "The router checked the topic and the QoS.");
-        Debug.Assert(expiresIn is not { } left || left > TimeSpan.Zero, "The router dropped an expired message.");
-        uint expiresAtSecond = expiresIn is { } lifetime ? GetEndSecond(lifetime) : 0;
+        uint expiresAtSecond = 0;
+        if (lifetime.Expires)
+        {
+            TimeProvider time = _server.Time;
+            long now = time.GetTimestamp();
+            if (!lifetime.TryGetLeft(time, now, out TimeSpan left))
+            {
+                return MqttSendResult.Expired;
+            }
+
+            expiresAtSecond = GetEndSecond(left, now);
+        }
+
         MqttQoS maxQoS = _server.Options.MaxQoS;
         return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond, properties);
     }

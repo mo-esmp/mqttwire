@@ -628,6 +628,9 @@ public sealed class PropertyBlockTests
         "26 00 01 61 00 00 26 00 01 62 00 00 03 00 01 74",
         true)]
     [InlineData("0B 0B 81 01 02 00 00 00 3C 23 00 01", "", true)]
+    [InlineData("0E 01 01 26 00 01 6B 00 01 76 02 00 00 00 3C", "01 01 26 00 01 6B 00 01 76", true)]
+    [InlineData("0E 01 01 02 00 00 00 3C 26 00 01 6B 00 01 76", "01 01 26 00 01 6B 00 01 76", true)]
+    [InlineData("05 02 00 00 00 3C", "", true)]
     [InlineData("0B 01 01 03 00 01 74 09 00 02 01 02", "01 01 03 00 01 74 09 00 02 01 02", false)]
     [InlineData("00", "", false)]
     public void CopyForwardedTo_PublishProperties_LeavesOutThoseNotSentOnAndKeepsTheOrder(string block,
@@ -698,6 +701,39 @@ public sealed class PropertyBlockTests
         }
 
         pairs.ShouldBe([("a", "b"), ("a", string.Empty)]);
+    }
+
+    /// <summary>
+    /// Proves that the lookups over validated bytes without a presence mask, which a kept copy is read with, find
+    /// what a block that was read finds for every property, the first of a repeated one included, and nothing in no
+    /// bytes, and that each looks only at a property of its own kind.
+    /// </summary>
+    [Fact]
+    public void TryGetValidated_BytesOfABlockThatWasRead_FindTheSame()
+    {
+        // Arrange: Payload Format Indicator 1, Content Type "t", Response Topic "r", Correlation Data 01 02, the
+        // user property a=b, and Subscription Identifiers 5 and 6.
+        byte[] bytes = Hex.Parse("1A 01 01 03 00 01 74 08 00 01 72 09 00 02 01 02 26 00 01 61 00 01 62 0B 05 0B 06");
+        MqttReader reader = new(bytes);
+        PropertyBlock.TryRead(ref reader, PropertyContext.Publish, out PropertyBlock read).ShouldBe(MqttReasonCode.Success);
+        ReadOnlySpan<byte> validated = bytes.AsSpan(1);
+
+        // Act and Assert
+        foreach (PropertyId id in Enum.GetValues<PropertyId>())
+        {
+            bool foundInteger = PropertyBlock.TryGetValidatedInteger(validated, id, out uint number);
+            foundInteger.ShouldBe(read.TryGetInteger(id, out uint readNumber), id.ToString());
+            number.ShouldBe(readNumber);
+            bool foundBytes = PropertyBlock.TryGetValidatedBytes(validated, id, out ReadOnlySpan<byte> value);
+            foundBytes.ShouldBe(read.TryGetBytes(id, out ReadOnlySpan<byte> readValue), id.ToString());
+            value.ToArray().ShouldBe(readValue.ToArray());
+            PropertyBlock.TryGetValidatedInteger([], id, out _).ShouldBeFalse();
+            PropertyBlock.TryGetValidatedBytes([], id, out _).ShouldBeFalse();
+        }
+
+        PropertyBlock.TryGetValidatedInteger(validated, PropertyId.SubscriptionIdentifier, out uint first).ShouldBeTrue();
+        first.ShouldBe(5u);
+        PropertyBlock.TryGetValidatedBytes(validated, PropertyId.UserProperty, out _).ShouldBeFalse();
     }
 
     /// <summary>

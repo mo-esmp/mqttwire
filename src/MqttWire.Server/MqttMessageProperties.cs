@@ -11,7 +11,8 @@ namespace MqttWire.Server;
 /// </summary>
 /// <remarks>
 /// It never holds a Message Expiry Interval, which is passed apart as a lifetime, a Subscription Identifier or a
-/// Topic Alias. The readers walk the bytes on each call; a host that reads a property often keeps what it read.
+/// Topic Alias. Each reader walks the bytes on each call, as far as the property it reads; a host that reads a
+/// property often keeps what it read.
 /// </remarks>
 [StructLayout(LayoutKind.Auto)]
 public readonly struct MqttMessageProperties
@@ -45,38 +46,37 @@ public readonly struct MqttMessageProperties
     /// Gets what the payload is, the Payload Format Indicator; <see cref="MqttPayloadFormat.Unspecified"/> when the
     /// value holds none.
     /// </summary>
-    public MqttPayloadFormat PayloadFormat => Block.PayloadFormat;
+    public MqttPayloadFormat PayloadFormat =>
+        PropertyBlock.TryGetValidatedInteger(_bytes, PropertyId.PayloadFormatIndicator, out uint value)
+            ? (MqttPayloadFormat)value
+            : MqttPayloadFormat.Unspecified;
 
     /// <summary>
     /// Gets the Content Type as UTF-8 bytes; empty when the value holds none, and also for an empty one, which
     /// <see cref="GetContentType"/> tells apart. The bytes are the value's own and never change.
     /// </summary>
-    public ReadOnlySpan<byte> ContentType => Block.GetBytes(PropertyId.ContentType);
+    public ReadOnlySpan<byte> ContentType => GetBytes(PropertyId.ContentType);
 
     /// <summary>
     /// Gets the Response Topic as UTF-8 bytes; empty when the value holds none.
     /// </summary>
-    public ReadOnlySpan<byte> ResponseTopic => Block.GetBytes(PropertyId.ResponseTopic);
+    public ReadOnlySpan<byte> ResponseTopic => GetBytes(PropertyId.ResponseTopic);
 
     /// <summary>
     /// Gets the Correlation Data; empty when the value holds none.
     /// </summary>
-    public ReadOnlySpan<byte> CorrelationData => Block.GetBytes(PropertyId.CorrelationData);
+    public ReadOnlySpan<byte> CorrelationData => GetBytes(PropertyId.CorrelationData);
 
     /// <summary>
     /// Gets the user properties in the order they are sent, repeated names included.
     /// </summary>
-    public MqttUserPropertyEnumerator UserProperties => new(Block.UserProperties);
+    public MqttUserPropertyEnumerator UserProperties => new(new UserPropertyEnumerator(_bytes));
 
     /// <summary>
     /// Gets the wire bytes of the properties, without the length in front of them; empty for none.
     /// </summary>
     internal ReadOnlySpan<byte> Span => _bytes;
 
-    /// <summary>
-    /// Gets the properties as a block the codec reads, rebuilt from the bytes with one walk.
-    /// </summary>
-    private PropertyBlock Block => PropertyBlock.FromValidated(_bytes);
 
     /// <summary>
     /// Checks and encodes the properties of a message, once, to send with it any number of times.
@@ -151,7 +151,7 @@ public readonly struct MqttMessageProperties
     /// <returns>
     /// The Content Type; <see langword="null"/> when the value holds none, and an empty string for an empty one.
     /// </returns>
-    public string? GetContentType() => Block.GetString(PropertyId.ContentType);
+    public string? GetContentType() => GetString(PropertyId.ContentType);
 
     /// <summary>
     /// Gets the Response Topic as a string. Allocates; prefer <see cref="ResponseTopic"/> on hot paths.
@@ -159,5 +159,34 @@ public readonly struct MqttMessageProperties
     /// <returns>
     /// The Response Topic; <see langword="null"/> when the value holds none.
     /// </returns>
-    public string? GetResponseTopic() => Block.GetString(PropertyId.ResponseTopic);
+    public string? GetResponseTopic() => GetString(PropertyId.ResponseTopic);
+
+    /// <summary>
+    /// Gets the first occurrence of a string or binary property, with one walk that stops at it.
+    /// </summary>
+    /// <param name="id">
+    /// The property.
+    /// </param>
+    /// <returns>
+    /// The bytes without their length prefix; empty when the value holds none.
+    /// </returns>
+    private ReadOnlySpan<byte> GetBytes(PropertyId id)
+    {
+        PropertyBlock.TryGetValidatedBytes(_bytes, id, out ReadOnlySpan<byte> value);
+        return value;
+    }
+
+    /// <summary>
+    /// Gets a string property as a string, with one walk that stops at it. Allocates.
+    /// </summary>
+    /// <param name="id">
+    /// The property.
+    /// </param>
+    /// <returns>
+    /// The string; <see langword="null"/> when the value holds none, and an empty string for one of zero bytes.
+    /// </returns>
+    private string? GetString(PropertyId id) =>
+        PropertyBlock.TryGetValidatedBytes(_bytes, id, out ReadOnlySpan<byte> value)
+            ? System.Text.Encoding.UTF8.GetString(value)
+            : null;
 }

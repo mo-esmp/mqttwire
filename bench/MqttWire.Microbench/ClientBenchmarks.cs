@@ -33,6 +33,11 @@ public class ClientBenchmarks
     private static readonly byte[] s_publishQoS1 = [0x32, 0x0A, 0x00, 0x03, 0x61, 0x2F, 0x62, 0x00, 0x01, 0x00, 0x68, 0x69];
 
     /// <summary>
+    /// The largest Correlation Data, 65,535 bytes, of <see cref="PublishQoS0WithLargestCorrelationData"/>.
+    /// </summary>
+    private static readonly byte[] s_largestCorrelationData = new byte[65_535];
+
+    /// <summary>
     /// The payload of every publish, 64 bytes.
     /// </summary>
     private readonly byte[] _payload = new byte[64];
@@ -117,7 +122,7 @@ public class ClientBenchmarks
     /// <summary>
     /// Publishes 64 bytes at QoS 0 with a lifetime of an hour and the properties of a request,
     /// <see cref="BenchPackets.Properties"/>: as <see cref="PublishQoS0"/>, and the properties are measured, checked
-    /// and encoded into the scratch buffer on the stack, then copied into the packet.
+    /// and encoded into the packet.
     /// </summary>
     /// <returns>
     /// The outcome, already completed.
@@ -125,6 +130,18 @@ public class ClientBenchmarks
     [Benchmark]
     public ValueTask<MqttRequestResult> PublishQoS0WithProperties() =>
         _client.PublishAsync(Topic, _payload, MqttQoS.AtMostOnce, TimeSpan.FromHours(1), BenchPackets.Properties);
+
+    /// <summary>
+    /// Publishes 64 bytes at QoS 0 with the largest Correlation Data, 65,535 bytes: the properties are measured and
+    /// encoded into the packet, whose buffer is rented from the pool, and the packet written.
+    /// </summary>
+    /// <returns>
+    /// The outcome, already completed.
+    /// </returns>
+    [Benchmark]
+    public ValueTask<MqttRequestResult> PublishQoS0WithLargestCorrelationData() =>
+        _client.PublishAsync(Topic, _payload, MqttQoS.AtMostOnce, null,
+            new MqttPublishProperties { CorrelationData = s_largestCorrelationData });
 
     /// <summary>
     /// Publishes 64 bytes at QoS 0: the topic is checked and encoded, the packet encoded into a pooled buffer and

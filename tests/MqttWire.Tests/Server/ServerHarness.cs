@@ -330,7 +330,10 @@ internal sealed class ServerHarness
         _linkChecks.OverlappingWrites.ShouldBe(0);
         _linkChecks.FurtherWritesAfterAbort.ShouldBe(0);
         MqttWireServerOptions options = Server.Options;
-        int largestRent = Math.Max(ServerLimits.MaxEncodingBufferBytes,
+        // The header of a delivery with properties is asked for at its own size: its charge, at most the outgoing
+        // limit, and its framing.
+        int largestRent = Math.Max(
+            Math.Max(ServerLimits.MaxEncodingBufferBytes, options.MaxOutgoingBytes + ServerLimits.MaxPublishFramingBytes),
             options.MaxPublishPayloadBytes + ServerLimits.PublishOverheadBytes + 5);
         Counts.LargestRent.ShouldBeLessThanOrEqualTo(largestRent);
         if (Counts is CountingPool shared)

@@ -388,6 +388,36 @@ public sealed class TopicRouterTests
     }
 
     /// <summary>
+    /// Proves that the members of a route share one deadline: the router takes the end of a publish's lifetime once,
+    /// when it starts sending, and stops when it has passed. Of two subscribers and a lifetime of 5 seconds, the
+    /// first is written all 5; the clock moves 6 seconds while that write is made, and the second is sent nothing,
+    /// where it would otherwise have been given a lifetime of its own.
+    /// </summary>
+    [Fact]
+    public void Publish_LifetimePassesDuringAnEarlierWrite_LaterSubscribersAreNotSentIt()
+    {
+        // Arrange: the router's clock and the server's are one clock, as a host's are.
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new(new MqttTopicRouterOptions(), harness.Time);
+        (TestConnection firstLink, MqttWireConnection first) = Open(harness, "c1");
+        (TestConnection secondLink, MqttWireConnection second) = Open(harness, "c2");
+        router.Subscribe(first, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        router.Subscribe(second, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        byte[] packet = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
+            [0x02, 0x00, 0x00, 0x00, 0x05], "hi"u8);
+        firstLink.Link.Writing = _ => harness.Time.Advance(TimeSpan.FromSeconds(6));
+
+        // Act
+        int taken = router.Publish(Decode(packet));
+
+        // Assert
+        taken.ShouldBe(1);
+        firstLink.TakeWritten().ShouldBe(Hex.Parse("30 0D 00 03 61 2F 62 05 02 00 00 00 05 68 69"));
+        secondLink.TakeWritten().ShouldBeEmpty();
+        second.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
     /// Proves that a message whose lifetime is 0 has expired already and is sent to nobody: a publish with a Message
     /// Expiry Interval of 0, through <c>Publish</c> and <c>PublishFrom</c>, and a message of the host's own with a
     /// lifetime of zero or less. Each returns 0.

@@ -362,6 +362,12 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     internal long LastSendTimestamp => Volatile.Read(ref _lastSendTimestamp);
 
     /// <summary>
+    /// Gets the bytes of the publishes handed to the send path whose write has not ended: what
+    /// <see cref="MqttRequestStatus.SendQueueFull"/> is judged by.
+    /// </summary>
+    internal long PendingPublishBytes => Volatile.Read(ref _pendingPublishBytes);
+
+    /// <summary>
     /// Gets the <see cref="TimeProvider.GetTimestamp"/> of the last PINGRESP received, or 0 before the first.
     /// </summary>
     internal long LastPingResponseTimestamp => Volatile.Read(ref _lastPingResponseTimestamp);

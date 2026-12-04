@@ -75,9 +75,21 @@ internal static class ServerLimits
 
     /// <summary>
     /// The largest buffer used to encode one packet for sending, in bytes; the header of a PUBLISH with properties
-    /// is the one exception, rented at its own size.
+    /// is the one exception, rented at its own size: at most what the delivery is charged with against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> (its topic and its properties, for a header) plus
+    /// <see cref="MaxPublishFramingBytes"/>. The array the pool hands out for it is the next power of two, up to
+    /// twice that.
     /// </summary>
     public const int MaxEncodingBufferBytes = 65_536;
+
+    /// <summary>
+    /// The most bytes the header of a PUBLISH the server sends takes beyond the topic and the properties it is
+    /// charged with: the fixed header (5, the type and four bytes of Remaining Length), the topic's length (2), the
+    /// packet identifier (2), the property length (4) and the Message Expiry Interval (5), which is written anew and
+    /// not charged. A host that sets <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> to 65,536 can be asked for
+    /// a header of 65,554 bytes, held in an array of 131,072.
+    /// </summary>
+    public const int MaxPublishFramingBytes = 5 + 2 + 2 + 4 + 5;
 
     /// <summary>
     /// The size of a whole PUBLISH, in bytes, up to which a message's payload is copied behind its header into one
@@ -127,9 +139,8 @@ internal static class ServerLimits
     /// <summary>
     /// The longest topic a host may send to (<see cref="MqttTopic"/>), in UTF-8 bytes: 9 fewer than MQTT allows, so
     /// that the header of a PUBLISH without properties fits one buffer of <see cref="MaxEncodingBufferBytes"/>. A
-    /// header with properties is rented at its own size, which
-    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> bounds. What a client sends is bounded by the packet
-    /// limits instead.
+    /// header with properties is rented at its own size, which <see cref="MaxEncodingBufferBytes"/> bounds. What a
+    /// client sends is bounded by the packet limits instead.
     /// </summary>
     public const int MaxTopicBytes = 65_526;
 
