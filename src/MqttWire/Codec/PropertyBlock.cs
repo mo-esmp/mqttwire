@@ -40,6 +40,27 @@ internal readonly ref struct PropertyBlock
     private const byte TopicName = 3;
 
     /// <summary>
+    /// The presence bits of the properties a PUBLISH that is sent on leaves out: the Message Expiry Interval, which
+    /// is counted down and written anew, and the Subscription Identifier and Topic Alias, which belong to one
+    /// connection.
+    /// </summary>
+    private const ulong NotForwarded = (1UL << (int)PropertyId.MessageExpiryInterval)
+        | (1UL << (int)PropertyId.SubscriptionIdentifier)
+        | (1UL << (int)PropertyId.TopicAlias);
+
+    /// <summary>
+    /// The presence bit of the Message Expiry Interval: of the three a PUBLISH that is sent on leaves out, the only
+    /// one a client's publish brings to the server's host. A Topic Alias closes the connection before the host sees
+    /// the publish, and a Subscription Identifier from a client is a protocol error.
+    /// </summary>
+    private const ulong ExpiryOnly = 1UL << (int)PropertyId.MessageExpiryInterval;
+
+    /// <summary>
+    /// The bytes a Message Expiry Interval takes: its identifier and a four-byte integer. It is not repeatable.
+    /// </summary>
+    private const int ExpirySize = 1 + sizeof(uint);
+
+    /// <summary>
     /// The property table (MQTT 5, 2.2.2.2) indexed by identifier; an unlisted identifier has no allowed context, so it is unknown.
     /// </summary>
     private static readonly Entry[] s_entries = BuildTable();
@@ -76,10 +97,172 @@ internal readonly ref struct PropertyBlock
     public static PropertyBlock Empty => default;
 
     /// <summary>
+    /// Whether the block holds no property at all. A test of the presence mask, which a block that holds any
+    /// property has a bit set in.
+    /// </summary>
+    public bool IsEmpty => _present == 0;
+
+    /// <summary>
     /// The user properties in wire order; enumerating a block without one yields nothing and, as the presence mask
     /// tells, does not walk the block.
     /// </summary>
     public UserPropertyEnumerator UserProperties => Contains(PropertyId.UserProperty) ? new(_properties) : default;
+
+    /// <summary>
+    /// The Payload Format Indicator, or <see cref="MqttPayloadFormat.Unspecified"/> when the block holds none; the
+    /// decoder refused any value above 1.
+    /// </summary>
+    public MqttPayloadFormat PayloadFormat =>
+        TryGetInteger(PropertyId.PayloadFormatIndicator, out uint value) ? (MqttPayloadFormat)value : default;
+
+    /// <summary>
+    /// Whether the block holds a property that a PUBLISH that is sent on leaves out: a Message Expiry Interval, a
+    /// Subscription Identifier or a Topic Alias. A bit test.
+    /// </summary>
+    public bool HoldsNotForwarded => (_present & NotForwarded) != 0;
+
+    /// <summary>
+    /// The number of bytes of the properties that a PUBLISH that is sent on carries: the block, less a Message
+    /// Expiry Interval, a Subscription Identifier and a Topic Alias. A block that holds none of the three, or only
+    /// the Message Expiry Interval, as a client's publish to the server does, is not walked.
+    /// </summary>
+    public int ForwardedLength
+    {
+        get
+        {
+            if (!HoldsNotForwarded)
+            {
+                return _properties.Length;
+            }
+
+            if ((_present & NotForwarded) == ExpiryOnly)
+            {
+                return _properties.Length - ExpirySize;
+            }
+
+            int length = 0;
+            MqttReader reader = new(_properties);
+            while (NextForwarded(ref reader, out ReadOnlySpan<byte> property))
+            {
+                length += property.Length;
+            }
+
+            return length;
+        }
+    }
+
+    /// <summary>
+    /// Wraps the bytes of properties that were validated before, such as those a host or the router keeps, and
+    /// walks them once to rebuild the presence mask, so that the readers work as on a block just read.
+    /// </summary>
+    /// <param name="properties">
+    /// Properties that passed <see cref="TryRead"/> or were written by MqttWire, without the length prefix. They are
+    /// not checked again: bytes of any other kind give unspecified results.
+    /// </param>
+    /// <returns>
+    /// The block; empty for no bytes, which costs no walk.
+    /// </returns>
+    public static PropertyBlock FromValidated(ReadOnlySpan<byte> properties)
+    {
+        ulong present = 0;
+        MqttReader reader = new(properties);
+        while (reader.Remaining > 0)
+        {
+            reader.TryReadByte(out byte id);
+            present |= 1UL << id;
+            ReadValidated(ref reader, s_entries[id].Type, out _, out _);
+        }
+
+        return new PropertyBlock(properties, present);
+    }
+
+    /// <summary>
+    /// Copies the properties that a PUBLISH that is sent on carries, in the order they came
+    /// (<see cref="ForwardedLength"/>). A block that holds none of the three that are left out is one copy; one that
+    /// holds only the Message Expiry Interval is two, around it, after a walk that stops at it.
+    /// </summary>
+    /// <param name="destination">
+    /// Where to copy; at least <see cref="ForwardedLength"/> bytes.
+    /// </param>
+    /// <returns>
+    /// The number of bytes copied, which is <see cref="ForwardedLength"/>.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// The destination is too small; part of the properties may have been copied.
+    /// </exception>
+    public int CopyForwardedTo(Span<byte> destination)
+    {
+        if (!HoldsNotForwarded)
+        {
+            _properties.CopyTo(destination);
+            return _properties.Length;
+        }
+
+        if ((_present & NotForwarded) == ExpiryOnly)
+        {
+            int at = OffsetOf(PropertyId.MessageExpiryInterval);
+            ReadOnlySpan<byte> after = _properties[(at + ExpirySize)..];
+            _properties[..at].CopyTo(destination);
+            after.CopyTo(destination[at..]);
+            return at + after.Length;
+        }
+
+        int written = 0;
+        MqttReader reader = new(_properties);
+        while (NextForwarded(ref reader, out ReadOnlySpan<byte> property))
+        {
+            property.CopyTo(destination[written..]);
+            written += property.Length;
+        }
+
+        return written;
+    }
+
+    /// <summary>
+    /// Tells whether the properties that a PUBLISH that is sent on carries are, byte for byte, those of another
+    /// block of forwarded properties, such as one the router keeps. Allocates nothing, and walks the block as
+    /// <see cref="CopyForwardedTo"/> does.
+    /// </summary>
+    /// <param name="forwarded">
+    /// The bytes to compare with, which hold no property that is left out.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when <see cref="CopyForwardedTo"/> would write exactly these bytes.
+    /// </returns>
+    public bool ForwardedEquals(ReadOnlySpan<byte> forwarded)
+    {
+        if (!HoldsNotForwarded)
+        {
+            return _properties.SequenceEqual(forwarded);
+        }
+
+        if ((_present & NotForwarded) == ExpiryOnly)
+        {
+            if (forwarded.Length != _properties.Length - ExpirySize)
+            {
+                return false;
+            }
+
+            int at = OffsetOf(PropertyId.MessageExpiryInterval);
+            return _properties[..at].SequenceEqual(forwarded[..at])
+                && _properties[(at + ExpirySize)..].SequenceEqual(forwarded[at..]);
+        }
+
+        int offset = 0;
+        MqttReader reader = new(_properties);
+        while (NextForwarded(ref reader, out ReadOnlySpan<byte> property))
+        {
+            if (forwarded.Length - offset < property.Length
+                || !property.SequenceEqual(forwarded.Slice(offset, property.Length)))
+            {
+                return false;
+            }
+
+            offset += property.Length;
+        }
+
+        return offset == forwarded.Length;
+    }
 
     /// <summary>
     /// Reads the length and the whole block, validates it in one pass and moves the reader past it.
@@ -170,12 +353,68 @@ internal readonly ref struct PropertyBlock
     /// </returns>
     public bool TryGetInteger(PropertyId id, out uint value)
     {
-        if (Contains(id) && s_entries[(int)id].Type is not (PropertyType.String or PropertyType.Binary or PropertyType.StringPair) && TryFind(id, out value, out _))
+        if (Contains(id) && IsInteger(id) && TryFind(_properties, id, out value, out _))
         {
             return true;
         }
 
         value = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Gets the first occurrence of a byte, two-byte, four-byte or variable byte integer property in validated bytes
+    /// that have no presence mask, such as those a host keeps: one walk that stops at the first match, instead of
+    /// <see cref="FromValidated"/>'s walk over every property and then the search.
+    /// </summary>
+    /// <param name="properties">
+    /// Properties that passed <see cref="TryRead"/> or were written by MqttWire, without the length prefix. They are
+    /// not checked again: bytes of any other kind give unspecified results.
+    /// </param>
+    /// <param name="id">
+    /// The property to look for.
+    /// </param>
+    /// <param name="value">
+    /// The value, or 0 when the result is <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> if the property is absent or is not an integer property.
+    /// </returns>
+    public static bool TryGetValidatedInteger(ReadOnlySpan<byte> properties, PropertyId id, out uint value)
+    {
+        if ((uint)id < TableLength && IsInteger(id) && TryFind(properties, id, out value, out _))
+        {
+            return true;
+        }
+
+        value = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Gets the first occurrence of a string or binary property in validated bytes that have no presence mask, with
+    /// one walk that stops at the first match, as <see cref="TryGetValidatedInteger"/> does.
+    /// </summary>
+    /// <param name="properties">
+    /// Properties that passed <see cref="TryRead"/> or were written by MqttWire, without the length prefix.
+    /// </param>
+    /// <param name="id">
+    /// The property to look for.
+    /// </param>
+    /// <param name="value">
+    /// The bytes without their length prefix, or empty when the result is <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> if the property is absent or is not a string or binary property.
+    /// </returns>
+    public static bool TryGetValidatedBytes(ReadOnlySpan<byte> properties, PropertyId id, out ReadOnlySpan<byte> value)
+    {
+        if ((uint)id < TableLength && IsBytes(id) && TryFind(properties, id, out _, out value))
+        {
+            return true;
+        }
+
+        value = default;
         return false;
     }
 
@@ -193,7 +432,7 @@ internal readonly ref struct PropertyBlock
     /// </returns>
     public bool TryGetBytes(PropertyId id, out ReadOnlySpan<byte> value)
     {
-        if (Contains(id) && s_entries[(int)id].Type is (PropertyType.String or PropertyType.Binary) && TryFind(id, out _, out value))
+        if (Contains(id) && IsBytes(id) && TryFind(_properties, id, out _, out value))
         {
             return true;
         }
@@ -201,6 +440,33 @@ internal readonly ref struct PropertyBlock
         value = default;
         return false;
     }
+
+    /// <summary>
+    /// Gets the first occurrence of a string or binary property, or an empty span when the block holds none.
+    /// </summary>
+    /// <param name="id">
+    /// The property to look for.
+    /// </param>
+    /// <returns>
+    /// The bytes, without their length prefix.
+    /// </returns>
+    public ReadOnlySpan<byte> GetBytes(PropertyId id)
+    {
+        TryGetBytes(id, out ReadOnlySpan<byte> value);
+        return value;
+    }
+
+    /// <summary>
+    /// Gets the first occurrence of a string property as a string. Allocates.
+    /// </summary>
+    /// <param name="id">
+    /// The property to look for.
+    /// </param>
+    /// <returns>
+    /// The string; <see langword="null"/> when the block holds none, and an empty string for one of zero bytes.
+    /// </returns>
+    public string? GetString(PropertyId id) =>
+        TryGetBytes(id, out ReadOnlySpan<byte> value) ? System.Text.Encoding.UTF8.GetString(value) : null;
 
     /// <summary>
     /// Reads and validates one value of the given type; used only while a block is being validated.
@@ -309,8 +575,34 @@ internal readonly ref struct PropertyBlock
     internal static PropertyType TypeOf(byte id) => s_entries[id].Type;
 
     /// <summary>
-    /// Walks the validated block for the first occurrence of a property.
+    /// Tells whether a property is of an integer type: a byte, a two-byte, a four-byte or a variable byte integer.
     /// </summary>
+    /// <param name="id">
+    /// The property, inside the table.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> for an integer property.
+    /// </returns>
+    private static bool IsInteger(PropertyId id) =>
+        s_entries[(int)id].Type is not (PropertyType.String or PropertyType.Binary or PropertyType.StringPair);
+
+    /// <summary>
+    /// Tells whether a property is a string or binary data.
+    /// </summary>
+    /// <param name="id">
+    /// The property, inside the table.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> for a string or binary property; a user property, a pair, is neither.
+    /// </returns>
+    private static bool IsBytes(PropertyId id) => s_entries[(int)id].Type is (PropertyType.String or PropertyType.Binary);
+
+    /// <summary>
+    /// Walks validated properties for the first occurrence of a property, and stops there.
+    /// </summary>
+    /// <param name="properties">
+    /// The validated properties, without the length prefix.
+    /// </param>
     /// <param name="id">
     /// The property to look for.
     /// </param>
@@ -321,18 +613,19 @@ internal readonly ref struct PropertyBlock
     /// The data if it is a string or binary property, otherwise empty.
     /// </param>
     /// <returns>
-    /// <see langword="false"/> if the property is absent; an empty block returns at once.
+    /// <see langword="false"/> if the property is absent; no properties return at once.
     /// </returns>
-    private bool TryFind(PropertyId id, out uint number, out ReadOnlySpan<byte> bytes)
+    private static bool TryFind(ReadOnlySpan<byte> properties, PropertyId id, out uint number,
+        out ReadOnlySpan<byte> bytes)
     {
         number = 0;
         bytes = default;
-        if (_properties.IsEmpty)
+        if (properties.IsEmpty)
         {
             return false;
         }
 
-        MqttReader reader = new(_properties);
+        MqttReader reader = new(properties);
         while (reader.Remaining > 0)
         {
             reader.TryReadByte(out byte current);
@@ -345,6 +638,62 @@ internal readonly ref struct PropertyBlock
 
         number = 0;
         bytes = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Walks the validated block to the first occurrence of a property it holds, and stops there.
+    /// </summary>
+    /// <param name="id">
+    /// The property, which <see cref="Contains"/> says the block holds.
+    /// </param>
+    /// <returns>
+    /// The offset of its identifier in the block.
+    /// </returns>
+    private int OffsetOf(PropertyId id)
+    {
+        MqttReader reader = new(_properties);
+        while (true)
+        {
+            int start = _properties.Length - reader.Remaining;
+            reader.TryReadByte(out byte current);
+            if (current == (byte)id)
+            {
+                return start;
+            }
+
+            ReadValidated(ref reader, s_entries[current].Type, out _, out _);
+        }
+    }
+
+    /// <summary>
+    /// Walks the validated block to the next property that a PUBLISH that is sent on carries, skipping a Message
+    /// Expiry Interval, a Subscription Identifier and a Topic Alias.
+    /// </summary>
+    /// <param name="reader">
+    /// A reader over <see cref="_properties"/>, positioned at a property; it moves past the property found.
+    /// </param>
+    /// <param name="property">
+    /// The whole property found, its identifier included; empty when the result is <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when no such property is left.
+    /// </returns>
+    private bool NextForwarded(scoped ref MqttReader reader, out ReadOnlySpan<byte> property)
+    {
+        while (reader.Remaining > 0)
+        {
+            int start = _properties.Length - reader.Remaining;
+            reader.TryReadByte(out byte id);
+            ReadValidated(ref reader, s_entries[id].Type, out _, out _);
+            if ((NotForwarded & (1UL << id)) == 0)
+            {
+                property = _properties[start..(_properties.Length - reader.Remaining)];
+                return true;
+            }
+        }
+
+        property = default;
         return false;
     }
 

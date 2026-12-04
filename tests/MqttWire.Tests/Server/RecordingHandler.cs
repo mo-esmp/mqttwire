@@ -1,4 +1,5 @@
-﻿using System.Text;
+﻿using System.Globalization;
+using System.Text;
 using Microsoft.AspNetCore.Http;
 using MqttWire.Server;
 
@@ -52,7 +53,8 @@ internal sealed class RecordingHandler : IMqttWireHandler
     /// <c>"OnPublish c1 a/b hi q0 retain=0"</c> and <c>"OnClosed c1 TakenOver"</c>. A subscription with an option
     /// names it behind the QoS, in this order: <c>" nl"</c> for No Local, <c>" rap"</c> for Retain As Published,
     /// <c>" rh1"</c> or <c>" rh2"</c> for a Retain Handling that is not 0, as in <c>"OnSubscribe c1 a/b q1 nl rh2"</c>.
-    /// A publish with a Message Expiry Interval ends in its seconds, as in <c>"... retain=1 expiry=5"</c>. Taken
+    /// A publish with a Message Expiry Interval ends in its seconds, as in <c>"... retain=1 expiry=5"</c>, and then in
+    /// its other properties, as in <c>"... expiry=5 pf=1 ct=text rt=r/t cd=0102 up=k:v,k:w"</c>. Taken
     /// under the handler's lock, so a test may read it while server threads still add calls.
     /// </summary>
     public List<string> Calls
@@ -269,10 +271,54 @@ internal sealed class RecordingHandler : IMqttWireHandler
             string expiry = publish.MessageExpiryInterval is { } interval
                 ? $" expiry={(long)interval.TotalSeconds}"
                 : string.Empty;
-            Record($"OnPublish {connection.ClientId} {publish.GetTopic()} {payload} q{(int)publish.QoS} retain={(publish.Retain ? 1 : 0)}{expiry}");
+            Record($"OnPublish {connection.ClientId} {publish.GetTopic()} {payload} q{(int)publish.QoS} retain={(publish.Retain ? 1 : 0)}{expiry}{DescribeProperties(publish)}");
         }
 
         return Publish is null ? MqttPublishResult.Accepted : Publish(connection, publish);
+    }
+
+    /// <summary>
+    /// Writes the properties of a publish other than its Message Expiry Interval as the record of
+    /// <see cref="OnPublish"/> ends in them: <c>" pf=1"</c>, <c>" ct=text"</c>, <c>" rt=r/t"</c>,
+    /// <c>" cd=0102"</c> in hex, and <c>" up=k:v,k:w"</c> in the order they were sent, each only when present.
+    /// </summary>
+    /// <param name="publish">
+    /// The message.
+    /// </param>
+    /// <returns>
+    /// The text, empty for a publish without those properties, so that the records of such publishes are unchanged.
+    /// </returns>
+    private static string DescribeProperties(in MqttPublish publish)
+    {
+        StringBuilder text = new();
+        if (publish.PayloadFormat != MqttPayloadFormat.Unspecified)
+        {
+            text.Append(CultureInfo.InvariantCulture, $" pf={(int)publish.PayloadFormat}");
+        }
+
+        if (publish.GetContentType() is { } contentType)
+        {
+            text.Append(" ct=").Append(contentType);
+        }
+
+        if (publish.GetResponseTopic() is { } responseTopic)
+        {
+            text.Append(" rt=").Append(responseTopic);
+        }
+
+        if (!publish.CorrelationData.IsEmpty)
+        {
+            text.Append(" cd=").Append(Convert.ToHexString(publish.CorrelationData));
+        }
+
+        string separator = " up=";
+        foreach (MqttUtf8UserProperty property in publish.UserProperties)
+        {
+            text.Append(separator).Append(property.GetName()).Append(':').Append(property.GetValue());
+            separator = ",";
+        }
+
+        return text.ToString();
     }
 
     /// <summary>

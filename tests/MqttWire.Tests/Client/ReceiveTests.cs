@@ -67,6 +67,92 @@ public sealed class ReceiveTests
     }
 
     /// <summary>
+    /// Proves that the handler reads each property of a PUBLISH as it was sent: the Payload Format Indicator, the
+    /// Content Type and Response Topic as bytes and as strings, the Correlation Data, and the user properties in
+    /// order, a repeated name included.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Read_PublishWithEveryProperty_HandsOnEachProperty()
+    {
+        // Arrange
+        List<string> seen = [];
+        List<MqttWireUserProperty> userProperties = [];
+        ClientHarness harness = ClientHarness.Create(onMessage: (in message) =>
+        {
+            seen.Add(message.PayloadFormat.ToString());
+            seen.Add(System.Text.Encoding.UTF8.GetString(message.ContentType));
+            seen.Add(message.GetContentType()!);
+            seen.Add(System.Text.Encoding.UTF8.GetString(message.ResponseTopic));
+            seen.Add(message.GetResponseTopic()!);
+            seen.Add(Convert.ToHexString(message.CorrelationData));
+            foreach (MqttUtf8UserProperty property in message.UserProperties)
+            {
+                seen.Add(property.GetName() + "=" + property.GetValue());
+                userProperties.Add(property.ToUserProperty());
+            }
+        });
+        await harness.ConnectAsync(ClientPackets.ConnAckAccepted);
+        harness.NextPacket();
+
+        // Act
+        // Topic "a/b"; Payload Format Indicator 1, Content Type "text", Response Topic "r/1", Correlation Data 01 02,
+        // user properties k=v, k=w and n=""; payload "hi".
+        harness.Link.Deliver(Hex.Parse(
+            "30 30 00 03 61 2F 62 28 01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 "
+            + "26 00 01 6B 00 01 76 26 00 01 6B 00 01 77 26 00 01 6E 00 00 68 69"));
+
+        // Assert
+        seen.ShouldBe(["Utf8", "text", "text", "r/1", "r/1", "0102", "k=v", "k=w", "n="]);
+        userProperties.ShouldBe([new("k", "v"), new("k", "w"), new("n", string.Empty)]);
+    }
+
+    /// <summary>
+    /// Proves that a PUBLISH without properties reads none: the format unspecified, every span empty, every string
+    /// <see langword="null"/> and no user property; and that an empty Content Type reads empty as bytes and "" as a
+    /// string.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Read_PublishWithoutProperties_ReadsEmptyAndNull()
+    {
+        // Arrange
+        List<string> seen = [];
+        ClientHarness harness = ClientHarness.Create(onMessage: (in message) =>
+        {
+            int userProperties = 0;
+            foreach (MqttUtf8UserProperty property in message.UserProperties)
+            {
+                userProperties += property.Name.Length + 1;
+            }
+
+            seen.Add(string.Join(
+                '|',
+                message.PayloadFormat,
+                message.ContentType.Length,
+                message.GetContentType() ?? "null",
+                message.ResponseTopic.Length,
+                message.GetResponseTopic() ?? "null",
+                message.CorrelationData.Length,
+                userProperties));
+        });
+        await harness.ConnectAsync(ClientPackets.ConnAckAccepted);
+        harness.NextPacket();
+
+        // Act
+        // Topic "a/b" and payload "hi": with no property, then with a Content Type of zero bytes.
+        harness.Link.Deliver(Hex.Parse("30 08 00 03 61 2F 62 00 68 69"));
+        harness.Link.Deliver(Hex.Parse("30 0B 00 03 61 2F 62 03 03 00 00 68 69"));
+
+        // Assert
+        seen.ShouldBe(["Unspecified|0|null|0|null|0|0", "Unspecified|0||0|null|0|0"]);
+    }
+
+    /// <summary>
     /// Proves a QoS 1 PUBLISH is handed on, then answered with PUBACK.
     /// </summary>
     [Fact]

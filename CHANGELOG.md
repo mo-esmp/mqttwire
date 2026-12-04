@@ -21,6 +21,24 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
 - **`MqttSubscribeOptions` and `MqttRetainHandling`** (#37): what a client asks for one filter
   of a SUBSCRIBE, which the server now hands to a host. The client itself still subscribes with
   a QoS and no option, and still publishes without the retain flag.
+- **`MqttPublish` reads the other properties of a PUBLISH** (#38): `PayloadFormat` (the new
+  `MqttPayloadFormat`), `ContentType` and `ResponseTopic` as UTF-8 bytes, with
+  `GetContentType()` and `GetResponseTopic()` for strings, `CorrelationData`, and
+  `UserProperties`, which enumerates `MqttUtf8UserProperty` values in order. They read the same
+  in the server's `OnPublish` and in the client's message handler, are read from the packet
+  only when asked for, and allocate nothing but the strings. They were ignored before.
+- **The client publishes with a lifetime and properties** (#38): the overloads
+  `PublishAsync(topic, payload, qos, expiresIn, properties)` and
+  `TryPublish(topic, payload, qos, expiresIn, properties, out failure)`, on `MqttWireClient` and
+  `MqttWireReconnectingClient`, write `expiresIn` as the Message Expiry Interval and the
+  properties of the new `MqttPublishProperties`: the Payload Format Indicator, Content Type,
+  Response Topic, Correlation Data and user properties. They are checked and encoded before the
+  call returns; a bad one throws and nothing is sent, as does a call whose user properties
+  another thread changes while it runs. The properties are encoded straight into the packet,
+  whatever their size. The overloads without them send the same bytes as before, and the
+  reconnecting client's take the same path as `MqttWireClient`'s
+  ([the design](docs/specs/2026-12-03-publish-properties-design.md),
+  [the measurement](docs/bench/2026-12-publish-properties.md)).
 
 ### MqttWire.Server
 
@@ -66,6 +84,29 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   [the measurement](docs/bench/2026-12-retained-messages.md)).
 - **`MqttTopic.Utf8` is public, and `MqttTopic.ToString()` gives the topic** (#37), so that a
   host can read a topic it holds.
+- **A host can keep and send the properties of a message** (#38): the new
+  `MqttMessageProperties` holds them, from `CopyFrom(publish)` or `Create(properties)`, and
+  reads them back; the overload
+  `TrySend(topic, payload, qos, retain, expiresIn, properties)` writes them, unaltered, behind
+  the Message Expiry Interval. A message without them has no property but its lifetime, as
+  before. `MqttTopicRouter.Publish(topic, payload, qos, expiresIn, properties, except)` sends a
+  host's own message with them, `Retain(topic, payload, qos, expiresIn, properties)` keeps them,
+  and `MqttRetainedMessage.Properties` hands them out.
+
+- **Changed: `MqttTopicRouter` sends a publish on with its properties** (#38): `Publish(publish)` and
+  `PublishFrom(publisher, publish)` send what is left of its Message Expiry Interval and its
+  other properties, unaltered, where they sent neither before; a retained message keeps its
+  properties and a subscriber is sent them. The lifetime is counted once for all the
+  subscribers: each is sent what is left of it when its turn comes, and once it has passed
+  nobody further is sent the message. A live publish whose Message Expiry Interval is 0 has
+  expired, and is sent to nobody.
+- **Changed: the properties count against the limits** (#38): those of a delivery against
+  `MaxOutgoingBytes`, with its topic and its payload, and in the packet's size; those of a
+  retained message against `MaxRetainedBytes`, and a retained publish whose properties differ is
+  `Stored`, not `Unchanged`. A waiting delivery's slot grows from 32 bytes to 40. The header of
+  a delivery with properties is encoded into a buffer of its own size: its topic and its
+  properties, at most `MaxOutgoingBytes`, and up to 18 bytes of framing, held in the next power
+  of two.
 - The `GroupChat` sample passes the subscription's options to its router and sends with
   `PublishFrom`.
 

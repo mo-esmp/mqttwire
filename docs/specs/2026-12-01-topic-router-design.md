@@ -20,6 +20,11 @@ issue #37, amends section 2 (the router now keeps retained messages, and honours
 Handling, Retain As Published and No Local) and section 5 (its new members). The text below is
 as it was approved.
 
+Amended since: [the properties of a PUBLISH](2026-12-03-publish-properties-design.md), for
+issue #38, amends section 5: the router sends a publish on with what is left of its lifetime and
+its other properties, unaltered, and does not send on a live publish whose lifetime is 0; a
+retained message keeps its properties. The text below is as it was approved.
+
 ## 1. Intent
 
 MqttWire does no routing between clients (design 3). A host that wants clients to talk to each

@@ -3,9 +3,9 @@
 namespace MqttWire.Server.Internal;
 
 /// <summary>
-/// A message the host handed to <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, kept until it has been written. The topic
-/// and the payload are the host's memory (design 6.8 rule 2): they are referenced, never copied into a pool and
-/// never changed.
+/// A message the host handed to <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, kept until it has been written. The topic,
+/// the payload and the properties are the host's memory (design 6.8 rule 2): they are referenced, never copied into a
+/// pool and never changed.
 /// </summary>
 /// <param name="Topic">
 /// The topic of the message.
@@ -24,9 +24,13 @@ namespace MqttWire.Server.Internal;
 /// When the message's lifetime ends, as a whole second of the server's clock counted from the server's start
 /// (<see cref="MqttWireServer.StartedAt"/>); 0 for a message that does not expire. A message that waits until that
 /// second is dropped instead of written. It is kept in whole seconds, which is what a Message Expiry Interval is
-/// counted in, so that it fits the four bytes the value still had spare: a waiting message stays 32 bytes. The end
-/// is rounded down, so a message is never written after its time and can be dropped up to a second before it.
+/// counted in, so that it fits the four bytes the value still had spare. The end is rounded down, so a message is
+/// never written after its time and can be dropped up to a second before it.
+/// </param>
+/// <param name="Properties">
+/// The properties the PUBLISH carries beside its lifetime, the host's or the router's array, referenced and never
+/// pooled, as the payload is. With them a waiting message is 40 bytes.
 /// </param>
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct PendingDelivery(MqttTopic Topic, ReadOnlyMemory<byte> Payload, MqttQoS QoS,
-    bool Retain = false, uint ExpiresAtSecond = 0);
+    bool Retain = false, uint ExpiresAtSecond = 0, MqttMessageProperties Properties = default);

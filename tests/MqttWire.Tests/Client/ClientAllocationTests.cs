@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Reflection;
+using MqttWire.Tests.Codec;
 using MqttWire.Tests.Link;
 
 namespace MqttWire.Tests.Client;
@@ -33,6 +34,30 @@ public sealed class ClientAllocationTests
     /// The payload of the publishes these tests send, "hi".
     /// </summary>
     private static readonly byte[] s_hi = "hi"u8.ToArray();
+
+    /// <summary>
+    /// The Correlation Data of the publishes with properties, 01 02.
+    /// </summary>
+    private static readonly byte[] s_correlationData = [1, 2];
+
+    /// <summary>
+    /// The user property of the publishes with properties, k=v.
+    /// </summary>
+    private static readonly MqttWireUserProperty[] s_userProperties = [new("k", "v")];
+
+    /// <summary>
+    /// The lifetime of the publishes with properties, 60 seconds.
+    /// </summary>
+    private static readonly TimeSpan? s_lifetime = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// A PUBLISH of "hi" to "a/b" at QoS 0 with the Message Expiry Interval 60, Payload Format Indicator 1, Content
+    /// Type "text", Response Topic "r/1", Correlation Data 01 02 and the user property k=v, in the order the client
+    /// writes them.
+    /// </summary>
+    private static readonly byte[] s_publishWithProperties = Hex.Parse(
+        "30 28 00 03 61 2F 62 20 02 00 00 00 3C 01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 "
+        + "26 00 01 6B 00 01 76 68 69");
 
     /// <summary>
     /// Whether the client's assembly was built with optimizations, as it ships. A Debug build compiles every async
@@ -98,6 +123,48 @@ public sealed class ClientAllocationTests
         // Assert
         AssertNothingAllocated(after - before);
         seconds.ShouldBe(2 * Iterations * 5);
+        harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that receiving a PUBLISH with every property a publisher sends and reading each of them in
+    /// <c>OnMessage</c>, the user properties through their enumerator, allocates nothing in an optimized build: every
+    /// property is read from the packet's bytes when it is asked for.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Receive_PublishReadingEveryProperty_AllocatesNothing()
+    {
+        // Arrange
+        long read = 0;
+        ClientHarness harness = await ConnectAsync((in message) =>
+        {
+            read += (int)message.PayloadFormat + message.ContentType.Length + message.ResponseTopic.Length
+                + message.CorrelationData.Length;
+            foreach (MqttUtf8UserProperty property in message.UserProperties)
+            {
+                read += property.Name.Length + property.Value.Length;
+            }
+        });
+        MemoryLink link = harness.Link;
+
+        // Topic "a/b"; Payload Format Indicator 1, Content Type "text", Response Topic "r/1", Correlation Data 01 02,
+        // user properties k=v and k=w; payload "hi". Each message reads 1 + 4 + 3 + 2 + 4 = 14 bytes.
+        byte[] packet = Hex.Parse(
+            "30 2A 00 03 61 2F 62 22 01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 "
+            + "26 00 01 6B 00 01 76 26 00 01 6B 00 01 77 68 69");
+        DeliverEach(link, packet);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, packet);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        read.ShouldBe(2 * Iterations * 14);
         harness.Client.IsConnected.ShouldBeTrue();
     }
 
@@ -223,6 +290,66 @@ public sealed class ClientAllocationTests
         AssertNothingAllocated(after - before);
         link.TakeWritten().ShouldBe(Repeat(ClientPackets.PublishQoS0, Iterations));
         harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a QoS 0 <c>PublishAsync</c> with a lifetime and every property a client sends allocates nothing in
+    /// an optimized build: the properties are checked, measured and encoded into a scratch buffer on the stack.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task PublishAsync_QoS0WithLifetimeAndProperties_AllocatesNothing()
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync(null);
+        MemoryLink link = harness.Link;
+        PublishEachWithProperties(harness.Client);
+        link.TakeWritten();
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        PublishEachWithProperties(harness.Client);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        link.TakeWritten().ShouldBe(Repeat(s_publishWithProperties, Iterations));
+        harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a QoS 1 <c>TryPublish</c> with a lifetime and every property a client sends, and its PUBACK,
+    /// allocate nothing in an optimized build.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TryPublish_QoS1WithLifetimeAndPropertiesAndPubAck_AllocatesNothing()
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync(null);
+        MqttWireClient client = harness.Client;
+        MemoryLink link = harness.Link;
+        link.DiscardsWritten = true;
+        byte[] pubAck = [0x40, 0x02, 0x00, 0x00];
+        int taken = PublishAndAcknowledgeEach(client, link, pubAck, null, MqttQoS.AtLeastOnce, 1, withProperties: true);
+        int writesBefore = link.WriteCount;
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        taken += PublishAndAcknowledgeEach(client, link, pubAck, null, MqttQoS.AtLeastOnce, 1 + Iterations,
+            withProperties: true);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        taken.ShouldBe(2 * Iterations);
+        link.WriteCount.ShouldBe(writesBefore + Iterations);
+        client.RequestsInFlight.ShouldBe(0);
+        client.IsConnected.ShouldBeTrue();
     }
 
     /// <summary>
@@ -453,6 +580,50 @@ public sealed class ClientAllocationTests
     }
 
     /// <summary>
+    /// Publishes "hi" to "a/b" at QoS 0 with <c>PublishAsync</c> <see cref="Iterations"/> times, each with a
+    /// lifetime of 60 seconds and every property a client sends.
+    /// </summary>
+    /// <param name="client">
+    /// The connected client.
+    /// </param>
+    private static void PublishEachWithProperties(MqttWireClient client)
+    {
+        for (int i = 0; i < Iterations; i++)
+        {
+            _ = client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce, s_lifetime, new MqttPublishProperties
+            {
+                PayloadFormat = MqttPayloadFormat.Utf8,
+                ContentType = "text",
+                ResponseTopic = "r/1",
+                CorrelationData = s_correlationData,
+                UserProperties = s_userProperties,
+            });
+        }
+    }
+
+    /// <summary>
+    /// Publishes "hi" to "a/b" with <c>TryPublish</c>, a lifetime of 60 seconds and every property a client sends.
+    /// </summary>
+    /// <param name="client">
+    /// The connected client.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS.
+    /// </param>
+    /// <returns>
+    /// Whether the client took the publish.
+    /// </returns>
+    private static bool TryPublishWithProperties(MqttWireClient client, MqttQoS qos) =>
+        client.TryPublish("a/b", s_hi, qos, s_lifetime, new MqttPublishProperties
+        {
+            PayloadFormat = MqttPayloadFormat.Utf8,
+            ContentType = "text",
+            ResponseTopic = "r/1",
+            CorrelationData = s_correlationData,
+            UserProperties = s_userProperties,
+        }, out _);
+
+    /// <summary>
     /// Publishes "hi" to "a/b" with <c>TryPublish</c> <see cref="Iterations"/> times, each followed by the server's
     /// acknowledgements for its packet identifier: a PUBACK at QoS 1, a PUBREC and then a PUBCOMP at QoS 2.
     /// </summary>
@@ -474,6 +645,10 @@ public sealed class ClientAllocationTests
     /// <param name="firstIdentifier">
     /// The packet identifier the first publish will get.
     /// </param>
+    /// <param name="withProperties">
+    /// Whether each publish carries a lifetime and every property a client sends, as
+    /// <see cref="TryPublishWithProperties"/> writes them.
+    /// </param>
     /// <returns>
     /// How many publishes the client took.
     /// </returns>
@@ -483,12 +658,13 @@ public sealed class ClientAllocationTests
         byte[] firstAck,
         byte[]? secondAck,
         MqttQoS qos,
-        int firstIdentifier)
+        int firstIdentifier,
+        bool withProperties = false)
     {
         int taken = 0;
         for (int i = 0; i < Iterations; i++)
         {
-            if (client.TryPublish("a/b", s_hi, qos, out _))
+            if (withProperties ? TryPublishWithProperties(client, qos) : client.TryPublish("a/b", s_hi, qos, out _))
             {
                 taken++;
             }

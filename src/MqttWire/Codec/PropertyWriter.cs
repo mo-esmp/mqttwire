@@ -37,6 +37,17 @@ internal static class PropertyWriter
     public static int StringSize(string value) => 1 + FieldSize.Utf8String(value);
 
     /// <summary>
+    /// Gets the size of a binary property: the identifier, the length prefix and the data.
+    /// </summary>
+    /// <param name="length">
+    /// The number of data bytes, at most 65,535; the caller has checked it.
+    /// </param>
+    /// <returns>
+    /// The size in bytes.
+    /// </returns>
+    public static int BinarySize(int length) => 1 + FieldSize.LengthPrefix + length;
+
+    /// <summary>
     /// Gets the combined size of user properties: per property the identifier, the name field and the value field.
     /// </summary>
     /// <param name="properties">
@@ -142,6 +153,27 @@ internal static class PropertyWriter
     {
         writer.WriteByte((byte)id);
         writer.WriteUtf8String(value);
+    }
+
+    /// <summary>
+    /// Writes a binary property.
+    /// </summary>
+    /// <param name="writer">
+    /// The writer to append to.
+    /// </param>
+    /// <param name="id">
+    /// The property identifier.
+    /// </param>
+    /// <param name="data">
+    /// The data.
+    /// </param>
+    /// <exception cref="ArgumentException">
+    /// The data is over 65,535 bytes, or the destination is too small.
+    /// </exception>
+    public static void WriteBinary(ref MqttWriter writer, PropertyId id, ReadOnlySpan<byte> data)
+    {
+        writer.WriteByte((byte)id);
+        writer.WriteBinary(data);
     }
 
     /// <summary>

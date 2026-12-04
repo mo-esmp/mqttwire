@@ -22,7 +22,11 @@
 /// The timestamp of the router's clock at which <paramref name="lifetime"/> has passed, or <see cref="Never"/> for a
 /// message that does not expire.
 /// </param>
-internal sealed class RetainedMessage(MqttTopic topic, byte[] payload, MqttQoS qos, TimeSpan? lifetime, long expiresAt)
+/// <param name="properties">
+/// The properties the message is sent with, which nothing changes; the default value for none.
+/// </param>
+internal sealed class RetainedMessage(MqttTopic topic, byte[] payload, MqttQoS qos, TimeSpan? lifetime, long expiresAt,
+    MqttMessageProperties properties)
 {
     /// <summary>
     /// The <see cref="ExpiresAt"/> of a message that does not expire: later than any timestamp.
@@ -55,15 +59,20 @@ internal sealed class RetainedMessage(MqttTopic topic, byte[] payload, MqttQoS q
     public long ExpiresAt { get; } = expiresAt;
 
     /// <summary>
-    /// Gets the bytes the message counts with against
-    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/>: those of its topic and of its payload.
+    /// Gets the properties the message is sent with; the default value for none.
     /// </summary>
-    public long Charge => GetCharge(Topic.Utf8.Length, Payload.Length);
+    public MqttMessageProperties Properties { get; } = properties;
+
+    /// <summary>
+    /// Gets the bytes the message counts with against
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/>: those of its topic, its payload and its properties.
+    /// </summary>
+    public long Charge => GetCharge(Topic.Utf8.Length, Payload.Length, Properties.Length);
 
     /// <summary>
     /// Adds up what a message counts with against <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/>, in 64 bits:
-    /// a topic and a payload whose lengths together pass what an <see cref="int"/> holds give a number above every
-    /// limit, never a negative one.
+    /// a topic, a payload and properties whose lengths together pass what an <see cref="int"/> holds give a number
+    /// above every limit, never a negative one.
     /// </summary>
     /// <param name="topicBytes">
     /// The length of the topic in UTF-8 bytes.
@@ -71,10 +80,14 @@ internal sealed class RetainedMessage(MqttTopic topic, byte[] payload, MqttQoS q
     /// <param name="payloadBytes">
     /// The length of the payload.
     /// </param>
+    /// <param name="propertyBytes">
+    /// The length of the properties.
+    /// </param>
     /// <returns>
-    /// The sum of the two.
+    /// The sum of the three.
     /// </returns>
-    public static long GetCharge(int topicBytes, int payloadBytes) => (long)topicBytes + payloadBytes;
+    public static long GetCharge(int topicBytes, int payloadBytes, int propertyBytes) =>
+        (long)topicBytes + payloadBytes + propertyBytes;
 
     /// <summary>
     /// Tells whether the message's lifetime has passed at a moment. A message that does not expire is never past

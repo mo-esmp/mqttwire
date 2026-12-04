@@ -92,6 +92,62 @@ public sealed class ClientServerInteropTests
     }
 
     /// <summary>
+    /// Proves a request and its answer between two clients through the server: the responder reads the Response
+    /// Topic and the Correlation Data of the request, and the requester reads the same Correlation Data on the answer
+    /// it gets on that topic, with the answer's Content Type.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_RequestWithResponseTopic_IsAnsweredWithItsCorrelationData()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        TaskCompletionSource<ReceivedProperties> request = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<(string Payload, ReceivedProperties Properties)> answer =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using MqttWireClient responder = new(new MqttWireClientOptions
+        {
+            Uri = host.WebSocketUri,
+            ClientId = "wire-responder",
+            OnMessage = (in MqttPublish message) => request.TrySetResult(ReceivedProperties.From(message)),
+        });
+        await using MqttWireClient requester = new(new MqttWireClientOptions
+        {
+            Uri = host.WebSocketUri,
+            ClientId = "wire-requester",
+            OnMessage = (in MqttPublish message) =>
+                answer.TrySetResult((Encoding.UTF8.GetString(message.Payload), ReceivedProperties.From(message))),
+        });
+        (await responder.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+        (await requester.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+        (await responder.SubscribeAsync("requests", MqttQoS.AtLeastOnce).AsTask().WaitAsync(s_failSafe)).IsSuccess.ShouldBeTrue();
+        (await requester.SubscribeAsync("answers/1", MqttQoS.AtLeastOnce).AsTask().WaitAsync(s_failSafe)).IsSuccess.ShouldBeTrue();
+
+        // Act
+        MqttRequestResult asked = await requester.PublishAsync("requests", "question"u8.ToArray(), MqttQoS.AtLeastOnce,
+            TimeSpan.FromSeconds(30),
+            new MqttPublishProperties { ResponseTopic = "answers/1", CorrelationData = "req-7"u8 })
+            .AsTask().WaitAsync(s_failSafe);
+        ReceivedProperties received = await request.Task.WaitAsync(s_failSafe);
+        // The ! is safe: the assertion below fails the test should the request have carried no Response Topic.
+        MqttRequestResult answered = await responder.PublishAsync(received.ResponseTopic!, "answer"u8.ToArray(),
+            MqttQoS.AtLeastOnce, expiresIn: null,
+            new MqttPublishProperties
+            {
+                ContentType = "text/plain",
+                CorrelationData = Encoding.UTF8.GetBytes(received.CorrelationData),
+            })
+            .AsTask().WaitAsync(s_failSafe);
+        (string payload, ReceivedProperties properties) = await answer.Task.WaitAsync(s_failSafe);
+
+        // Assert
+        asked.IsSuccess.ShouldBeTrue();
+        answered.IsSuccess.ShouldBeTrue();
+        received.ShouldBe(new ReceivedProperties(false, null, "answers/1", "req-7", string.Empty));
+        payload.ShouldBe("answer");
+        properties.ShouldBe(new ReceivedProperties(false, "text/plain", null, "req-7", string.Empty));
+    }
+
+    /// <summary>
     /// Proves the test host's refusal reaches the client as a refused connect that carries the host's reason code.
     /// </summary>
     [Fact]

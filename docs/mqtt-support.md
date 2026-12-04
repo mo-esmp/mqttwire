@@ -43,7 +43,8 @@ handler. Where this document says "the host", that handler decides.
 | QoS | 0, 1 and 2, in both directions, as complete exchanges inside one connection. |
 | Sessions | None. The server does not look at the Clean Start flag: every connection starts with nothing, and the CONNACK says Session Present 0. Session Expiry Interval is answered with 0. Nothing is kept for a client that is away, and nothing is sent a second time. |
 | Subscriptions | Passed to the host, filter by filter, each with the QoS and the options the client asked for. The server keeps no subscription table and matches no wildcard. A host can keep its subscriptions in `MqttTopicRouter`, an optional table for exact topics that sends each publish to a topic's subscribers; the server does not use it. |
-| Retained messages | Not stored by the server. It passes the retain flag and the Message Expiry Interval of a publish, and the retain options of a subscription, to the host, and writes the retain flag the host gives a message. `MqttTopicRouter` keeps one retained message for a topic for a host that wants it: in memory, within limits, no longer than the message's lifetime, and sent to a subscriber as its Retain Handling says (section 3). |
+| Retained messages | Not stored by the server. It passes the retain flag and the properties of a publish, its Message Expiry Interval among them, and the retain options of a subscription, to the host, and writes the retain flag, the lifetime and the properties the host gives a message. `MqttTopicRouter` keeps one retained message for a topic for a host that wants it: in memory, within limits, no longer than the message's lifetime, and sent to a subscriber as its Retain Handling says (section 3). |
+| Properties of a PUBLISH | Read by the host and the client's handler, written by the host (`TrySend`) and the client (`PublishAsync`, `TryPublish`), and sent on, unaltered, by `MqttTopicRouter`: the Message Expiry Interval, Payload Format Indicator, Content Type, Response Topic, Correlation Data and user properties (section 5). |
 | Authentication | User name and password in CONNECT, checked by the host. Enhanced authentication (AUTH) is refused. |
 | Not implemented | Will messages, topic aliases, shared subscriptions, subscription identifiers, stored sessions, MQTT 3.x (section 8). |
 
@@ -130,7 +131,8 @@ covers the topic, the packet identifier, the properties and the payload, in this
 
 1. **Up to the payload limit plus 5,120 bytes: read whole,** then judged exactly. A payload
    over the limit is refused with `0x97`; anything else goes to the host. The 5,120 bytes are
-   room for the topic and the properties.
+   room for the topic and the properties together: a client that sends large properties has that
+   much less room for its topic.
 2. **Above that, up to 16 times the payload limit: skipped.** The packet is not buffered; it is
    discarded as it arrives, and then refused with `0x97` like the first.
 3. **Above both: DISCONNECT `0x95`.**
@@ -225,8 +227,8 @@ Topic with a wildcard, is a protocol error (`0x82`).
 
 | Property | Treatment |
 |---|---|
-| Message Expiry Interval (in a PUBLISH) | Passed to the host with the publish, and by the client to its message handler (`MqttPublish.MessageExpiryInterval`). The server does nothing with it itself. `MqttTopicRouter` keeps a retained message no longer than it says, and sends it with what is left of it (section 5). A publish forwarded live is sent without it. |
-| Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Property (in a PUBLISH) | Ignored. They are not passed to the host in this version. |
+| Message Expiry Interval (in a PUBLISH) | Passed to the host with the publish, and by the client to its message handler (`MqttPublish.MessageExpiryInterval`). The server does nothing with it itself. `MqttTopicRouter` keeps a retained message no longer than it says, and sends a publish on, live or retained, with what is left of it, counted once for all the subscribers of a live publish: none is sent it once it has passed; a live publish whose interval is 0 has expired and is sent to nobody. |
+| Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Property (in a PUBLISH) | Passed to the host with the publish, and by the client to its message handler (`MqttPublish`). The server does nothing with them itself; it does not check that a payload marked UTF-8 is UTF-8, which MQTT allows. `MqttTopicRouter` sends them on, unaltered, live and retained. |
 | Topic Alias | Refused: DISCONNECT `0x94`. A Topic Alias of 0 is a protocol error (`0x82`). |
 | Subscription Identifier in a PUBLISH | Protocol error (`0x82`). |
 | Subscription Identifier in a SUBSCRIBE | Refused: DISCONNECT `0xA1`. A Subscription Identifier of 0 is a protocol error (`0x82`). |
@@ -250,14 +252,19 @@ Available are not announced. What a host does with a large or a retained publish
 wildcard or shared filter, is its own answer in the acknowledgement.
 
 **Everything else the server writes.** A message to a client is a PUBLISH with the host's
-topic, payload and QoS. It has no property, except one the host asks for: a message handed over
+topic, payload and QoS. It has no property, except those the host asks for: a message handed over
 with a lifetime (`TrySend` with `expiresIn`, which `MqttTopicRouter` uses for a retained
 message that has one) carries what is left of it as its Message Expiry Interval, in whole
 seconds when the packet is written, and is dropped instead of written should it still wait,
 behind another write or for the client's window, when its lifetime ends. Its retain flag is what
 the host gave: 0 unless the host asked for it
 (`TrySend` with `retain`), which `MqttTopicRouter` does for a topic's retained message and for
-a subscriber that asked for Retain As Published. Acknowledgements and
+a subscriber that asked for Retain As Published. A message handed over with properties
+(`TrySend` with an `MqttMessageProperties`, which `MqttTopicRouter` uses for a publish it sends
+on) carries them, unaltered, behind the Message Expiry Interval; they count against
+`MaxOutgoingBytes` and in the packet's size, and its user properties are never left out to make
+it fit. The header of such a message is encoded into a buffer of its own size, which may pass
+64 KiB: its topic and its properties, and up to 18 bytes of framing. Acknowledgements and
 DISCONNECT carry a reason code and, for a refusal, a Reason String of at most 256 bytes.
 
 **CONNECT, written by the client**
@@ -286,8 +293,10 @@ connection with DISCONNECT `0x94`; a packet over `MaxIncomingPacketBytes` with `
 it is buffered; a QoS 1 or 2 publish while 1,024 QoS 2 publishes from the server wait for
 their PUBREL with `0x93`. A repeat of a QoS 2 publish that waits for its PUBREL is answered with
 PUBREC and not handed to the application again. The client's
-own publishes, subscriptions and unsubscriptions carry no properties; a publish never sets the
-retain flag, and a SUBSCRIBE asks for one filter with a QoS and no other option.
+subscriptions and unsubscriptions carry no properties. Its publishes carry the Message Expiry
+Interval and the properties the application gives (`expiresIn` and `MqttPublishProperties`), and
+none otherwise; they count in the packet's size. A publish never sets the retain flag, and a
+SUBSCRIBE asks for one filter with a QoS and no other option.
 
 **How the client ends a connection:**
 
@@ -308,7 +317,7 @@ retain flag, and a SUBSCRIBE asks for one filter with a QoS and no other option.
 | `MaxQoS` | 2 | 1 or 2 | The highest QoS accepted from clients and used towards them. |
 | `MaxPublishPayloadBytes` | 65,536 | 1 to 16,777,216 | The largest payload a client may publish. |
 | `MaxOutgoingMessages` | 1,000 | at least 1 | How many messages may wait for one client. |
-| `MaxOutgoingBytes` | 1,048,576 | at least 65,536 | How many bytes may wait for one client: the topic and the payload of every message taken and not yet written, and the waiting acknowledgements. |
+| `MaxOutgoingBytes` | 1,048,576 | at least 65,536 | How many bytes may wait for one client: the topic, the properties and the payload of every message taken and not yet written, and the waiting acknowledgements. |
 
 A client that falls further behind than the two outgoing limits allow is disconnected.
 
@@ -336,7 +345,7 @@ that uses the router:
 | Option | Default | Allowed | What it limits |
 |---|---|---|---|
 | `MaxRetainedMessages` | 10,000 | 0 or more | How many topics have a retained message at once. 0 keeps none. |
-| `MaxRetainedBytes` | 16,777,216 | 0 or more | The bytes the retained messages hold together: the topic and the payload of each. |
+| `MaxRetainedBytes` | 16,777,216 | 0 or more | The bytes the retained messages hold together: the topic, the payload and the properties of each. |
 
 A retained publish that would pass either is not kept, and nothing is removed to make room for
 it: the router answers "full", and a host refuses such a publish (`0x97`, quota exceeded, at
@@ -428,9 +437,6 @@ second time, and stops for good on CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0
 - **Retained messages from MqttWire's own client:** it never sets the retain flag of a publish
   and asks for no subscription option. It does hand on the retain flag and the Message Expiry
   Interval of what it receives.
-- **The properties of a PUBLISH** (Response Topic, Correlation Data, Content Type, user
-  properties and the others): today they are accepted and dropped, not passed to the host. The
-  one exception is the Message Expiry Interval, which is passed on, and sent on only with a retained message.
 - **Metrics,** and limits across connections.
 
 [The roadmap](roadmap.md) is where this is decided.

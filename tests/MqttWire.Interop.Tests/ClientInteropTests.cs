@@ -125,6 +125,75 @@ public sealed class ClientInteropTests
     }
 
     /// <summary>
+    /// Proves the properties and the lifetime the client publishes with reach an MQTTnet subscriber through MQTTnet's
+    /// broker as they were written.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_WithPropertiesToMqttNet_ArrivesWithThem()
+    {
+        // Arrange
+        await using MqttNetBroker broker = await MqttNetBroker.StartAsync();
+        TaskCompletionSource<MqttApplicationMessage> received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IMqttClient subscriber = await broker.CreateClientAsync("net-1", args =>
+        {
+            received.TrySetResult(args.ApplicationMessage);
+            return Task.CompletedTask;
+        });
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("a/b")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build());
+        await using MqttWireClient client = CreateClient(broker, "wire-1", inbox: null);
+        (await client.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+
+        // Act
+        MqttRequestResult result = await client.PublishAsync("a/b", "hi"u8.ToArray(), MqttQoS.AtLeastOnce,
+            TimeSpan.FromSeconds(60), ReceivedProperties.SentByMqttWire()).AsTask().WaitAsync(s_failSafe);
+        MqttApplicationMessage message = await received.Task.WaitAsync(s_failSafe);
+
+        // Assert
+        result.IsSuccess.ShouldBeTrue();
+        ReceivedProperties.From(message).ShouldBe(ReceivedProperties.Sent);
+        message.MessageExpiryInterval.ShouldBeInRange(1u, 60u);
+    }
+
+    /// <summary>
+    /// Proves the client reads every property of a message an MQTTnet client published through MQTTnet's broker, the
+    /// user properties in order, and its lifetime.
+    /// </summary>
+    [Fact]
+    public async Task Publish_MqttNetWithProperties_ClientReadsThem()
+    {
+        // Arrange
+        await using MqttNetBroker broker = await MqttNetBroker.StartAsync();
+        TaskCompletionSource<(ReceivedProperties Properties, TimeSpan? Expiry)> received =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        MqttWireClientOptions options = new()
+        {
+            Uri = broker.WebSocketUri,
+            ClientId = "wire-1",
+            OnMessage = (in MqttPublish message) =>
+                received.TrySetResult((ReceivedProperties.From(message), message.MessageExpiryInterval)),
+        };
+        await using MqttWireClient client = new(options);
+        (await client.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+        (await client.SubscribeAsync("a/b", MqttQoS.AtLeastOnce).AsTask().WaitAsync(s_failSafe)).IsSuccess.ShouldBeTrue();
+        IMqttClient publisher = await broker.CreateClientAsync("net-1");
+
+        // Act
+        await publisher.PublishAsync(ReceivedProperties.WithSent(new MqttApplicationMessageBuilder()
+                .WithTopic("a/b")
+                .WithPayload("hi"u8.ToArray())
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .WithMessageExpiryInterval(60))
+            .Build());
+        (ReceivedProperties properties, TimeSpan? expiry) = await received.Task.WaitAsync(s_failSafe);
+
+        // Assert
+        properties.ShouldBe(ReceivedProperties.Sent);
+        expiry.ShouldNotBeNull();
+        expiry.Value.ShouldBeInRange(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(60));
+    }
+
+    /// <summary>
     /// Proves a client subscribed to a wildcard receives its own publish exactly once, because the next message
     /// after it is the following publish and not a duplicate.
     /// </summary>

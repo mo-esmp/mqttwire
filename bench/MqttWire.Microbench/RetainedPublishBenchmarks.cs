@@ -1,4 +1,5 @@
 ﻿using BenchmarkDotNet.Attributes;
+using MqttWire.Codec;
 using MqttWire.Server;
 
 namespace MqttWire.Microbench;
@@ -8,7 +9,9 @@ namespace MqttWire.Microbench;
 /// two ways a host can do it: storing it and sending the publish on, which copies the payload twice, once for the
 /// store and once for the subscribers; and storing it and sending the stored copy on, which copies it once. The
 /// difference is what it would save to let the router share the copy by itself (the retained messages' design,
-/// "One copy or two"). The class is not sealed because BenchmarkDotNet generates a class that derives from it.
+/// "One copy or two"). With the properties of a request, it measures the first way for a message that changes and
+/// for one that repeats what is kept, which costs a comparison in place of the copies. The class is not sealed
+/// because BenchmarkDotNet generates a class that derives from it.
 /// </summary>
 [MemoryDiagnoser]
 public class RetainedPublishBenchmarks
@@ -32,6 +35,18 @@ public class RetainedPublishBenchmarks
     /// The router whose publishes copy the payload once.
     /// </summary>
     private readonly MqttTopicRouter _oneCopy = new();
+
+    /// <summary>
+    /// The router whose publishes carry properties.
+    /// </summary>
+    private readonly MqttTopicRouter _withProperties = new();
+
+    /// <summary>
+    /// The properties of every publish with properties, as the codec read them: those of
+    /// <see cref="BenchPackets.Properties"/>, with no Message Expiry Interval, since a message with a lifetime never
+    /// repeats what is kept.
+    /// </summary>
+    private byte[] _properties = [];
 
     // Set in [GlobalSetup], before any benchmark runs, so it is never read as null.
     private ServerConnections _server = null!;
@@ -68,6 +83,7 @@ public class RetainedPublishBenchmarks
     [GlobalSetup]
     public void Setup()
     {
+        _properties = BenchPackets.EncodeProperties();
         _server = new ServerConnections();
         _publisher = _server.Connect("publisher");
         _first = new byte[PayloadBytes];
@@ -77,14 +93,17 @@ public class RetainedPublishBenchmarks
         for (int i = 0; i < Subscribers; i++)
         {
             MqttWireConnection connection = _server.Connect($"c{i}");
-            if (!_twoCopies.Subscribe(connection, Topic, quiet) || !_oneCopy.Subscribe(connection, Topic, quiet))
+            if (!_twoCopies.Subscribe(connection, Topic, quiet) || !_oneCopy.Subscribe(connection, Topic, quiet)
+                || !_withProperties.Subscribe(connection, Topic, quiet))
             {
                 throw new InvalidOperationException("The router did not take the subscription.");
             }
         }
 
         // A way that did not reach every subscriber would pass for a fast one.
-        if (RetainThenPublish_TwoCopies() != Subscribers || RetainThenPublishTheStoredCopy_OneCopy() != Subscribers)
+        if (RetainThenPublish_TwoCopies() != Subscribers || RetainThenPublishTheStoredCopy_OneCopy() != Subscribers
+            || RetainThenPublishWithProperties_Changes() != Subscribers
+            || RetainThenPublishWithProperties_Repeats() != Subscribers)
         {
             throw new InvalidOperationException("A retained publish did not reach every subscriber.");
         }
@@ -123,6 +142,40 @@ public class RetainedPublishBenchmarks
         MqttPublish publish = Next();
         _oneCopy.Retain(publish, out MqttRetainedMessage stored);
         return _oneCopy.Publish(stored.Topic, stored.Payload, publish.QoS);
+    }
+
+    /// <summary>
+    /// As <see cref="RetainThenPublish_TwoCopies"/>, with the properties of a request: the store copies them with the
+    /// payload, and the subscribers are sent a second copy that they share.
+    /// </summary>
+    /// <returns>
+    /// The number of connections that took the message.
+    /// </returns>
+    [Benchmark]
+    public int RetainThenPublishWithProperties_Changes()
+    {
+        _turn = !_turn;
+        MqttPublish publish = new(s_topic, _turn ? _second : _first, MqttQoS.AtMostOnce, retain: true,
+            PropertyBlock.FromValidated(_properties));
+        _withProperties.Retain(publish);
+        return _withProperties.PublishFrom(_publisher, publish);
+    }
+
+    /// <summary>
+    /// The same message with the properties of a request, published again and again, as a device sends a state that
+    /// has not changed: the store compares the payload and the properties with what it keeps and copies nothing, and
+    /// the publish is sent on.
+    /// </summary>
+    /// <returns>
+    /// The number of connections that took the message.
+    /// </returns>
+    [Benchmark]
+    public int RetainThenPublishWithProperties_Repeats()
+    {
+        MqttPublish publish = new(s_topic, _first, MqttQoS.AtMostOnce, retain: true,
+            PropertyBlock.FromValidated(_properties));
+        _withProperties.Retain(publish);
+        return _withProperties.PublishFrom(_publisher, publish);
     }
 
     /// <summary>

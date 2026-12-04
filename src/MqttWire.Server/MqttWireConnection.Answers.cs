@@ -351,7 +351,11 @@ public sealed partial class MqttWireConnection
     /// not to scan it again (<see cref="PublishFields.IsTopicValidated"/>): the size and the encoding of a delivery
     /// cost the same whatever the topic's length, apart from the copy of the topic itself. Its retain flag is
     /// written as the host gave it, and what is left of its lifetime, when it has one, as its Message Expiry
-    /// Interval.
+    /// Interval, followed by its properties. The header, the properties with it, is not bounded by the 64 KiB a topic
+    /// alone could take: it is asked for at its own size, which is at most the delivery's charge against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> (its topic and its properties) plus
+    /// <see cref="ServerLimits.MaxPublishFramingBytes"/> of framing, and the pool holds it in the next power of
+    /// two (<see cref="ServerLimits.MaxEncodingBufferBytes"/>).
     /// </param>
     /// <param name="packetIdentifier">
     /// The packet identifier its exchange record took, at QoS 1 and 2; 0 at QoS 0. DUP is never set: nothing is sent
@@ -378,6 +382,7 @@ public sealed partial class MqttWireConnection
             PacketIdentifier = packetIdentifier,
             IsTopicValidated = true,
             MessageExpiryInterval = GetSecondsLeft(delivery),
+            Properties = delivery.Properties.Span,
         };
         int payloadLength = delivery.Payload.Length;
         int size = PublishCodec.GetSize(fields, payloadLength);

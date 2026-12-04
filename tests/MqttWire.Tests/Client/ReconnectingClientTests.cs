@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using System.Text;
 using Microsoft.Extensions.Time.Testing;
 using MqttWire.Codec;
+using MqttWire.Tests.Codec;
 using MqttWire.Tests.Link;
 
 namespace MqttWire.Tests.Client;
@@ -840,6 +841,88 @@ public sealed class ReconnectingClientTests
     }
 
     /// <summary>
+    /// Proves that a lifetime of zero or less, or properties MQTT cannot carry, throw for the parameter that holds
+    /// them whatever the network does, before the start and while connected, through <c>PublishAsync</c> and
+    /// <c>TryPublish</c> alike, and that nothing is sent.
+    /// </summary>
+    /// <param name="fault">
+    /// The fault, numbered for <see cref="PublishWithFault"/>.
+    /// </param>
+    /// <param name="tryPublish">
+    /// Whether to publish with <c>TryPublish</c> rather than <c>PublishAsync</c>.
+    /// </param>
+    /// <param name="parameter">
+    /// The name of the parameter the exception names.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(0, false, "expiresIn")]
+    [InlineData(1, false, "properties")]
+    [InlineData(2, false, "properties")]
+    [InlineData(3, false, "topic")]
+    [InlineData(0, true, "expiresIn")]
+    [InlineData(1, true, "properties")]
+    [InlineData(2, true, "properties")]
+    [InlineData(3, true, "topic")]
+    public async Task PublishAsync_LifetimeOrPropertiesCannotBeSent_ThrowsConnectedOrNot(int fault, bool tryPublish,
+        string parameter)
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create();
+
+        // Act
+        Exception? beforeStart = Record.Exception(() => PublishWithFault(harness.Client, fault, tryPublish));
+        MemoryLink link = await harness.StartConnectedAsync();
+        Exception? connected = Record.Exception(() => PublishWithFault(harness.Client, fault, tryPublish));
+
+        // Assert
+        beforeStart.ShouldBeAssignableTo<ArgumentException>()!.ParamName.ShouldBe(parameter);
+        connected.ShouldBeAssignableTo<ArgumentException>()!.ParamName.ShouldBe(parameter);
+        ReconnectHarness.Packets(link.TakeWritten()).ShouldBe([ClientPackets.Connect]);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a publish with a lifetime and properties fails with <see cref="MqttRequestStatus.NotConnected"/>
+    /// while there is no connection, and once connected is passed on to the connection, which writes the lifetime
+    /// and the properties, through <c>PublishAsync</c> and <c>TryPublish</c> alike.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task PublishAsync_WithLifetimeAndProperties_IsPassedOnWhileConnected()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create();
+        MqttWireUserProperty[] userProperty = [new("k", "v")];
+        byte[] packet = Hex.Parse("30 14 00 03 61 2F 62 0C 02 00 00 00 3C 26 00 01 6B 00 01 76 68 69");
+
+        // Act
+        MqttRequestResult beforeStart = await harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce,
+            TimeSpan.FromSeconds(60), new MqttPublishProperties { UserProperties = userProperty });
+        bool triedBeforeStart = harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtMostOnce, TimeSpan.FromSeconds(60),
+            new MqttPublishProperties { UserProperties = userProperty }, out MqttRequestStatus beforeStartFailure);
+        MemoryLink link = await harness.StartConnectedAsync();
+        MqttRequestResult published = await harness.Client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce,
+            TimeSpan.FromSeconds(60), new MqttPublishProperties { UserProperties = userProperty });
+        bool tried = harness.Client.TryPublish("a/b", s_hi, MqttQoS.AtMostOnce, TimeSpan.FromSeconds(60),
+            new MqttPublishProperties { UserProperties = userProperty }, out _);
+        await link.WhenWrittenAsync(3);
+
+        // Assert
+        beforeStart.Status.ShouldBe(MqttRequestStatus.NotConnected);
+        triedBeforeStart.ShouldBeFalse();
+        beforeStartFailure.ShouldBe(MqttRequestStatus.NotConnected);
+        published.IsSuccess.ShouldBeTrue();
+        tried.ShouldBeTrue();
+        ReconnectHarness.Packets(link.TakeWritten()).ShouldBe([ClientPackets.Connect, packet, packet]);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
     /// Proves a QoS 1 publish in flight when the connection is lost completes with
     /// <see cref="MqttRequestStatus.ConnectionLost"/> and is not sent again on the next connection.
     /// </summary>
@@ -1318,5 +1401,42 @@ public sealed class ReconnectingClientTests
         byte[] connect = ReconnectHarness.Packets(link.TakeWritten())[0];
         ConnectCodec.TryDecode(connect, out ConnectPacket packet).ShouldBe(MqttReasonCode.Success);
         return Encoding.UTF8.GetString(packet.ClientId);
+    }
+
+    /// <summary>
+    /// Publishes at QoS 1 with a fault that throws.
+    /// </summary>
+    /// <param name="client">
+    /// The reconnecting client, connected or not.
+    /// </param>
+    /// <param name="fault">
+    /// 0, a lifetime of zero; 1, a Payload Format Indicator of 2; 2, a Response Topic with a wildcard; 3, a topic with
+    /// a wildcard and a valid lifetime and properties.
+    /// </param>
+    /// <param name="tryPublish">
+    /// Whether to publish with <c>TryPublish</c> rather than <c>PublishAsync</c>.
+    /// </param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="fault"/> is not one of the faults.
+    /// </exception>
+    private static void PublishWithFault(MqttWireReconnectingClient client, int fault, bool tryPublish)
+    {
+        TimeSpan? expiresIn = fault == 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(60);
+        string topic = fault == 3 ? "a/+" : "a/b";
+        MqttPublishProperties properties = fault switch
+        {
+            0 or 3 => new MqttPublishProperties { ContentType = "text" },
+            1 => new MqttPublishProperties { PayloadFormat = (MqttPayloadFormat)2 },
+            2 => new MqttPublishProperties { ResponseTopic = "a/+" },
+            _ => throw new ArgumentOutOfRangeException(nameof(fault), fault, "No such fault."),
+        };
+        if (tryPublish)
+        {
+            client.TryPublish(topic, s_hi, MqttQoS.AtLeastOnce, expiresIn, properties, out _);
+        }
+        else
+        {
+            _ = client.PublishAsync(topic, s_hi, MqttQoS.AtLeastOnce, expiresIn, properties);
+        }
     }
 }

@@ -1,5 +1,6 @@
 ﻿using System.Buffers;
 using System.Net.WebSockets;
+using System.Threading.Tasks.Sources;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using MqttWire.Link;
@@ -40,6 +41,11 @@ internal sealed class ServerConnections
     }
 
     /// <summary>
+    /// Gets the server's clock, which stands still, for a router that shares it as a host's does.
+    /// </summary>
+    public TimeProvider Time => _server.Time;
+
+    /// <summary>
     /// Connects a client and returns the server's connection for it.
     /// </summary>
     /// <param name="clientId">
@@ -51,7 +57,25 @@ internal sealed class ServerConnections
     /// <exception cref="InvalidOperationException">
     /// The server did not admit the connection before the call returned.
     /// </exception>
-    public MqttWireConnection Connect(string clientId)
+    public MqttWireConnection Connect(string clientId) => Connect(clientId, out _);
+
+    /// <summary>
+    /// Connects a client and returns the server's connection for it, with the link it writes to, which can hold a
+    /// write.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id, in ASCII and unique among the connections.
+    /// </param>
+    /// <param name="link">
+    /// The connection's link.
+    /// </param>
+    /// <returns>
+    /// The connection, open.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server did not admit the connection before the call returned.
+    /// </exception>
+    public MqttWireConnection Connect(string clientId, out DiscardingLink link)
     {
         // An MQTT 5 CONNECT with a clean start, no keep-alive and no properties.
         byte[] connect =
@@ -59,7 +83,7 @@ internal sealed class ServerConnections
             0x10, (byte)(13 + clientId.Length), 0x00, 0x04, (byte)'M', (byte)'Q', (byte)'T', (byte)'T', 0x05, 0x02,
             0x00, 0x00, 0x00, 0x00, (byte)clientId.Length, .. System.Text.Encoding.ASCII.GetBytes(clientId),
         ];
-        DiscardingLink link = new(connect);
+        link = new DiscardingLink(connect);
         _links.Add(link);
         int admitted = _handler.Admitted.Count;
 
@@ -187,12 +211,12 @@ internal sealed class ServerConnections
 
     /// <summary>
     /// A link that hands the server one CONNECT, then has nothing more to read until it is aborted, and takes every
-    /// write at once without keeping it.
+    /// write at once without keeping it, except one it was told to hold, which it completes when it is released.
     /// </summary>
     /// <param name="connect">
     /// The CONNECT the server reads first.
     /// </param>
-    private sealed class DiscardingLink(byte[] connect) : IMqttLink
+    internal sealed class DiscardingLink(byte[] connect) : IMqttLink, IValueTaskSource
     {
         /// <summary>
         /// Completes, cancelled, when the link is aborted: what a read waits on once the CONNECT was read.
@@ -200,9 +224,37 @@ internal sealed class ServerConnections
         private readonly TaskCompletionSource _aborted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary>
+        /// The completion of the held write, reused for each; its continuation runs in <see cref="Release"/>, on the
+        /// caller's thread.
+        /// </summary>
+        private ManualResetValueTaskSourceCore<bool> _held;
+
+        /// <summary>
+        /// Whether the next write is held.
+        /// </summary>
+        private bool _holdsNext;
+
+        /// <summary>
         /// The CONNECT, until the server has read it.
         /// </summary>
         private byte[]? _connect = connect;
+
+        /// <summary>
+        /// Gets the number of bytes the server has written, the CONNACK included.
+        /// </summary>
+        public long BytesWritten { get; private set; }
+
+        /// <summary>
+        /// Holds the next write until <see cref="Release"/>, as a network that is slow to take it would: what the
+        /// server sends meanwhile waits.
+        /// </summary>
+        public void HoldNextWrite() => _holdsNext = true;
+
+        /// <summary>
+        /// Completes the held write. The server goes on writing what waited before this returns, since this link
+        /// takes those writes at once.
+        /// </summary>
+        public void Release() => _held.SetResult(true);
 
         /// <summary>
         /// Completes at once while the CONNECT waits to be read, and after that only when the link is aborted.
@@ -241,7 +293,8 @@ internal sealed class ServerConnections
         }
 
         /// <summary>
-        /// Takes the packet at once and throws it away.
+        /// Takes the packet and throws it away: at once, or, for the write <see cref="HoldNextWrite"/> asked for, when
+        /// the link is released.
         /// </summary>
         /// <param name="packet">
         /// The bytes the server writes.
@@ -250,9 +303,57 @@ internal sealed class ServerConnections
         /// Not used.
         /// </param>
         /// <returns>
-        /// A completed task.
+        /// A completed task, or the held one.
         /// </returns>
-        public ValueTask WriteAsync(ReadOnlyMemory<byte> packet, CancellationToken cancellationToken) => default;
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> packet, CancellationToken cancellationToken)
+        {
+            BytesWritten += packet.Length;
+            if (!_holdsNext)
+            {
+                return default;
+            }
+
+            _holdsNext = false;
+            _held.Reset();
+            return new ValueTask(this, _held.Version);
+        }
+
+        /// <summary>
+        /// Gets the outcome of the held write.
+        /// </summary>
+        /// <param name="token">
+        /// The version of the held write.
+        /// </param>
+        void IValueTaskSource.GetResult(short token) => _held.GetResult(token);
+
+        /// <summary>
+        /// Gets the state of the held write.
+        /// </summary>
+        /// <param name="token">
+        /// The version of the held write.
+        /// </param>
+        /// <returns>
+        /// Pending until <see cref="Release"/>, then succeeded.
+        /// </returns>
+        ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _held.GetStatus(token);
+
+        /// <summary>
+        /// Registers the continuation of the held write.
+        /// </summary>
+        /// <param name="continuation">
+        /// The continuation.
+        /// </param>
+        /// <param name="state">
+        /// Its state.
+        /// </param>
+        /// <param name="token">
+        /// The version of the held write.
+        /// </param>
+        /// <param name="flags">
+        /// How it is to run.
+        /// </param>
+        void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token,
+            ValueTaskSourceOnCompletedFlags flags) => _held.OnCompleted(continuation, state, token, flags);
 
         /// <summary>
         /// Does nothing: there is no peer to close with.

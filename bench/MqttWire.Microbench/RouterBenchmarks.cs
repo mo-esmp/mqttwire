@@ -1,6 +1,7 @@
 ﻿using System.Buffers;
 using System.Collections.Immutable;
 using BenchmarkDotNet.Attributes;
+using MqttWire.Codec;
 using MqttWire.Server;
 
 namespace MqttWire.Microbench;
@@ -32,6 +33,12 @@ public class RouterBenchmarks
     /// </summary>
     private readonly byte[] _payload = new byte[64];
 
+    /// <summary>
+    /// The properties of the PUBLISH <see cref="Router_PublishFromWithProperties"/> sends on, as the codec read them:
+    /// a Message Expiry Interval and those of <see cref="BenchPackets.Properties"/>.
+    /// </summary>
+    private byte[] _properties = [];
+
     // Set in [GlobalSetup], before any benchmark runs, so it is never read as null.
     private ServerConnections _server = null!;
 
@@ -49,9 +56,11 @@ public class RouterBenchmarks
     private readonly SnapshotTable _snapshots = new();
 
     /// <summary>
-    /// The router.
+    /// The router, on the server's clock, as a host's router and server share <see cref="TimeProvider.System"/>;
+    /// made in setup.
     /// </summary>
-    private readonly MqttTopicRouter _router = new();
+    // Set in [GlobalSetup], before any benchmark runs, so it is never read as null.
+    private MqttTopicRouter _router = null!;
 
     /// <summary>
     /// Gets or sets the number of connections subscribed to the topic.
@@ -65,7 +74,10 @@ public class RouterBenchmarks
     [GlobalSetup]
     public void Setup()
     {
+        // A Message Expiry Interval of 3,600 seconds in front of the properties of a request.
+        _properties = [0x02, 0x00, 0x00, 0x0E, 0x10, .. BenchPackets.EncodeProperties()];
         _server = new ServerConnections();
+        _router = new MqttTopicRouter(new MqttTopicRouterOptions(), _server.Time);
         for (int i = 0; i < Subscribers; i++)
         {
             MqttWireConnection connection = _server.Connect($"c{i}");
@@ -82,7 +94,7 @@ public class RouterBenchmarks
         if (LockedTable_Publish() != Subscribers || SnapshotTable_Publish() != Subscribers
             || Router_Publish() != Subscribers || SnapshotTable_CheckAndPublish() != Subscribers
             || Router_CheckAndPublish() != Subscribers || Router_PublishFrom() != Subscribers
-            || Router_RetainThenPublishFrom() != Subscribers)
+            || Router_RetainThenPublishFrom() != Subscribers || Router_PublishFromWithProperties() != Subscribers)
         {
             throw new InvalidOperationException("A table did not send the message to every subscriber.");
         }
@@ -166,6 +178,20 @@ public class RouterBenchmarks
     [Benchmark]
     public int Router_PublishFrom() =>
         _router.PublishFrom(_publisher, new MqttPublish(s_topic, _payload, MqttQoS.AtMostOnce, retain: false));
+
+    /// <summary>
+    /// The router's publish that honours No Local, of a message with a Message Expiry Interval of an hour and the
+    /// properties of a request, <see cref="BenchPackets.Properties"/>: as <see cref="Router_PublishFrom"/>, and the
+    /// properties are copied once for every recipient to share, with the lifetime left. The block's presence mask
+    /// is rebuilt in each invocation, a walk that the codec does while it reads a PUBLISH.
+    /// </summary>
+    /// <returns>
+    /// The number of connections that took the message.
+    /// </returns>
+    [Benchmark]
+    public int Router_PublishFromWithProperties() =>
+        _router.PublishFrom(_publisher, new MqttPublish(s_topic, _payload, MqttQoS.AtMostOnce, retain: false,
+            PropertyBlock.FromValidated(_properties)));
 
     /// <summary>
     /// What a host that keeps retained messages does for every publish, here for one without the retain flag: the

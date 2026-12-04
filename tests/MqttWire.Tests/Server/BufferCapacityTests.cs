@@ -165,6 +165,39 @@ public sealed class BufferCapacityTests
     }
 
     /// <summary>
+    /// Proves the bound of the header of a delivery with properties, which is asked for at its own size: with
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> at 65,536, a message to "a/b" with an empty payload and
+    /// 65,530 bytes of Correlation Data is charged 65,536 bytes, exactly the limit, and is taken; its header is asked
+    /// for at 65,545 bytes, the charge and 9 bytes of framing (the fixed header 4, the topic's length 2, the property
+    /// length 3), within <see cref="ServerLimits.MaxPublishFramingBytes"/>; and the array that holds it is 131,072
+    /// bytes, the next power of two.
+    /// </summary>
+    [Fact]
+    public void TrySend_PropertiesThatFillTheOutgoingLimit_HeaderIsAskedForBeyondItAndHeldInTheNextPowerOfTwo()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.MaxOutgoingBytes = 65_536);
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        MqttMessageProperties properties = MqttMessageProperties.Create(
+            new MqttPublishProperties { CorrelationData = new byte[65_530] });
+        connection.Link.DiscardsWritten = true;
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, ReadOnlyMemory<byte>.Empty, MqttQoS.AtMostOnce,
+            retain: false, expiresIn: null, properties);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        properties.Length.ShouldBe(65_533);
+        harness.Pool.LargestRent.ShouldBe(65_545);
+        harness.Pool.LargestRent.ShouldBeLessThanOrEqualTo(65_536 + ServerLimits.MaxPublishFramingBytes);
+        harness.Pool.LargestArray.ShouldBe(131_072);
+        harness.Pool.Outstanding.ShouldBe(0);
+        harness.AssertBounds();
+    }
+
+    /// <summary>
     /// Proves the row of the waiting control packets: sixteen SUBACKs of 4,006 bytes behind a held write, 64,096
     /// bytes, are held in one control buffer whose array has grown, by doubling, to 65,536 bytes and no further; no
     /// array the server was handed is longer.
@@ -234,11 +267,11 @@ public sealed class BufferCapacityTests
 
     /// <summary>
     /// Proves what the table says of the queue of waiting deliveries, which is not a pooled buffer and is not counted
-    /// against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: a slot is 32 bytes, and the ring that holds the
+    /// against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: a slot is 40 bytes, and the ring that holds the
     /// default 1,000 waiting deliveries has grown, by doubling, to 1,024 slots.
     /// </summary>
     [Fact]
-    public void WaitingDeliveries_ThousandWaiting_AreHeldIn1024SlotsOf32Bytes()
+    public void WaitingDeliveries_ThousandWaiting_AreHeldIn1024SlotsOf40Bytes()
     {
         // Arrange
         WaitingDeliveries waiting = new();
@@ -251,7 +284,7 @@ public sealed class BufferCapacityTests
         }
 
         // Assert
-        Unsafe.SizeOf<PendingDelivery>().ShouldBe(32);
+        Unsafe.SizeOf<PendingDelivery>().ShouldBe(40);
         waiting.Count.ShouldBe(1_000);
         waiting.Capacity.ShouldBe(1_024);
     }

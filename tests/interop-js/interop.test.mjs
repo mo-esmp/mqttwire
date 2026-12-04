@@ -1,6 +1,6 @@
 // MQTT.js against MqttWire's server (design 6.13 item 7): an independent MQTT 5 client checks the
 // server at QoS 0, 1 and 2 in both directions, retained messages with the subscription options
-// that govern them, No Local, and the ends a client sees: a refusal, a takeover, a publish over
+// that govern them, the properties of a publish and a request with its answer, No Local, and the ends a client sees: a refusal, a takeover, a publish over
 // the limit and the host stopping. The server is tests/MqttWire.TestHost, started as a process of
 // its own by host.mjs.
 
@@ -211,6 +211,97 @@ test("a retained message with a Message Expiry Interval is sent with what is lef
   assert.equal(retained.packet.retain, true);
   const left = retained.packet.properties?.messageExpiryInterval;
   assert.ok(left >= 1 && left <= 60, `the Message Expiry Interval was ${left}`);
+});
+
+/** The properties the tests below send: a repeated user property name included, so that the order is checked. */
+const sentProperties = {
+  payloadFormatIndicator: true,
+  contentType: "text/plain",
+  responseTopic: "answers/js",
+  correlationData: Buffer.from("req-7"),
+  userProperties: { a: ["1", "3"], b: "2" },
+};
+
+/**
+ * Asserts that a message arrived with `sentProperties`, unaltered.
+ *
+ * @param {import("mqtt").IPublishPacket} packet The PUBLISH as MQTT.js read it.
+ */
+function assertSentProperties(packet) {
+  const properties = packet.properties ?? {};
+  assert.equal(properties.payloadFormatIndicator, true);
+  assert.equal(properties.contentType, "text/plain");
+  assert.equal(properties.responseTopic, "answers/js");
+  assert.equal(Buffer.from(properties.correlationData).toString(), "req-7");
+  // MQTT.js makes the object without a prototype: compare its entries, in order.
+  assert.deepEqual(Object.entries(properties.userProperties ?? {}), [["a", ["1", "3"]], ["b", "2"]]);
+}
+
+test("the properties of a publish reach a subscriber unaltered, with its lifetime counted down", { timeout }, async () => {
+  // Arrange
+  const topic = "t/js/properties";
+  const { client: subscriber } = await connect(host.url);
+  await subscriber.subscribeAsync(topic, { qos: 1 });
+  const received = messages(subscriber, 1);
+  const { client: publisher } = await connect(host.url);
+
+  // Act
+  await publisher.publishAsync(topic, "hi", { qos: 1, properties: { ...sentProperties, messageExpiryInterval: 60 } });
+
+  // Assert
+  const [message] = await received;
+  assert.equal(message.payload.toString(), "hi");
+  assertSentProperties(message.packet);
+  const left = message.packet.properties?.messageExpiryInterval;
+  assert.ok(left >= 1 && left <= 60, `the Message Expiry Interval was ${left}`);
+});
+
+test("a retained message is sent to a later subscriber with its properties", { timeout }, async () => {
+  // Arrange
+  const topic = "t/js/retained-properties";
+  const { client: publisher } = await connect(host.url);
+  await publisher.publishAsync(topic, "state", { qos: 1, retain: true, properties: sentProperties });
+  const { client: subscriber } = await connect(host.url);
+  const received = messages(subscriber, 1);
+
+  // Act
+  await subscriber.subscribeAsync(topic, { qos: 1 });
+
+  // Assert
+  const [retained] = await received;
+  assert.equal(retained.packet.retain, true);
+  assertSentProperties(retained.packet);
+});
+
+test("a request is answered on its Response Topic with its Correlation Data", { timeout }, async () => {
+  // Arrange
+  const requestTopic = "t/js/requests";
+  const answerTopic = "t/js/answers";
+  const { client: responder } = await connect(host.url);
+  await responder.subscribeAsync(requestTopic, { qos: 1 });
+  const requests = messages(responder, 1);
+  const { client: requester } = await connect(host.url);
+  await requester.subscribeAsync(answerTopic, { qos: 1 });
+  const answers = messages(requester, 1);
+
+  // Act
+  await requester.publishAsync(requestTopic, "question", {
+    qos: 1,
+    properties: { responseTopic: answerTopic, correlationData: Buffer.from("req-7") },
+  });
+  const [request] = await requests;
+  const { responseTopic, correlationData } = request.packet.properties ?? {};
+  await responder.publishAsync(responseTopic, "answer", {
+    qos: 1,
+    properties: { correlationData, contentType: "text/plain" },
+  });
+
+  // Assert
+  const [answer] = await answers;
+  assert.equal(responseTopic, answerTopic);
+  assert.equal(answer.payload.toString(), "answer");
+  assert.equal(Buffer.from(answer.packet.properties?.correlationData).toString(), "req-7");
+  assert.equal(answer.packet.properties?.contentType, "text/plain");
 });
 
 test("a subscription with Retain Handling 2 is sent no retained message", { timeout }, async () => {

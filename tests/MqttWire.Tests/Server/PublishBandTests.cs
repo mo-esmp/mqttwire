@@ -250,7 +250,7 @@ public sealed class PublishBandTests
         // Assert
         userProperty.Length.ShouldBe(5_000);
         connection.TakeWritten().ShouldBe(Acceptance(qos));
-        PublishCalls(harness).ShouldBe([$"OnPublish c1 a/b hi q{(int)qos} retain=0"]);
+        PublishCalls(harness).ShouldBe([$"OnPublish c1 a/b hi q{(int)qos} retain=0 up=k:{new string('v', 4_994)}"]);
         harness.Pool.Outstanding.ShouldBe(0);
     }
 

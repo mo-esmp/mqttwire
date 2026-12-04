@@ -118,6 +118,74 @@ public sealed class ServerInteropTests
     }
 
     /// <summary>
+    /// Proves the properties of a publish from an MQTTnet client reach an MQTTnet subscriber through the server and
+    /// the router unaltered, the user properties in order, and its Message Expiry Interval counted down.
+    /// </summary>
+    [Fact]
+    public async Task Publish_FromMqttNetClientWithProperties_ArrivesWithThemUnaltered()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        TaskCompletionSource<MqttApplicationMessage> received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args =>
+        {
+            received.TrySetResult(args.ApplicationMessage);
+            return Task.CompletedTask;
+        });
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("p/1")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build()).WaitAsync(s_failSafe);
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        MqttApplicationMessage message = ReceivedProperties.WithSent(new MqttApplicationMessageBuilder()
+                .WithTopic("p/1")
+                .WithPayload("hi"u8.ToArray())
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .WithMessageExpiryInterval(60))
+            .Build();
+
+        // Act
+        await PublishAndWaitAsync(publisher, message);
+        MqttApplicationMessage arrived = await received.Task.WaitAsync(s_failSafe);
+
+        // Assert
+        Encoding.UTF8.GetString(arrived.Payload).ShouldBe("hi");
+        ReceivedProperties.From(arrived).ShouldBe(ReceivedProperties.Sent);
+        arrived.MessageExpiryInterval.ShouldBeInRange(1u, 60u);
+    }
+
+    /// <summary>
+    /// Proves a retained message an MQTTnet client published with properties is sent to a later MQTTnet subscriber
+    /// with them, unaltered.
+    /// </summary>
+    [Fact]
+    public async Task Publish_RetainedWithProperties_IsSentToALaterSubscriberWithThem()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        TaskCompletionSource<MqttApplicationMessage> received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        await PublishAndWaitAsync(publisher, ReceivedProperties.WithSent(new MqttApplicationMessageBuilder()
+                .WithTopic("r/props")
+                .WithPayload("state"u8.ToArray())
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .WithRetainFlag())
+            .Build());
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args =>
+        {
+            received.TrySetResult(args.ApplicationMessage);
+            return Task.CompletedTask;
+        });
+
+        // Act
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("r/props")
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce).Build()).WaitAsync(s_failSafe);
+        MqttApplicationMessage retained = await received.Task.WaitAsync(s_failSafe);
+
+        // Assert
+        retained.Retain.ShouldBeTrue();
+        ReceivedProperties.From(retained).ShouldBe(ReceivedProperties.Sent);
+    }
+
+    /// <summary>
     /// Proves the subscription options of an MQTTnet client are honoured: with Retain Handling 2 it is sent no
     /// retained message, and with Retain As Published a publish that has the retain flag reaches it with the flag.
     /// </summary>
