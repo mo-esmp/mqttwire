@@ -56,9 +56,12 @@ What MqttWire leaves to the host, and is not a vulnerability in MqttWire:
 - **Transport security.** MqttWire runs over the WebSocket that ASP.NET Core accepts and adds no
   encryption of its own. The password in a CONNECT is sent as it is: serve the endpoint over
   HTTPS (`wss://`) only.
-- **Limits across connections.** MqttWire limits each connection, not how many there are or how
-  fast they arrive. Use Kestrel's limits (`MaxConcurrentUpgradedConnections`), ASP.NET Core rate
-  limiting or a proxy in front.
+- **Limits across connections, unless you set them.** MqttWire limits each connection. How many
+  it admits (`MaxConnections`) and how many bytes may wait for all of them
+  (`MaxTotalOutgoingBytes`) are limited only when you set them; neither counts connections that
+  have not been admitted yet. How fast connections arrive is not limited: use ASP.NET Core rate
+  limiting on the endpoint, Kestrel's limits (`MaxConcurrentUpgradedConnections`) or a proxy in
+  front.
 - **The origin of browser requests.** MqttWire does not check the `Origin` header. A host that
   authenticates with cookies should check it in `OnConnectAsync`, through the request's
   `HttpContext`.

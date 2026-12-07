@@ -65,7 +65,11 @@ public sealed partial class MqttWireConnection
     /// now, by this caller, a QoS 1 or 2 one with its packet identifier and exchange record taken in the same hold;
     /// otherwise it waits behind the write in progress or for the window, unless one more would pass
     /// <see cref="MqttWireServerOptions.MaxOutgoingMessages"/> or
-    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>, which evicts the connection with 0x97. Allocates nothing
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>, which evicts the connection with 0x97. A message that
+    /// would take the server's total past <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> waits, outside the
+    /// lock, for the server to make room by evicting the connections that have the most waiting
+    /// (<see cref="MqttWireServer.TryMakeRoom"/>), and is then decided on again; when this connection was the one
+    /// evicted, it is not taken. Allocates nothing
     /// in the steady state, also when a write does not complete at once: such a write is awaited by an object from
     /// the server's pool (<see cref="CompleteWrite"/>). What allocates is the first use of each pooled object and
     /// the growth of a queue, and the fall-back for a pool that throws.
@@ -107,16 +111,33 @@ public sealed partial class MqttWireConnection
         MqttSendResult result;
         bool write;
         ushort packetIdentifier;
-        try
+        while (true)
         {
-            result = DecideDelivery(delivery, tooLarge, now, out write, out packetIdentifier);
-        }
-        catch (Exception exception)
-        {
-            // An object pool threw in the hold (the queue's or the records'). Each is asked before anything changes,
-            // so the send path was not taken and nothing changed: the fault ends the connection without touching it.
-            EndFaulted(exception);
-            return MqttSendResult.NotOpen;
+            bool full;
+            try
+            {
+                result = DecideDelivery(delivery, tooLarge, now, out write, out packetIdentifier, out full);
+            }
+            catch (Exception exception)
+            {
+                // An object pool threw in the hold (the queue's or the records'). What the hold had counted is taken
+                // back before it throws, so the send path was not taken and nothing changed: the fault ends the
+                // connection without touching it.
+                EndFaulted(exception);
+                return MqttSendResult.NotOpen;
+            }
+
+            if (!full)
+            {
+                break;
+            }
+
+            // Outside the lock: the relief takes the lock of the connection it evicts, which may be this one. When it
+            // evicted this one, the message was not taken and the close has begun, as for this connection's own limits.
+            if (!_server.TryMakeRoom(this, GetCharge(delivery)))
+            {
+                return MqttSendResult.Evicted;
+            }
         }
 
         switch (result)
@@ -166,18 +187,25 @@ public sealed partial class MqttWireConnection
     /// The packet identifier the delivery's record took when <paramref name="write"/> is <see langword="true"/> and its
     /// QoS is 1 or 2; otherwise 0.
     /// </param>
+    /// <param name="full">
+    /// <see langword="true"/> when the message passed every limit of the connection but the server's total had no
+    /// room for it (<see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/>): nothing changed, and the caller is to
+    /// make room outside the lock and ask again. The result is then <see cref="MqttSendResult.Evicted"/>, which the
+    /// caller does not act on.
+    /// </param>
     /// <returns>
     /// <see cref="MqttSendResult.Taken"/> when the message is written now or waits; otherwise why it was refused.
     /// </returns>
     /// <exception cref="Exception">
-    /// An object pool threw; nothing changed, and the send path was not taken.
+    /// An object pool threw; nothing changed, what was counted was taken back, and the send path was not taken.
     /// </exception>
     private MqttSendResult DecideDelivery(in PendingDelivery delivery, bool tooLarge, long now, out bool write,
-        out ushort packetIdentifier)
+        out ushort packetIdentifier, out bool full)
     {
         MqttWireServerOptions options = _server.Options;
         write = false;
         packetIdentifier = 0;
+        full = false;
         lock (_sendLock)
         {
             if (_state != ConnectionState.Active)
@@ -196,7 +224,8 @@ public sealed partial class MqttWireConnection
             if (!_writing && _waiting is null && HasWindowRoom(delivery.QoS))
             {
                 // This caller writes the message; its record is in place before its packet is handed to the link,
-                // and is taken first, so that a pool that throws leaves the path free.
+                // and is taken first, so that a pool that throws leaves the path free. A message written at once
+                // does not wait, so the server's total does not count it, and this path touches nothing shared.
                 packetIdentifier = TakeDeliveryRecord(delivery.QoS, now);
                 _writing = true;
                 _writingBytes = charge;
@@ -211,10 +240,48 @@ public sealed partial class MqttWireConnection
                 return MqttSendResult.Evicted;
             }
 
-            _waiting ??= _server.Pools.Waiting.Get();
+            // A message that waits counts in the server's total too, when the server has one; without it the budget
+            // is null, and the path is the one it was without it.
+            OutgoingBudget? budget = _server.OutgoingBudget;
+            if (budget is not null && !budget.TryCharge(charge))
+            {
+                full = true;
+                return MqttSendResult.Evicted;
+            }
+
+            _waiting ??= budget is null ? _server.Pools.Waiting.Get() : RentWaitingOrRelease(budget, charge);
             _waiting.Enqueue(delivery);
             _outgoingBytes += charge;
             return MqttSendResult.Taken;
+        }
+    }
+
+    /// <summary>
+    /// Rents the queue of waiting deliveries for a delivery whose bytes were counted in the server's total, and takes
+    /// them back out of it should the pool throw; called in the hold of <see cref="DecideDelivery"/>.
+    /// </summary>
+    /// <param name="budget">
+    /// The server's total, in which <paramref name="charge"/> was counted.
+    /// </param>
+    /// <param name="charge">
+    /// The delivery's bytes.
+    /// </param>
+    /// <returns>
+    /// The queue, empty.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The pool threw; nothing changed, and the bytes are out of the server's total again.
+    /// </exception>
+    private WaitingDeliveries RentWaitingOrRelease(OutgoingBudget budget, int charge)
+    {
+        try
+        {
+            return _server.Pools.Waiting.Get();
+        }
+        catch
+        {
+            budget.Release(charge);
+            throw;
         }
     }
 
@@ -329,6 +396,96 @@ public sealed partial class MqttWireConnection
         delivery.Topic.Utf8.Length + delivery.Payload.Length + delivery.Properties.Length;
 
     /// <summary>
+    /// Counts a delivery taken off the queue as the one being written: it stays in this connection's count until its
+    /// last piece has been written, and leaves the server's <see cref="MqttWireServer.OutgoingBudget"/> now, which
+    /// counts only what waits. Called in the hold of the send path's lock that dequeues it.
+    /// </summary>
+    /// <param name="delivery">
+    /// The delivery.
+    /// </param>
+    private void CountAsWriting(in PendingDelivery delivery)
+    {
+        Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
+        _writingBytes = GetCharge(delivery);
+        _server.OutgoingBudget?.Release(_writingBytes);
+    }
+
+    /// <summary>
+    /// Takes counted bytes away again, from this connection's count and, when the server has one, from its
+    /// <see cref="MqttWireServer.OutgoingBudget"/>. Called in the hold of the send path's lock of a connection that is
+    /// not Closing: a Closing one left the server's total whole when it began to close.
+    /// </summary>
+    /// <param name="bytes">
+    /// The bytes, at least 0.
+    /// </param>
+    private void UncountOutgoing(int bytes)
+    {
+        Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
+        _outgoingBytes -= bytes;
+        _server.OutgoingBudget?.Release(bytes);
+    }
+
+    /// <summary>
+    /// Copies an answer behind the control packets that wait and counts it, its bytes already counted in the
+    /// server's total when the server has one; called in the hold of the send path's lock by
+    /// <see cref="TryTakeOrAddAnswer"/>.
+    /// </summary>
+    /// <param name="buffer">
+    /// The buffer the answer is encoded in.
+    /// </param>
+    /// <param name="size">
+    /// The answer's size in bytes.
+    /// </param>
+    /// <param name="isPingResp">
+    /// Whether the answer is a PINGRESP.
+    /// </param>
+    /// <param name="endsIncomingPublish">
+    /// Whether the answer is the last one to a QoS 1 or 2 publish of the client.
+    /// </param>
+    /// <exception cref="Exception">
+    /// The pool threw when the control buffer was rented or grown; nothing changed, and the bytes are out of the
+    /// server's total again.
+    /// </exception>
+    private void AddAnswer(byte[] buffer, int size, bool isPingResp, bool endsIncomingPublish)
+    {
+        OutgoingBudget? budget = _server.OutgoingBudget;
+        Span<byte> room = budget is null ? _control.Reserve(_server.Pool, size) : ReserveOrRelease(budget, size);
+        buffer.AsSpan(start: 0, size).CopyTo(room);
+        _control.Commit(size, isPingResp, endsIncomingPublish);
+        _outgoingBytes += size;
+    }
+
+    /// <summary>
+    /// Reserves room for an answer in the control buffer, its bytes counted in the server's total, and takes them
+    /// back out of it should the pool throw; called in the hold of the send path's lock.
+    /// </summary>
+    /// <param name="budget">
+    /// The server's total, in which <paramref name="size"/> was counted.
+    /// </param>
+    /// <param name="size">
+    /// The answer's size in bytes.
+    /// </param>
+    /// <returns>
+    /// The room, of <paramref name="size"/> bytes.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The pool threw when the control buffer was rented or grown; nothing changed, and the bytes are out of the
+    /// server's total again.
+    /// </exception>
+    private Span<byte> ReserveOrRelease(OutgoingBudget budget, int size)
+    {
+        try
+        {
+            return _control.Reserve(_server.Pool, size);
+        }
+        catch
+        {
+            budget.Release(size);
+            throw;
+        }
+    }
+
+    /// <summary>
     /// Gives the whole second, counted from the server's start, in which a timestamp of the server's clock lies:
     /// the unit a waiting delivery's lifetime is kept in (<see cref="PendingDelivery.ExpiresAtSecond"/>).
     /// </summary>
@@ -412,7 +569,7 @@ public sealed partial class MqttWireConnection
     {
         while (_waiting is { } waiting && HasExpired(waiting.Peek(), now))
         {
-            _outgoingBytes -= GetCharge(waiting.Peek());
+            UncountOutgoing(GetCharge(waiting.Peek()));
             waiting.Dequeue();
             if (waiting.Count == 0)
             {
@@ -431,7 +588,10 @@ public sealed partial class MqttWireConnection
     /// this caller takes the send path and writes the buffer; with one in progress the answer is copied behind the
     /// control packets that wait, which are written before any waiting delivery, except that a PINGRESP is not added
     /// to one that waits, and that an answer that would pass 1,024 waiting control packets, the 64 KiB one control
-    /// buffer holds, or <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> evicts the connection with 0x97. Anything
+    /// buffer holds, or <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> evicts the connection with 0x97, and one
+    /// that would take the server's total past <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> waits for the
+    /// server to make room (<see cref="MqttWireServer.TryMakeRoom"/>) and is added then, or dropped with this
+    /// connection when it was the one evicted. Anything
     /// else that throws, the pool when the answer or the control buffer is rented, or the write path once the answer
     /// is with it, ends the connection as a fault (<see cref="FaultSendPath"/>); the caller then finds it Closing.
     /// </summary>
@@ -453,7 +613,13 @@ public sealed partial class MqttWireConnection
         {
             buffer = pool.Rent(size);
             answer.Write(buffer.AsSpan(start: 0, size));
-            write = TryTakeOrAddAnswer(buffer, size, isPingResp, answer.EndsIncomingPublish, out evict);
+            // The relief runs outside the lock, and when it evicted this connection the answer goes with it.
+            bool full;
+            do
+            {
+                write = TryTakeOrAddAnswer(buffer, size, isPingResp, answer.EndsIncomingPublish, out evict, out full);
+            }
+            while (full && _server.TryMakeRoom(this, size));
         }
         catch (Exception exception)
         {
@@ -506,19 +672,24 @@ public sealed partial class MqttWireConnection
     /// <param name="evict">
     /// <see langword="true"/> when the answer would pass a limit of what waits, so the connection is to be evicted.
     /// </param>
+    /// <param name="full">
+    /// <see langword="true"/> when the answer passed every limit of the connection but the server's total had no room
+    /// for it: nothing changed, and the caller is to make room outside the lock and ask again.
+    /// </param>
     /// <returns>
     /// <see langword="true"/> when the caller now holds the send path and is to write the buffer; otherwise
     /// <see langword="false"/>: the answer was copied behind what waits, dropped, or refused.
     /// </returns>
     /// <exception cref="Exception">
-    /// The pool threw when the control buffer was rented or grown; nothing changed.
+    /// The pool threw when the control buffer was rented or grown; nothing changed, and what was counted was taken
+    /// back.
     /// </exception>
     private bool TryTakeOrAddAnswer(byte[] buffer, int size, bool isPingResp, bool endsIncomingPublish,
-        out bool evict)
+        out bool evict, out bool full)
     {
         bool write = false;
         evict = false;
-        ArrayPool<byte> pool = _server.Pool;
+        full = false;
         lock (_sendLock)
         {
             if (_state != ConnectionState.Active)
@@ -540,11 +711,13 @@ public sealed partial class MqttWireConnection
             {
                 evict = true;
             }
+            else if (_server.OutgoingBudget is { } budget && !budget.TryCharge(size))
+            {
+                full = true;
+            }
             else
             {
-                buffer.AsSpan(start: 0, size).CopyTo(_control.Reserve(pool, size));
-                _control.Commit(size, isPingResp, endsIncomingPublish);
-                _outgoingBytes += size;
+                AddAnswer(buffer, size, isPingResp, endsIncomingPublish);
             }
         }
 
@@ -968,7 +1141,7 @@ public sealed partial class MqttWireConnection
             }
 
             buffer = _control.Detach(out int length);
-            _outgoingBytes -= length;
+            UncountOutgoing(length);
             piece = buffer.AsMemory(start: 0, length);
             return SendStep.Write;
         }
@@ -988,7 +1161,7 @@ public sealed partial class MqttWireConnection
         delivery = waiting.Peek();
         packetIdentifier = TakeDeliveryRecord(delivery.QoS, now);
         waiting.Dequeue();
-        _writingBytes = GetCharge(delivery);
+        CountAsWriting(delivery);
         if (waiting.Count == 0)
         {
             emptied = waiting;

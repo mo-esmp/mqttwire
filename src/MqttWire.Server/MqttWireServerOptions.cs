@@ -40,4 +40,30 @@ public sealed class MqttWireServerOptions
     /// answers <see cref="MqttSendResult.TooLarge"/> and the connection is closed with 0x95 (packet too large).
     /// </summary>
     public int MaxOutgoingBytes { get; set; } = 1_048_576;
+
+    /// <summary>
+    /// Gets or sets the most connections the server admits at once, as <see cref="MqttWireServer.ConnectionCount"/>
+    /// counts them. At least 1; the default, <see langword="null"/>, is no limit. A client that connects while the
+    /// server is full is refused with CONNACK 0x97 (quota exceeded) before
+    /// <see cref="IMqttWireHandler.OnConnectAsync"/> or <see cref="IMqttWireHandler.OnAdmit"/> is called, and gets no
+    /// <see cref="IMqttWireHandler.OnClosed"/>. A client whose client identifier belongs to a connection the server
+    /// holds is never refused for it: it takes that connection's place, so the count does not grow. Connections that
+    /// have not been admitted yet are not counted; their number is Kestrel's to bound.
+    /// </summary>
+    public int? MaxConnections { get; set; }
+
+    /// <summary>
+    /// Gets or sets the most bytes that may wait to be sent to all clients together: for each open connection, what
+    /// <see cref="MaxOutgoingBytes"/> counts but the one message being written, so the messages and acknowledgements
+    /// queued behind a write. A message written at once never waits, and is not counted. At least
+    /// <see cref="MaxOutgoingBytes"/>; the default, <see langword="null"/>, is no limit. When a message, or an
+    /// acknowledgement, that would wait would take the total past it, the connection that has the most bytes waiting
+    /// is disconnected with 0x97 (quota exceeded), and the next, until there is room; a connection with nothing
+    /// waiting is never disconnected for it. The message
+    /// is then taken, unless its own connection was the one disconnected:
+    /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> then answers
+    /// <see cref="MqttSendResult.Evicted"/>. A connection stops counting when it begins to close, and what it held
+    /// goes back to the pool when its write in progress ends, within the close deadline.
+    /// </summary>
+    public long? MaxTotalOutgoingBytes { get; set; }
 }

@@ -20,6 +20,12 @@ public sealed partial class MqttWireConnection
     private const string WillNotSupported = "Will messages are not supported.";
 
     /// <summary>
+    /// The reason string of the CONNACK that refuses a client because the server holds
+    /// <see cref="MqttWireServerOptions.MaxConnections"/> connections.
+    /// </summary>
+    internal const string ConnectionLimitReason = "The server has reached its connection limit.";
+
+    /// <summary>
     /// The connect phase: reads the first packet, which must be a complete CONNECT, checks it, asks the host's
     /// <see cref="IMqttWireHandler.OnConnectAsync"/> and, when the host accepts, runs the admission step, which makes
     /// the connection Active with the send path reserved for its CONNACK, and writes the CONNACK as the send path's
@@ -318,8 +324,9 @@ public sealed partial class MqttWireConnection
     /// abort each begin the close here: CONNACK with the host's code, <c>0x83</c>, <c>0x88</c>, <c>0x8B</c>, and
     /// nothing, respectively. When the server is stopping already (the stop's walk, which ends this connection, has
     /// begun but has not reached it yet), the host is not asked: CONNACK <c>0x8B</c>, or the walk's abort, whichever
-    /// comes first. A host task abandoned to the token is
-    /// observed later and its outcome logged and discarded.
+    /// comes first. When the server holds <see cref="MqttWireServerOptions.MaxConnections"/> connections and none has
+    /// this client id, the host is not asked either: CONNACK <c>0x97</c> (<see cref="RefuseIfFull"/>). A host task
+    /// abandoned to the token is observed later and its outcome logged and discarded.
     /// </summary>
     /// <param name="request">
     /// The request for the host.
@@ -330,7 +337,7 @@ public sealed partial class MqttWireConnection
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<MqttConnectResult?> AuthenticateAsync(MqttConnectRequest request)
     {
-        if (RefuseIfStopping())
+        if (RefuseIfStopping() || RefuseIfFull())
         {
             return null;
         }
@@ -396,7 +403,8 @@ public sealed partial class MqttWireConnection
     /// asks the server to admit the connection, which calls the host's <see cref="IMqttWireHandler.OnAdmit"/> under
     /// the registry's lock; then, with the lock released and before the CONNACK is handed to the link, closes the
     /// connection this one replaced with <c>0x8E</c>. A replaced connection that is already closing keeps its own
-    /// reason. A refusal begins the close with a CONNACK carrying its code; an <see cref="IMqttWireHandler.OnAdmit"/>
+    /// reason. A refusal begins the close with a CONNACK carrying its code, logged as a refusal by the host, by the
+    /// server's stop or for the connection limit, whichever made it; an <see cref="IMqttWireHandler.OnAdmit"/>
     /// that throws is logged and begins it with <c>0x83</c>. Neither changes the client-id table, and neither
     /// connection gets <see cref="IMqttWireHandler.OnClosed"/>. A connection that was admitted but closed during or
     /// after the step (by the host from inside <see cref="IMqttWireHandler.OnAdmit"/>, or by a takeover) gets no
@@ -415,9 +423,10 @@ public sealed partial class MqttWireConnection
     {
         MqttAdmitResult admission;
         MqttWireConnection? replaced;
+        bool full;
         try
         {
-            admission = _server.Admit(this, out replaced);
+            admission = _server.Admit(this, out replaced, out full);
         }
         catch (Exception exception)
         {
@@ -430,6 +439,11 @@ public sealed partial class MqttWireConnection
         if (!admission.IsAccepted)
         {
             CloseCause cause = _server.IsStopping ? CloseCause.ServerStopping : CloseCause.RefusedByHost;
+            if (full)
+            {
+                cause = CloseCause.ConnectionLimitReached;
+            }
+
             BeginClose(cause, admission.ReasonCode, admission.ReasonString);
             return false;
         }
@@ -591,6 +605,27 @@ public sealed partial class MqttWireConnection
         }
 
         BeginClose(CloseCause.ServerStopping, MqttReasonCode.ServerShuttingDown, reasonString: null);
+        return true;
+    }
+
+    /// <summary>
+    /// Begins the close with CONNACK 0x97 when the server holds <see cref="MqttWireServerOptions.MaxConnections"/>
+    /// connections and none of them has this client id (the design of the limits across connections, section 4), so
+    /// that a client the server cannot admit costs its host no authentication. A place may be taken between this and
+    /// the admission step, which checks again, exactly.
+    /// </summary>
+    /// <returns>
+    /// <see langword="true"/> when the server is full and the close has begun; <see langword="false"/> when the
+    /// client may go on, and nothing changed.
+    /// </returns>
+    private bool RefuseIfFull()
+    {
+        if (_server.HasPlaceFor(ClientId))
+        {
+            return false;
+        }
+
+        BeginClose(CloseCause.ConnectionLimitReached, MqttReasonCode.QuotaExceeded, ConnectionLimitReason);
         return true;
     }
 

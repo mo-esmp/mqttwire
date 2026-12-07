@@ -77,8 +77,11 @@ Non-goals:
 - A raw TCP endpoint, MQTT 3.x.
 - Own WebSocket framing. .NET's WebSocket is used; the design keeps the other way open (6.5).
 - .NET Standard 2.1 and Unity. Postponed by the owner until Unity 7.
-- Metrics, and limits across connections. The log tells why a connection ended (6.12);
-  Kestrel has its own cap on open WebSockets.
+- Metrics. The log tells why a connection ended (6.12). Since #40 the server caps, when the host
+  sets them, the connections it admits and the bytes waiting for all of them
+  ([the limits across connections](2026-12-07-limits-across-connections-design.md)); how fast
+  clients connect is left to ASP.NET Core's rate limiter, and Kestrel has its own cap on open
+  WebSockets.
 
 Anti-goals (failures even if it technically works):
 
@@ -289,6 +292,8 @@ value throws `OptionsValidationException`, and the host does not start):
 | `MaxPublishPayloadBytes` | 64 KiB | Largest payload a client may publish. From 1 byte to 16 MiB. |
 | `MaxOutgoingMessages` | 1,000 | Deliveries that may wait for one connection. At least 1. |
 | `MaxOutgoingBytes` | 1 MiB | Hard bound on what one connection holds on the way out: for each message taken and not yet written, the bytes of its topic and of its payload; and the control packets that wait (6.6). At least 64 KiB. |
+| `MaxConnections` | none | The most connections admitted at once; past it a CONNECT is refused with CONNACK `0x97` before the host is asked, unless it takes over a client id. At least 1 ([the limits across connections](2026-12-07-limits-across-connections-design.md), 4). |
+| `MaxTotalOutgoingBytes` | none | The most bytes waiting to be sent for all open connections together: what `MaxOutgoingBytes` counts for each, less the delivery being written; past it the connections that have the most waiting are evicted with `0x97`, largest first. At least `MaxOutgoingBytes` (the same design, 5). |
 
 The deadlines, the receive maximum (256) and the other bounds of 6.6 are internal constants.
 
@@ -1374,6 +1379,8 @@ an admitted connection can end with, two of which the server does not decide:
 | 20 | a fault inside MqttWire: something threw while it sent (6.6, "Sending"), a link threw when it was aborted, or the sweep's check of the connection threw (6.6, "Closing, bounded"); a link whose write fails or throws is event 18 | error; the exception |
 | 21 | the run of a connection ended with an exception that is not what a broken link gives (a WebSocket, I/O, cancellation or disposed-object exception): a bug, never hidden behind event 18 | error; the exception |
 | 22 | a host call had not returned when the server stopped; the stop does not wait for it (6.6, "When the host stops"). Not an end: the connection's end is logged with event 16 or 4 | error; the method's name |
+| 23 | connection limit reached: the server held `MaxConnections` connections, and the CONNECT was refused with CONNACK `0x97`; never reported to `OnClosed` ([the limits across connections](2026-12-07-limits-across-connections-design.md), 7) | debug |
+| 24 | server outgoing limit passed: the connection had the most waiting when the bytes for all connections reached `MaxTotalOutgoingBytes`, and was evicted; reported to `OnClosed` as `OutgoingLimitPassed` | debug |
 
 A connection whose CONNECT has not passed MqttWire's own checks has no client id yet: its line
 names the remote end point instead. A client id that reaches a line holds no control character

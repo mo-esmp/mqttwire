@@ -318,8 +318,18 @@ SUBSCRIBE asks for one filter with a QoS and no other option.
 | `MaxPublishPayloadBytes` | 65,536 | 1 to 16,777,216 | The largest payload a client may publish. |
 | `MaxOutgoingMessages` | 1,000 | at least 1 | How many messages may wait for one client. |
 | `MaxOutgoingBytes` | 1,048,576 | at least 65,536 | How many bytes may wait for one client: the topic, the properties and the payload of every message taken and not yet written, and the waiting acknowledgements. |
+| `MaxConnections` | none | at least 1 | How many connections the server admits at once. |
+| `MaxTotalOutgoingBytes` | none | at least `MaxOutgoingBytes` | How many bytes may wait for all clients together: what `MaxOutgoingBytes` counts for each, less the message being written. |
 
 A client that falls further behind than the two outgoing limits allow is disconnected.
+
+A client that connects while the server holds `MaxConnections` connections is refused with
+CONNACK `0x97` (quota exceeded) and the reason string "The server has reached its connection
+limit.", before the host is asked; a client whose client id belongs to one of those connections
+takes its place and is never refused for the limit. When a message, or an acknowledgement, that
+has to wait would take the bytes waiting for all clients past `MaxTotalOutgoingBytes`, the
+connection that has the most waiting is disconnected with DISCONNECT `0x97`, and the next, until
+there is room. A message written at once does not wait, and is not counted ([the design](specs/2026-12-07-limits-across-connections-design.md)).
 
 **The server's fixed limits:**
 
@@ -437,7 +447,8 @@ second time, and stops for good on CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0
 - **Retained messages from MqttWire's own client:** it never sets the retain flag of a publish
   and asks for no subscription option. It does hand on the retain flag and the Message Expiry
   Interval of what it receives.
-- **Metrics,** and limits across connections.
+- **Metrics,** and a limit on how fast clients connect, which ASP.NET Core's rate limiter does
+  on the endpoint.
 
 [The roadmap](roadmap.md) is where this is decided.
 

@@ -343,6 +343,30 @@ public sealed class ServerInteropTests
     }
 
     /// <summary>
+    /// Proves that an MQTTnet client that connects while the server holds <c>MaxConnections</c> connections sees a
+    /// refused connect with "quota exceeded" and the limit's reason string, and that the connected client stays.
+    /// </summary>
+    [Fact]
+    public async Task Connect_ServerAtMaxConnections_MqttNetClientSeesQuotaExceeded()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync(static options => options.MaxConnections = 1);
+        IMqttClient first = await host.ConnectMqttNetClientAsync("net-1");
+        IMqttClient second = host.CreateMqttNetClient();
+        MqttClientOptions options = host.CreateMqttNetOptions("net-2").Build();
+
+        // Act
+        MqttClientConnectResult result = await second.ConnectAsync(options).WaitAsync(s_failSafe);
+
+        // Assert
+        result.ResultCode.ShouldBe(MqttClientConnectResultCode.QuotaExceeded);
+        result.ReasonString.ShouldBe("The server has reached its connection limit.");
+        second.IsConnected.ShouldBeFalse();
+        first.IsConnected.ShouldBeTrue();
+        host.Server.ConnectionCount.ShouldBe(1);
+    }
+
+    /// <summary>
     /// Proves a second MQTTnet client with the client id of a connected one takes over: the first is disconnected with
     /// "session taken over" and the second stays connected.
     /// </summary>

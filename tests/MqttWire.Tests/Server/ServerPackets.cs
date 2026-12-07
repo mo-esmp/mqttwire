@@ -248,6 +248,25 @@ internal static class ServerPackets
     public static byte[] ConnAckRefused(MqttReasonCode code) => [0x20, 0x03, 0x00, (byte)code, 0x00];
 
     /// <summary>
+    /// Builds a CONNACK refusing the connection with a reason code and a Reason String, its only property.
+    /// </summary>
+    /// <param name="code">
+    /// The reason code.
+    /// </param>
+    /// <param name="reasonString">
+    /// The reason string, in ASCII and short enough for one byte of Remaining Length.
+    /// </param>
+    /// <returns>
+    /// The packet's bytes.
+    /// </returns>
+    public static byte[] ConnAckRefused(MqttReasonCode code, string reasonString)
+    {
+        byte[] text = Encoding.ASCII.GetBytes(reasonString);
+        byte[] properties = [0x1F, .. Field(text)];
+        return [0x20, (byte)(3 + properties.Length), 0x00, (byte)code, (byte)properties.Length, .. properties];
+    }
+
+    /// <summary>
     /// Builds a DISCONNECT with a reason code and no properties.
     /// </summary>
     /// <param name="code">

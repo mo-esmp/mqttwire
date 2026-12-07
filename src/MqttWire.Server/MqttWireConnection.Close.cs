@@ -208,11 +208,12 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Narrows why a connection ended to what <see cref="IMqttWireHandler.OnClosed"/> reports: every cause that
-    /// <see cref="MqttCloseReason"/> names is itself, and a fault of the send path is
-    /// <see cref="MqttCloseReason.ConnectionLost"/>. The three ends before an admission
-    /// (<see cref="CloseCause.RefusedByHost"/>, <see cref="CloseCause.AuthenticationTimedOut"/> and
-    /// <see cref="CloseCause.ConnectTimedOut"/>) are never narrowed: no <see cref="IMqttWireHandler.OnClosed"/>
-    /// reports them.
+    /// <see cref="MqttCloseReason"/> names is itself, an eviction for the server's total
+    /// (<see cref="CloseCause.ServerOutgoingLimitPassed"/>) is <see cref="MqttCloseReason.OutgoingLimitPassed"/>, and
+    /// a fault of the send path is <see cref="MqttCloseReason.ConnectionLost"/>. The four ends before an admission
+    /// (<see cref="CloseCause.RefusedByHost"/>, <see cref="CloseCause.AuthenticationTimedOut"/>,
+    /// <see cref="CloseCause.ConnectTimedOut"/> and <see cref="CloseCause.ConnectionLimitReached"/>) are never
+    /// narrowed: no <see cref="IMqttWireHandler.OnClosed"/> reports them.
     /// </summary>
     /// <param name="cause">
     /// Why the connection ended.
@@ -230,6 +231,12 @@ public sealed partial class MqttWireConnection
         if (cause <= CloseCause.ServerStopping)
         {
             reason = (MqttCloseReason)cause;
+            return true;
+        }
+
+        if (cause == CloseCause.ServerOutgoingLimitPassed)
+        {
+            reason = MqttCloseReason.OutgoingLimitPassed;
             return true;
         }
 
@@ -737,7 +744,8 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Moves the connection to Closing only from one state; the winner records the cause and writes
-    /// <see cref="_closingAt"/>, which nothing else writes. The caller holds the send path's lock: every move to
+    /// <see cref="_closingAt"/>, which nothing else writes, and takes what the connection counts out of the server's
+    /// <see cref="MqttWireServer.OutgoingBudget"/>. The caller holds the send path's lock: every move to
     /// Closing is made under it, so that the state read under that lock tells the send path exactly whether anything
     /// may still be added or written. The winner's caller logs the end once it has released the lock.
     /// </summary>
@@ -761,6 +769,11 @@ public sealed partial class MqttWireConnection
 
         CloseCause = cause;
         Volatile.Write(ref _closingAt, _server.Time.GetTimestamp());
+
+        // A closing connection counts no more across connections: nothing is added to its count from here and nothing
+        // taken away until its send path drops what it holds, so what waits leaves the server's total whole, now. The
+        // delivery being written was never in it.
+        _server.OutgoingBudget?.Release(_outgoingBytes - _writingBytes);
         return true;
     }
 
@@ -1019,6 +1032,14 @@ public sealed partial class MqttWireConnection
 
             case CloseCause.OutgoingLimitPassed:
                 ServerLog.OutgoingLimitPassed(logger, ClientId);
+                break;
+
+            case CloseCause.ServerOutgoingLimitPassed:
+                ServerLog.ServerOutgoingLimitPassed(logger, ClientId);
+                break;
+
+            case CloseCause.ConnectionLimitReached:
+                ServerLog.ConnectionLimitReached(logger, ClientId);
                 break;
 
             case CloseCause.ReceiveMaximumPassed:

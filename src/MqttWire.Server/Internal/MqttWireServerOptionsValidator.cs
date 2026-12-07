@@ -52,6 +52,16 @@ internal sealed class MqttWireServerOptionsValidator : IValidateOptions<MqttWire
             failures.Add("MaxOutgoingBytes must be at least 65,536.");
         }
 
+        if (options.MaxConnections < 1)
+        {
+            failures.Add("MaxConnections must be at least 1, or null for no limit.");
+        }
+
+        if (options.MaxTotalOutgoingBytes < options.MaxOutgoingBytes)
+        {
+            failures.Add("MaxTotalOutgoingBytes must be at least MaxOutgoingBytes, or null for no limit.");
+        }
+
         return failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(failures);
     }
 }

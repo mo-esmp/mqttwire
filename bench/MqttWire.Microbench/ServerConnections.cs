@@ -31,11 +31,24 @@ internal sealed class ServerConnections
     private readonly List<DiscardingLink> _links = [];
 
     /// <summary>
-    /// Creates and starts the server.
+    /// Creates and starts the server with the default options.
     /// </summary>
     public ServerConnections()
+        : this(configure: null)
     {
-        _server = new MqttWireServer(_handler, new MqttWireServerOptions(), NullLogger<MqttWireServer>.Instance,
+    }
+
+    /// <summary>
+    /// Creates and starts the server.
+    /// </summary>
+    /// <param name="configure">
+    /// Changes the default options, or <see langword="null"/> to keep them.
+    /// </param>
+    public ServerConnections(Action<MqttWireServerOptions>? configure)
+    {
+        MqttWireServerOptions options = new();
+        configure?.Invoke(options);
+        _server = new MqttWireServer(_handler, options, NullLogger<MqttWireServer>.Instance,
             new FrozenTimeProvider(), ArrayPool<byte>.Shared);
         _server.Start();
     }

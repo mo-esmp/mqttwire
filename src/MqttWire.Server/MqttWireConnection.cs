@@ -157,14 +157,17 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// The bytes counted against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: the topic and the payload of
     /// each waiting delivery and of the delivery being written, and the bytes of the waiting control packets. Guarded
-    /// by <see cref="_sendLock"/>.
+    /// by <see cref="_sendLock"/>. While the connection is not closing, the server's
+    /// <see cref="MqttWireServer.OutgoingBudget"/>, when it has one, changes in the same hold with what waits, all of
+    /// it but <see cref="_writingBytes"/>; read without the lock by the server's relief (<see cref="QueuedBytesNow"/>).
     /// </summary>
     private int _outgoingBytes;
 
     /// <summary>
     /// The bytes counted for the delivery being written, its topic and its payload, which leave
-    /// <see cref="_outgoingBytes"/> when its last piece has been written; 0 when no delivery is being written.
-    /// Guarded by <see cref="_sendLock"/>.
+    /// <see cref="_outgoingBytes"/> when its last piece has been written; 0 when no delivery is being written. Not in
+    /// the server's <see cref="MqttWireServer.OutgoingBudget"/>, which counts what waits. Guarded by
+    /// <see cref="_sendLock"/>; read without it by <see cref="QueuedBytesNow"/>.
     /// </summary>
     private int _writingBytes;
 
@@ -264,6 +267,15 @@ public sealed partial class MqttWireConnection
     /// Gets the state now; it may change at any moment after it is read.
     /// </summary>
     internal ConnectionState StateNow => _state;
+
+    /// <summary>
+    /// Gets the bytes that wait now, the part of <see cref="_outgoingBytes"/> that the server's
+    /// <see cref="MqttWireServer.OutgoingBudget"/> counts: all but the delivery being written. Read without the send
+    /// path's lock, so a moment late, or off by what another thread is changing, which may make it 0 or less for a
+    /// moment. For the server's relief, which looks for the connection that has the most waiting
+    /// (<see cref="MqttWireServer.TryMakeRoom"/>).
+    /// </summary>
+    internal int QueuedBytesNow => Volatile.Read(ref _outgoingBytes) - Volatile.Read(ref _writingBytes);
 
     /// <summary>
     /// Gets a value indicating whether the token of the host's <see cref="IMqttWireHandler.OnConnectAsync"/> was

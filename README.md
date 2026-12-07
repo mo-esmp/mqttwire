@@ -58,7 +58,7 @@ What it does not do:
 - No Will messages, topic aliases, shared subscriptions, subscription identifiers, enhanced
   authentication or WebSocket compression.
 - No raw TCP endpoint and no MQTT 3.x: MQTT 5 over WebSockets only.
-- No metrics and no limits across connections. The log says why each connection ended.
+- No metrics. The log says why each connection ended.
 
 The full list, with what happens to every packet and property, is in
 [docs/mqtt-support.md](https://github.com/mo-esmp/mqttwire/blob/main/docs/mqtt-support.md).
@@ -176,11 +176,27 @@ come before the endpoint.
 | `MaxPublishPayloadBytes` | 65,536 | The largest payload a client may publish, from 1 to 16,777,216. |
 | `MaxOutgoingMessages` | 1,000 | How many messages may wait for one client. A client that falls further behind is disconnected. |
 | `MaxOutgoingBytes` | 1,048,576 | How many bytes may wait for one client, at least 65,536: the topic, the properties and the payload of every message taken and not yet written, and the acknowledgements that wait. A client that falls further behind is disconnected. |
+| `MaxConnections` | `null` (no limit) | How many connections the server admits at once, at least 1. A client past it is refused with CONNACK `0x97` before your handler is asked; one that takes over its own client id is always let in. |
+| `MaxTotalOutgoingBytes` | `null` (no limit) | How many bytes may wait for all clients together, at least `MaxOutgoingBytes`: the messages and acknowledgements queued behind each client's write in progress. A message written at once does not count. Past it, the clients that have the most waiting are disconnected first, until there is room. |
 
 An invalid option throws `OptionsValidationException` when the server is first resolved (in a
 `WebApplication`, at `MapMqttWire`), or at the latest when the host starts, which then does not
 start.
 The deadlines and the other bounds are fixed.
+
+To limit how fast clients connect, put ASP.NET Core's rate limiter on the endpoint: it refuses
+an upgrade with HTTP 429 before a socket is taken.
+
+```csharp
+builder.Services.AddRateLimiter(options => options.AddFixedWindowLimiter("mqtt", limiter =>
+{
+    limiter.PermitLimit = 100;
+    limiter.Window = TimeSpan.FromSeconds(1);
+}));
+app.UseWebSockets();
+app.UseRateLimiter();
+app.MapMqttWire("/mqtt").RequireRateLimiting("mqtt");
+```
 
 ### Routing between clients
 
@@ -482,8 +498,8 @@ The client works in Blazor WebAssembly. There the browser supports only part of
 
 To report a vulnerability, follow the
 [security policy](https://github.com/mo-esmp/mqttwire/security/policy) and do not open a public
-issue. The policy also says what MqttWire bounds on each connection and what it leaves to your
-host: authentication, TLS and limits across connections.
+issue. The policy also says what MqttWire bounds on each connection and across them, and what
+it leaves to your host: authentication, TLS and how fast clients may connect.
 
 ## Building from source
 

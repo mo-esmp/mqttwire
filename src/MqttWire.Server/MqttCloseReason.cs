@@ -49,7 +49,8 @@ public enum MqttCloseReason
 
     /// <summary>
     /// More messages or bytes waited for the client than the options allow, or more answers to its own packets than
-    /// the server holds.
+    /// the server holds; or the bytes waiting for all clients reached
+    /// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> and this client held the most.
     /// </summary>
     OutgoingLimitPassed,
 

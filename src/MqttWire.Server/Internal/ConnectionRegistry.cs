@@ -226,6 +226,46 @@ internal sealed class ConnectionRegistry
     }
 
     /// <summary>
+    /// Tells whether a connection with a client id would fit under a limit on the connections in the table, taking
+    /// <see cref="Gate"/> for a moment (the design of the limits across connections, section 4): there is a place
+    /// when the table holds fewer connections than the limit, or when it holds one with this client id already, which
+    /// the new one would replace.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id.
+    /// </param>
+    /// <param name="maxConnections">
+    /// The most connections the table may hold, at least 1.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when a connection with the client id would fit now; <see langword="false"/> when the
+    /// table is full of other client ids.
+    /// </returns>
+    public bool HasPlaceFor(string clientId, int maxConnections)
+    {
+        lock (Gate)
+        {
+            return _table.Count < maxConnections || _table.ContainsKey(clientId);
+        }
+    }
+
+    /// <summary>
+    /// Tells whether a new connection, one that replaces none, would fit under a limit on the connections in the
+    /// table. The caller holds <see cref="Gate"/>, so the answer holds until it releases it.
+    /// </summary>
+    /// <param name="maxConnections">
+    /// The most connections the table may hold, at least 1.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the table holds fewer connections than the limit.
+    /// </returns>
+    public bool HasPlaceForNew(int maxConnections)
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        return _table.Count < maxConnections;
+    }
+
+    /// <summary>
     /// Makes a connection the one that has its client id, in place of any other. The caller holds
     /// <see cref="Gate"/>.
     /// </summary>
