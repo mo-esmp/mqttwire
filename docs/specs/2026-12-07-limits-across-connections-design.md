@@ -32,7 +32,8 @@ one that holds nothing.
 Goals:
 
 - A host caps the connections the server admits; a client past the cap is refused with a
-  CONNACK that says why, before the host is asked anything.
+  CONNACK that says why, and that tells an unauthenticated client nothing about the clients that
+  are connected.
 - A host caps the bytes queued on the way out for all connections together; past it, the
   connections that have the most queued are evicted first, so that one slow reader is evicted rather
   than many healthy ones.
@@ -45,7 +46,8 @@ Non-goals:
   with every policy (fixed window, sliding window, token bucket, concurrency, partitioned by
   address or anything else), and `MapMqttWire` returns the endpoint's convention builder:
   `app.MapMqttWire("/mqtt").RequireRateLimiting("mqtt")`. It refuses the WebSocket upgrade
-  itself, with HTTP 429, before a socket or a buffer is taken, which is earlier and cheaper than
+  itself, before a socket or a buffer is taken (with HTTP 429 when its `RejectionStatusCode` says
+  so; its default is 503), which is earlier and cheaper than
   anything MqttWire could do after the upgrade. MqttWire adds nothing to it.
 - A cap on connections that are not admitted yet (Accepted, Authenticating). Their memory and
   their time are bounded by the connect and authentication deadlines (6.6) and their number by
@@ -80,19 +82,23 @@ also what makes the eviction of section 5.3 end.
 What is counted is what `MqttWireServer.ConnectionCount` returns: the connections in the
 client-id table, from their admission until just before their `OnClosed`.
 
-**Where it is checked.** Twice, both under the registry's lock:
+**Where it is checked.** Once, in the admission step, after the host's `OnConnectAsync` has
+accepted the client and before `OnAdmit` (6.6, "Admission and takeover"). It is exact: admission
+runs under the lock that adds to the table, so two connections whose hosts accepted them while
+the server had one place left cannot both come in. The host's `OnAdmit` is not called for a
+connection refused here.
 
-1. **Before the host is asked** (`OnConnectAsync`), right after the server's own checks of the
-   CONNECT and the check of the server's stop. A server that is full refuses there, so that a
-   client it cannot admit costs the host no authentication. This check reads the table under the
-   lock for a moment, only when the option is set.
-2. **In the admission step**, before `OnAdmit` (6.6, "Admission and takeover"). This one is exact:
-   admission runs under the lock that adds to the table, so two connections that both passed the
-   first check while the server had one place left cannot both come in. The host's `OnAdmit` is
-   not called for a connection refused here.
+**Not before the host is asked.** A first draft also checked before `OnConnectAsync`, so that a
+full server would spend no authentication on a client it could not admit. But that check has to
+let a takeover through, and so depends on whether the client id is connected: a client that has
+not authenticated could send CONNECTs with chosen client ids to a full server and learn, from
+`0x97` or the host's own answer, which of them are connected. The check is made only once the
+host has accepted the client, which tells it nothing it may not know. A full server therefore
+still authenticates every client that arrives; the rate at which they arrive is the rate
+limiter's to bound (section 2), and those not admitted yet are Kestrel's to count.
 
 **A takeover is never refused for the cap.** A connection whose client id is in the table
-replaces the connection that has it, so the count does not change: both checks let it through
+replaces the connection that has it, so the count does not change: the check lets it through
 when the table holds its client id, even when the server is full. That includes a client whose
 old connection is closing but not yet gone, which is the common case of a client that lost its
 network and reconnects.
@@ -127,14 +133,16 @@ design did, cost two atomic adds on one shared line for every message, and four 
 at once to clients that kept up took 4.3 to 4.6 times as long for each message
 ([the report](../bench/2026-12-limits-across-connections.md), section 4).
 
-**A connection that begins to close leaves the total at once,** with whatever still waits for
-it, in the hold of its lock that moves it to Closing. From that hold on nothing is added to it and
-nothing more is taken away from it until its send path drops what it holds (6.6, "Closing,
-bounded"), so the total stays the exact sum over the connections that are not closing. What a
-closing connection still holds goes back to the pool when its write in progress ends: at once
-for a link that is idle, when its abort completes for one with a write stuck, at the close
-deadline (2 seconds) at the latest. So memory can exceed the cap by what closing connections
-hold, for no longer than that. This is what lets an eviction count as relief the moment it is
+**A connection that begins to close leaves the total at once, and lets go of what waits in
+the same hold** (amends 6.6, "Closing, bounded", step 4). In the hold of its lock that moves it
+to Closing, the connection takes what still waits for it out of the total, and takes the queue
+of deliveries and the control packets away from itself; they go back to their pools once the
+lock is released. Nothing is added to a closing connection, so the total stays the exact sum
+over the connections that are not closing, and what it no longer counts is no longer held:
+only the write in progress remains, whose buffer its write returns when it ends (6.8), and
+whose payload is the host's. A first version left the queue attached until that write ended;
+a write that never ended, which an abort does not guarantee, kept the queue for as long, while
+the total counted it no more. This is what lets an eviction count as relief the moment it is
 decided, and so evict no more connections than needed (section 5.3).
 
 ### 5.2 The counter, and what it costs
@@ -154,11 +162,15 @@ on both sides, so that its writes do not invalidate the lines of the server's fi
 send reads (the options, the clock, the pool) on other cores: the only sharing is of the counter
 itself, by the cores that queue at the same moment.
 
-A charge is an add followed by a check: `Interlocked.Add` returns the new total, and an add that
-took it past the cap is taken back at once with a second add. Two cores near the cap may so see
-a total a moment too high and both look for relief; section 5.3 finds the room there and evicts
-nothing. A compare-exchange loop would avoid that but costs a retry per collision on every
-charge, not only near the cap.
+A charge is a compare-exchange: it reads the total, refuses the bytes when they are more than
+the room left (`limit - total`), and writes the new total only if no other core changed it in
+between, or tries again. Bytes that do not fit are never counted, not even for a moment, so no
+core ever sees the total past the cap and looks for relief that is not needed; and since the
+total never passes the cap, the room is never negative and the check cannot overflow, whatever
+the cap, `long.MaxValue` included. (A first version added and then took a refused charge back
+with a second add; for that moment another core could see the total too high and evict for
+nothing, and a cap near `long.MaxValue` could wrap.) Two cores that charge at once retry, but
+only messages that wait are charged.
 
 ### 5.3 Past the cap: the largest first
 
@@ -168,31 +180,49 @@ is not taken in that hold. The caller, outside the connection's lock, asks the s
 1. Under one lock of the server's (relief is rare, and one relief at a time cannot evict twice
    for one shortfall), it checks the total again: another relief may have made the room already,
    and then nothing is evicted.
-2. Otherwise it walks the connection slots, as the sweep does, without the registry's lock, and
-   finds the open connection that has the most bytes waiting now. The caller's own connection is
-   one of them, with what waits for it, not with the message it wants to add: the message is not
-   queued yet, and a connection with nothing waiting is never the one evicted to make room for
-   others.
-3. That connection is evicted, with DISCONNECT `0x97`, as `MaxOutgoingBytes` evicts. What waits
-   for it leaves the total in that close (section 5.1), so the check of step 1 sees the room at once.
-   The host's `OnClosed` gets `OutgoingLimitPassed`, as for the per-connection limit; the log
-   tells the two apart (section 7).
-4. Back to step 1 until there is room, or until the caller's own connection was the one
-   evicted.
+2. Otherwise it walks the connection slots once, as the sweep does, without the registry's lock,
+   and keeps the open connections that have bytes waiting, with what each has waiting, in two
+   arrays rented from the shared pool; it sorts them by those bytes. The caller's own connection
+   is one of them, with what waits for it, not with the message it wants to add: the message is
+   not queued yet, and a connection with nothing waiting is never the one evicted to make room
+   for others. The walk reads each connection's figures without its lock, so it only nominates.
+3. It takes the candidates largest first. Before each, it checks the total again, and asks the
+   caller's connection, under its lock, whether what it wants to add would still wait: its write
+   may have ended in the meantime, so that the message is now written at once, or the connection
+   may have closed. When there is room, or nothing would wait any more, it stops.
+4. The candidate is evicted, with DISCONNECT `0x97`, as `MaxOutgoingBytes` evicts, if something
+   still waits for it when its lock is held, in the hold that moves it to Closing: since the walk
+   its queue may have been written out, or the walk may have read two of its counts at different
+   moments. When nothing waits, it is left open. What waits for it leaves the total in that close
+   (section 5.1), so the check of step 3 sees the room at once. The host's `OnClosed` gets
+   `OutgoingLimitPassed`, as for the per-connection limit; the log tells the two apart
+   (section 7).
+5. Back to step 3 with the next candidate, until there is room, or the caller no longer needs
+   it, or the caller's own connection was the one evicted.
 
-Then the caller takes the message as it would have: there is room. When its own connection was
-the one evicted, `TrySend` answers `Evicted`, as it does for the per-connection limits, and an
-answer to the client is dropped with its connection, as for the per-connection limits.
+Then the caller decides again, in a new hold of its lock, as if the message had just come: it is
+written at once, or charged, or, should the total be past the cap again by then, the caller asks
+for room again. When its own connection was the one evicted, `TrySend` answers `Evicted`, as it
+does for the per-connection limits, and an answer to the client is dropped with its connection,
+as for the per-connection limits. An answer of the read path (a PUBACK, a PINGRESP) asks the same
+way, and so is asked again before each eviction whether it would still wait.
 
-**It ends.** Each turn evicts one open connection that has bytes waiting, or finds room, so it turns at
-most once per connection. Since the cap is at least `MaxOutgoingBytes` and a message is never
-over that (it would be `TooLarge`), the caller's connection, once it is the largest or the only
-one left, makes room by its own eviction. A walk that finds no connection with bytes waiting (all
-of the total is in charges being made at that moment) evicts the caller's connection.
+**It ends.** Each candidate is either evicted or left open because its queue was written out
+since the walk, which took its bytes out of the total; so one relief evicts each connection at
+most once. Since the cap is at least `MaxOutgoingBytes` and a message is never over that (it
+would be `TooLarge`), the caller's connection, once it is the largest or the only one left,
+makes room by its own eviction. A walk that finds no connection with bytes waiting (all of the
+total is in charges being made at that moment) evicts the caller's connection, if it still needs
+the room. A relief that runs out of candidates without room has the caller decide again and ask
+again; that goes on only for as long as other threads keep emptying the queues the walk chose,
+and filling queues again, in the moment between a walk and its checks.
 
-**What it costs.** Nothing until the cap is reached. Then one walk of the slots per eviction,
-reading two integers per connection: tens of microseconds for ten thousand connections, on the
-thread that sends, which is the price of the eviction itself. The walk runs under the server's
+**What it costs.** Nothing until the cap is reached. Then one walk of the slots per relief,
+reading two integers per connection, and a sort of the connections that have bytes waiting:
+when many small queues have to go to make room for one message, they go in one relief, not one
+walk each. The arrays come from the shared pool and go back to it, the connections' cleared, so
+the relief allocates nothing once the pool holds them. The cost is on the thread that sends,
+which is the price of the evictions themselves; the overload benchmark measures it (section 8). The walk runs under the server's
 relief lock and never under a connection's or the registry's; the eviction takes the evicted
 connection's lock, which is the order every close takes, and calls no host code (`OnClosed` runs
 later, on the thread pool), so no lock is ever taken in the opposite order.
@@ -214,6 +244,11 @@ bytes are added.
    held too much on the way out. The log line has its own event, for the operator.
 5. No new `MqttSendResult`: the message is either taken, after the room was made, or its
    connection was evicted (`Evicted`).
+6. The total counts what waits, not the write each connection has handed to the link
+   (section 5.1).
+7. `MaxConnections` is checked only after the host has accepted the client (section 4): a full
+   server spends an authentication on a client it then refuses, rather than tell clients that
+   have not authenticated which client ids are connected.
 
 ## 7. Logging (amends 6.12)
 
@@ -231,19 +266,28 @@ Unit tests over the in-memory link, with the harness:
 
 - The options: both default to `null`; `MaxConnections` below 1 and `MaxTotalOutgoingBytes`
   below `MaxOutgoingBytes` fail validation.
-- `MaxConnections`: a client past the cap gets CONNACK `0x97` with the reason string and
-  `OnConnectAsync` is not called; a client that takes over its own client id while the server is
-  full is admitted; a place freed by a close is taken by the next client; two clients that both
-  pass the first check with one place left are settled by the admission step (one in, one
-  refused, `OnAdmit` called once); events 23.
+- `MaxConnections`: a client past the cap gets CONNACK `0x97` with the reason string after
+  `OnConnectAsync` accepted it, and `OnAdmit` is not called; on a full server a client the host
+  refuses gets the host's answer whether its client id is connected or not; a client that takes
+  over its own client id while the server is full is admitted; a place freed by a close is taken
+  by the next client; two clients whose hosts accept them with one place left are settled by the
+  admission step (one in, one refused, `OnAdmit` called once); events 23.
+- The counter: a charge that would pass the cap counts nothing, with the cap at `long.MaxValue`
+  and the total near it too; four threads that charge at the cap while a fifth reads the total
+  never let it be seen past the cap.
 - `MaxTotalOutgoingBytes`: the total is the sum of what waits on the connections, through
   queued deliveries, waiting control packets, dropped expired deliveries and closing, leaving out
   the delivery each is writing, and is back to 0 when every connection has closed; a message
   written at once is taken with the total at the cap, and evicts nobody; a message that would
   wait and pass the cap evicts the connection that has the most waiting, not the sender, and is
   taken; a sender that has the most waiting is evicted itself and `TrySend` answers `Evicted`; a
-  connection with nothing waiting is never evicted; an answer that passes the cap makes room the
-  same way; `OnClosed` says `OutgoingLimitPassed`, event 24.
+  connection with nothing waiting is never evicted, also when the walk chose it; one relief
+  evicts many small queues, largest first, to make room for one message; a sender whose write
+  ends while the first candidate is being evicted stops the relief, and its message is written at
+  once; a sender that closes then stops it too, and answers `NotOpen`; an answer that passes the
+  cap makes room the same way; `OnClosed` says `OutgoingLimitPassed`, event 24.
+- The close: a connection that begins to close with its write stuck gives its queue and its
+  waiting control packets back to their pools in that close, not when the write ends.
 - A pool that throws after a charge, the queues' for a message that waits or the control
   buffer's for an answer that waits, ends the connection as before and leaves nothing in the
   total.
@@ -256,4 +300,8 @@ Unit tests over the in-memory link, with the harness:
   string.
 
 Benchmarks: `TrySend` with writes held, before and after the change with no cap set (the cost
-for hosts that set none), and with and without the cap after it (the cost of the counter).
+for hosts that set none), and with and without the cap after it (the cost of the counter). An
+overload case (`TotalLimitOverloadBenchmarks`): 1,024 or 4,096 connections, each with a write
+held and a small message waiting, fill the cap between them, and one message of half the cap
+has to evict half of them; measured with a relief that walks the slots once per eviction and
+with the one walk of section 5.3.

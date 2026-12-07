@@ -292,7 +292,7 @@ value throws `OptionsValidationException`, and the host does not start):
 | `MaxPublishPayloadBytes` | 64 KiB | Largest payload a client may publish. From 1 byte to 16 MiB. |
 | `MaxOutgoingMessages` | 1,000 | Deliveries that may wait for one connection. At least 1. |
 | `MaxOutgoingBytes` | 1 MiB | Hard bound on what one connection holds on the way out: for each message taken and not yet written, the bytes of its topic and of its payload; and the control packets that wait (6.6). At least 64 KiB. |
-| `MaxConnections` | none | The most connections admitted at once; past it a CONNECT is refused with CONNACK `0x97` before the host is asked, unless it takes over a client id. At least 1 ([the limits across connections](2026-12-07-limits-across-connections-design.md), 4). |
+| `MaxConnections` | none | The most connections admitted at once; past it a CONNECT the host has accepted is refused with CONNACK `0x97` before `OnAdmit`, unless it takes over a client id. At least 1 ([the limits across connections](2026-12-07-limits-across-connections-design.md), 4). |
 | `MaxTotalOutgoingBytes` | none | The most bytes waiting to be sent for all open connections together: what `MaxOutgoingBytes` counts for each, less the delivery being written; past it the connections that have the most waiting are evicted with `0x97`, largest first. At least `MaxOutgoingBytes` (the same design, 5). |
 
 The deadlines, the receive maximum (256) and the other bounds of 6.6 are internal constants.
@@ -1028,7 +1028,11 @@ Every close the server starts follows the same steps, and none of them waits on 
    get no packet, only the WebSocket close; a fault of the send path gets no packet, and the
    link is aborted.
 4. **Aborting does not release anything by itself** (6.8). The read loop and the write in
-   progress each end with an error once the link is aborted; each returns its own buffer.
+   progress each end with an error once the link is aborted; each returns its own buffer. What
+   waits behind the write in progress, the deliveries queued and the control packets, was never
+   handed to the link: it is taken away in the hold that enters Closing and given back once the
+   lock is released, so a write that is stuck does not keep it
+   ([the limits across connections](2026-12-07-limits-across-connections-design.md), 5.1).
 5. The connection is Closed when the read loop has ended, no write is in progress and no abort
    of its link is in flight. In this order: it lets go of the link, it is removed from the
    client-id table (by object), it becomes Closed, `OnClosed` is called (if it was admitted),

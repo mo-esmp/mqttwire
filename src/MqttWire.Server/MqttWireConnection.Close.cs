@@ -29,12 +29,31 @@ public sealed partial class MqttWireConnection
     /// It is cut, and left out where the client's Request Problem Information or Maximum Packet Size calls for it.
     /// </param>
     internal void BeginClose(CloseCause cause, MqttReasonCode code, string? reasonString) =>
-        BeginCloseWithStatus(cause, code, reasonString, WebSocketCloseStatus.NormalClosure, payloadLength: 0);
+        _ = BeginCloseWithStatus(cause, code, reasonString, WebSocketCloseStatus.NormalClosure, payloadLength: 0,
+            onlyWithQueuedBytes: false);
+
+    /// <summary>
+    /// Evicts this connection to make room in the server's <see cref="MqttWireServer.OutgoingBudget"/> (the design of
+    /// the limits across connections, 5.3), with DISCONNECT 0x97, but only if something still waits for it when its
+    /// lock is held: the server's relief chose it from figures read without the lock, and since then its queue may
+    /// have been written out, or the figures may have mixed the counts of two moments. A connection with nothing
+    /// waiting would free no room, and is never evicted for the total.
+    /// </summary>
+    /// <returns>
+    /// <see langword="true"/> when this call began the close; <see langword="false"/> when nothing waited, or the
+    /// connection was closing already, and nothing changed.
+    /// </returns>
+    internal bool TryEvictForServerTotal() =>
+        BeginCloseWithStatus(CloseCause.ServerOutgoingLimitPassed, MqttReasonCode.QuotaExceeded, reasonString: null,
+            WebSocketCloseStatus.NormalClosure, payloadLength: 0, onlyWithQueuedBytes: true);
 
     /// <summary>
     /// Begins the close (design 6.6, "Closing, bounded"). In one hold of the send path's lock it moves the connection
     /// to Closing, once, records the reason, and looks at the send path; from that hold on nothing is added to what
-    /// waits. When a write is in progress, which includes the send path reserved for a CONNACK during and after the
+    /// waits. In the same hold it detaches what waits behind the write, the queue of deliveries and the waiting
+    /// control packets, and leaves counted only the write in progress (<see cref="DetachWaiting"/>); they go back to
+    /// their pools once the lock is released (<see cref="ReleaseDetached"/>), not when that write ends, so a write
+    /// that never ends holds no more than its own buffer. When a write is in progress, which includes the send path reserved for a CONNACK during and after the
     /// admission step, the link is aborted now and nothing else is done: a socket that is not taking data is never
     /// asked to carry its own notice, and no packet precedes a CONNACK. The abort is registered in the same hold
     /// (<see cref="BeginAbort"/>), so the run cannot end before it has been issued. When no write is in progress, this
@@ -67,19 +86,31 @@ public sealed partial class MqttWireConnection
     /// The length of the payload of the message that was too large to send, for the log of
     /// <see cref="CloseCause.MessageTooLargeToSend"/>; 0 for any other end.
     /// </param>
-    private void BeginCloseWithStatus(CloseCause cause, MqttReasonCode code, string? reasonString,
-        WebSocketCloseStatus status, int payloadLength)
+    /// <param name="onlyWithQueuedBytes">
+    /// Whether to close only if something waits to be sent, besides the delivery being written, in the hold that
+    /// would make the move (<see cref="TryEvictForServerTotal"/>).
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when this call made the move to Closing; <see langword="false"/> when the connection was
+    /// Closing already, or nothing waited and <paramref name="onlyWithQueuedBytes"/> asked for something, and nothing
+    /// changed.
+    /// </returns>
+    private bool BeginCloseWithStatus(CloseCause cause, MqttReasonCode code, string? reasonString,
+        WebSocketCloseStatus status, int payloadLength, bool onlyWithQueuedBytes)
     {
         ConnectionState left;
         bool writing;
         IMqttLink? aborted = null;
+        WaitingDeliveries? waiting;
+        ControlBuffer control;
         lock (_sendLock)
         {
-            if (!TryEnterClosing(cause, out left))
+            if ((onlyWithQueuedBytes && _outgoingBytes - _writingBytes <= 0) || !TryEnterClosing(cause, out left))
             {
-                return;
+                return false;
             }
 
+            DetachWaiting(out waiting, out control);
             writing = _writing;
             if (writing)
             {
@@ -88,20 +119,49 @@ public sealed partial class MqttWireConnection
             }
             else
             {
-                // This close takes the send path, in the hold that found it free, and keeps it until its WebSocket
-                // close has been handed to the link.
+                // This close takes the send path, in the hold that found it free, until its close is with the link.
                 _writing = true;
                 _closeStatus = (ushort)status;
             }
         }
 
         LogEnd(cause, code, payloadLength, method: null, exception: null);
+        ReleaseDetached(waiting, control);
         if (writing)
         {
             FinishAbort(aborted);
-            return;
+            return true;
         }
 
+        SendClosingPacket(left, cause, code, reasonString, status);
+        return true;
+    }
+
+    /// <summary>
+    /// Hands the packet that carries a close's reason code to the link, when there is one, then the WebSocket close,
+    /// both through the send path, which the close took; called by <see cref="BeginCloseWithStatus"/> once the lock
+    /// is released. A fault while the packet is encoded (the pool throws) aborts the link instead, logged with event
+    /// 20; nothing is thrown.
+    /// </summary>
+    /// <param name="left">
+    /// The state the connection left for Closing.
+    /// </param>
+    /// <param name="cause">
+    /// Why the connection ends.
+    /// </param>
+    /// <param name="code">
+    /// The reason code the end carries.
+    /// </param>
+    /// <param name="reasonString">
+    /// The reason string, or <see langword="null"/>.
+    /// </param>
+    /// <param name="status">
+    /// The WebSocket status of the close; with <see cref="WebSocketCloseStatus.ProtocolError"/> no MQTT packet is
+    /// written.
+    /// </param>
+    private void SendClosingPacket(ConnectionState left, CloseCause cause, MqttReasonCode code, string? reasonString,
+        WebSocketCloseStatus status)
+    {
         byte[]? buffer = null;
         int length;
         try
@@ -127,6 +187,59 @@ public sealed partial class MqttWireConnection
         else
         {
             ContinueSending(returned: buffer, failed: false, InlineWrites);
+        }
+    }
+
+    /// <summary>
+    /// Takes away what waits to be sent, the deliveries queued and the control packets behind the write in progress,
+    /// in the hold of the send path's lock that moved the connection to Closing, so that a close does not keep them
+    /// for as long as a write that is stuck: they left the server's <see cref="MqttWireServer.OutgoingBudget"/> in that
+    /// hold, and now leave the connection too. What remains counted is the delivery being written, whose payload its
+    /// write may still read, and whose buffer that write returns when it ends. The caller gives back what this took
+    /// once the lock is released (<see cref="ReleaseDetached"/>).
+    /// </summary>
+    /// <param name="waiting">
+    /// The queue of waiting deliveries, or <see langword="null"/>.
+    /// </param>
+    /// <param name="control">
+    /// The control packets that waited, whose array was never handed to the link.
+    /// </param>
+    private void DetachWaiting(out WaitingDeliveries? waiting, out ControlBuffer control)
+    {
+        Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
+        waiting = _waiting;
+        _waiting = null;
+        control = _control;
+        _control = default;
+        _outgoingBytes = _writingBytes;
+    }
+
+    /// <summary>
+    /// Gives back what <see cref="DetachWaiting"/> took away, once the lock is released: the queue to the server's
+    /// pool, whose policy clears it so that no payload or topic reference outlives the connection's use of it, and the
+    /// control packets' array to the buffer pool. A pool that throws is a fault inside MqttWire: it is logged with
+    /// event 20, and nothing is thrown, the connection being Closing already.
+    /// </summary>
+    /// <param name="waiting">
+    /// The queue of waiting deliveries, or <see langword="null"/>.
+    /// </param>
+    /// <param name="control">
+    /// The control packets that waited.
+    /// </param>
+    private void ReleaseDetached(WaitingDeliveries? waiting, ControlBuffer control)
+    {
+        try
+        {
+            if (waiting is not null)
+            {
+                _server.Pools.Waiting.Return(waiting);
+            }
+
+            control.Release(_server.Pool);
+        }
+        catch (Exception exception)
+        {
+            EndFaulted(exception);
         }
     }
 
@@ -257,7 +370,8 @@ public sealed partial class MqttWireConnection
     /// The reason code of the refusal, for the log only: no packet carries it.
     /// </param>
     private void RefuseFirstPacket(CloseCause cause, MqttReasonCode code) =>
-        BeginCloseWithStatus(cause, code, reasonString: null, WebSocketCloseStatus.ProtocolError, payloadLength: 0);
+        _ = BeginCloseWithStatus(cause, code, reasonString: null, WebSocketCloseStatus.ProtocolError, payloadLength: 0,
+            onlyWithQueuedBytes: false);
 
     /// <summary>
     /// Acts on the deadlines that have passed; called by the sweep, from the timer's thread. An Accepted
@@ -484,6 +598,8 @@ public sealed partial class MqttWireConnection
     private void AbortStalledWrite(long started)
     {
         IMqttLink? aborted;
+        WaitingDeliveries? waiting;
+        ControlBuffer control;
         lock (_sendLock)
         {
             // The stamp is set only while a piece is with the link, so the send path is taken: by that write.
@@ -493,10 +609,12 @@ public sealed partial class MqttWireConnection
                 return;
             }
 
+            DetachWaiting(out waiting, out control);
             aborted = BeginAbort();
         }
 
         LogEnd(CloseCause.WriteTimedOut, MqttReasonCode.Success, payloadLength: 0, method: null, exception: null);
+        ReleaseDetached(waiting, control);
         FinishAbort(aborted);
     }
 

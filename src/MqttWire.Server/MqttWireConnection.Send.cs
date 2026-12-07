@@ -134,7 +134,7 @@ public sealed partial class MqttWireConnection
 
             // Outside the lock: the relief takes the lock of the connection it evicts, which may be this one. When it
             // evicted this one, the message was not taken and the close has begun, as for this connection's own limits.
-            if (!_server.TryMakeRoom(this, GetCharge(delivery)))
+            if (!_server.TryMakeRoom(this, GetCharge(delivery), delivery.QoS))
             {
                 return MqttSendResult.Evicted;
             }
@@ -144,9 +144,8 @@ public sealed partial class MqttWireConnection
         {
             // Outside the lock: a close writes or aborts, and a write may take as long as the link does.
             case MqttSendResult.TooLarge:
-                BeginCloseWithStatus(CloseCause.MessageTooLargeToSend, MqttReasonCode.PacketTooLarge,
-                    reasonString: null,
-                    WebSocketCloseStatus.NormalClosure, payloadLength);
+                _ = BeginCloseWithStatus(CloseCause.MessageTooLargeToSend, MqttReasonCode.PacketTooLarge,
+                    reasonString: null, WebSocketCloseStatus.NormalClosure, payloadLength, onlyWithQueuedBytes: false);
                 break;
             case MqttSendResult.Evicted:
                 BeginClose(CloseCause.OutgoingLimitPassed, MqttReasonCode.QuotaExceeded, reasonString: null);
@@ -619,7 +618,7 @@ public sealed partial class MqttWireConnection
             {
                 write = TryTakeOrAddAnswer(buffer, size, isPingResp, answer.EndsIncomingPublish, out evict, out full);
             }
-            while (full && _server.TryMakeRoom(this, size));
+            while (full && _server.TryMakeRoom(this, size, deliveryQoS: null));
         }
         catch (Exception exception)
         {

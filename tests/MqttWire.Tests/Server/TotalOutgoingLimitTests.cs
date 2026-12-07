@@ -274,6 +274,142 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
+    /// Proves that one relief evicts many small queues, largest first, until the message fits: twelve connections
+    /// with about 5 KB waiting each, of which the five largest have to go for 30 KB more, and no other.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_ManySmallQueuesToEvict_EvictsThemLargestFirstInOneRelief()
+    {
+        // Arrange
+        const int Queues = 12;
+        ServerHarness harness = CreateAtTheLimit();
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection[] queues = new TestConnection[Queues];
+        for (int i = 0; i < Queues; i++)
+        {
+            queues[i] = harness.Connect($"q{i:D2}");
+            Plug(queues[i]);
+            Send(queues[i], 5_000 + (10 * i)).ShouldBe(MqttSendResult.Taken);
+        }
+
+        TestConnection sender = harness.Connect("snd");
+        Plug(sender);
+        long before = budget.Total;
+
+        // Act
+        // 60,696 bytes wait; 30,003 more fit once 25,163 have gone: the five largest free 25,465, the four 20,392.
+        MqttSendResult result = Send(sender, 30_000);
+        long after = budget.Total;
+        string[] evicted = [.. harness.Log.EntriesNow().Where(static entry => entry.Id.Id == ServerOutgoingLimitPassedEvent)
+            .Select(static entry => entry.Message[(entry.Message.IndexOf("client ", StringComparison.Ordinal) + 7)..]
+                [..3])];
+        foreach (TestConnection connection in queues[7..])
+        {
+            connection.CompleteHeldWrites(new IOException("The socket was aborted."));
+        }
+
+        await Task.WhenAll(queues[7..].Select(static connection => connection.Run)).Within("The evicted runs");
+
+        // Assert
+        before.ShouldBe(60_696);
+        result.ShouldBe(MqttSendResult.Taken);
+        evicted.ShouldBe(["q11", "q10", "q09", "q08", "q07"]);
+        after.ShouldBe(before - 25_465 + 30_003);
+        foreach (TestConnection kept in queues[..7])
+        {
+            kept.Connection.ShouldNotBeNull().StateNow.ShouldBe(ConnectionState.Active);
+        }
+    }
+
+    /// <summary>
+    /// Proves that the relief asks the sender again before each eviction whether its message would still wait: a
+    /// sender whose write ends while the first connection is being evicted stops the relief, the next largest is left
+    /// open though the total is still short, and the message is written at once, uncounted.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_SendersWriteEndsDuringTheRelief_StopsEvicting()
+    {
+        // Arrange
+        ServerHarness harness = CreateAtTheLimit();
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection largest = harness.Connect("c1");
+        TestConnection next = harness.Connect("c2");
+        TestConnection sender = harness.Connect("c3");
+        Plug(largest);
+        Plug(next);
+        Plug(sender);
+        Send(largest, 40_000).ShouldBe(MqttSendResult.Taken);
+        Send(next, 20_000).ShouldBe(MqttSendResult.Taken);
+        largest.Link.Aborting = () =>
+        {
+            largest.Link.Aborting = null;
+            sender.CompleteHeldWrites();
+        };
+
+        // Act
+        // Evicting c1 alone leaves 20,003 + 55,003 past the limit: without the second question c2 would go too.
+        MqttSendResult result = Send(sender, 55_000);
+        long after = budget.Total;
+        largest.CompleteHeldWrites(new IOException("The socket was aborted."));
+        await largest.RunEnded();
+        await sender.WhenSendPathIdleAsync().Within("The sender's writes");
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        after.ShouldBe(20_000 + TopicBytes);
+        sender.TakeWritten().ShouldBe([.. PlugDelivery, .. ServerPackets.Delivery(new byte[55_000])]);
+        next.Link.IsAborted.ShouldBeFalse();
+        next.Connection.ShouldNotBeNull().StateNow.ShouldBe(ConnectionState.Active);
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed"]);
+    }
+
+    /// <summary>
+    /// Proves that a sender that closes while the relief evicts for it stops the relief: no other connection is
+    /// evicted, and <c>TrySend</c> answers <see cref="MqttSendResult.NotOpen"/>.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_SenderClosedDuringTheRelief_StopsEvictingAndAnswersNotOpen()
+    {
+        // Arrange
+        ServerHarness harness = CreateAtTheLimit();
+        TestConnection largest = harness.Connect("c1");
+        TestConnection next = harness.Connect("c2");
+        TestConnection sender = harness.Connect("c3");
+        Plug(largest);
+        Plug(next);
+        Plug(sender);
+        Send(largest, 40_000).ShouldBe(MqttSendResult.Taken);
+        Send(next, 20_000).ShouldBe(MqttSendResult.Taken);
+        largest.Link.Aborting = () =>
+        {
+            largest.Link.Aborting = null;
+            sender.Connection.ShouldNotBeNull().Close(MqttReasonCode.AdministrativeAction);
+        };
+
+        // Act
+        MqttSendResult result = Send(sender, 55_000);
+        largest.CompleteHeldWrites(new IOException("The socket was aborted."));
+        sender.CompleteHeldWrites(new IOException("The socket was aborted."));
+        await Task.WhenAll(largest.Run, sender.Run).Within("The closed connections' runs");
+
+        // Assert
+        result.ShouldBe(MqttSendResult.NotOpen);
+        next.Link.IsAborted.ShouldBeFalse();
+        next.Connection.ShouldNotBeNull().StateNow.ShouldBe(ConnectionState.Active);
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed", "OnClosed c3 ClosedByHost"],
+            ignoreOrder: true);
+    }
+
+    /// <summary>
     /// Proves that an answer of the read path that has to wait, and would take the server's total past its limit,
     /// makes room the same way: the connection that has the most waiting is evicted, and the answer waits, counted.
     /// </summary>
@@ -310,6 +446,61 @@ public sealed class TotalOutgoingLimitTests
         waitingAnswers.ShouldBe(1);
         after.ShouldBe(queued);
         after.ShouldBe(before - (60_000 + TopicBytes) + answer);
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed"]);
+    }
+
+    /// <summary>
+    /// Proves that the eviction for the server's total looks again under the connection's lock and leaves open a
+    /// connection with nothing waiting, its write in progress apart: such a connection would free no room.
+    /// </summary>
+    [Fact]
+    public void TryEvictForServerTotal_NothingWaits_LeavesTheConnectionOpen()
+    {
+        // Arrange
+        ServerHarness harness = CreateAtTheLimit();
+        TestConnection connection = harness.Connect("c1");
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        Plug(connection);
+
+        // Act
+        bool evicted = server.TryEvictForServerTotal();
+
+        // Assert
+        evicted.ShouldBeFalse();
+        server.StateNow.ShouldBe(ConnectionState.Active);
+        connection.Link.IsAborted.ShouldBeFalse();
+        harness.ClosedCalls().ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// Proves that the eviction for the server's total evicts a connection with something waiting, and that a second
+    /// call, finding it closing, changes nothing.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TryEvictForServerTotal_SomethingWaits_EvictsTheConnection()
+    {
+        // Arrange
+        ServerHarness harness = CreateAtTheLimit();
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect("c1");
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        Plug(connection);
+        Send(connection, 1_000).ShouldBe(MqttSendResult.Taken);
+
+        // Act
+        bool evicted = server.TryEvictForServerTotal();
+        bool again = server.TryEvictForServerTotal();
+        long afterEviction = budget.Total;
+        connection.CompleteHeldWrites(new IOException("The socket was aborted."));
+        await connection.RunEnded();
+
+        // Assert
+        evicted.ShouldBeTrue();
+        again.ShouldBeFalse();
+        afterEviction.ShouldBe(0);
         harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed"]);
     }
 

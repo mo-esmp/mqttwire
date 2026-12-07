@@ -4,7 +4,9 @@ Issue #40 adds two server-wide limits, `MaxConnections` and `MaxTotalOutgoingByt
 default ([the design](../specs/2026-12-07-limits-across-connections-design.md)). The design asks
 that they cost nothing when off and that the shared counter of `MaxTotalOutgoingBytes` add no
 contention to the hot path. This report measures both: the send path before and after the change
-with no limit set, and the send path with and without `MaxTotalOutgoingBytes` after it.
+with no limit set, and the send path with and without `MaxTotalOutgoingBytes` after it. Section 6
+measures what the review of the pull request changed: the relief past the cap under overload,
+and the charge made as one compare-exchange.
 `MaxConnections` is checked once per CONNECT, under a lock the admission already takes, and is
 not measured here.
 
@@ -30,6 +32,11 @@ not measured here.
   message with no limit set; and both counted the write in progress in the total, so that every message,
   even one written at once, made two atomic adds on the one shared counter: four threads that
   sent at once took 4.3 to 4.6 times as long for each message with the limit set.
+- **Under overload the relief takes one walk, not one per eviction** (section 6). One message
+  that has to evict half of 1,024 small queues took 0.19 to 0.25 ms against 4.2 to 4.4 ms with a
+  walk per eviction; half of 4,096, 0.51 to 0.86 ms against 21.5 to 33.1 ms.
+- **Charging with one compare-exchange costs what the atomic add did:** `Held_TrySend` with the
+  limit was within 0.4 ns of the version it replaced on both runtimes.
 
 ## 2. What was measured
 
@@ -46,6 +53,7 @@ inside it; "after" from the branch's own worktree, also outside the repository.
 |---|---|---|
 | The send path with no limit, before and after | `HeldWriteBenchmarks`, with `--both-runtimes` | Two pairs on 2026-12-07 with two filters and in both orders: all six benchmarks, before then after, from 21:42 to 21:51; `Pooled_TrySend` and `Burst_TrySend` only, after then before, from 21:51 to 21:55. Two more pairs, after then before, of the benchmarks that differed, with two more filters: from 21:57 to 22:02, and from 22:03 to 22:09 with the methods that undo a charge marked `NoInlining` in the "after" build, which was then reverted |
 | The cost of `MaxTotalOutgoingBytes` | `TotalLimitBenchmarks` (new), with and without the limit | One run of the branch on 2026-12-07, from 21:36 to 21:42 |
+| The relief and the charge after the review (section 6) | `TotalLimitOverloadBenchmarks` (new) and `TotalLimitBenchmarks`, filter `*TotalLimit*` | Two pairs on 2026-12-07, before then after each time: from 22:40 to 23:02, and from 23:02 to 23:13 |
 | The versions that were changed (section 5) | The same two classes | One pair of `Pooled_TrySend` and `Burst_TrySend` for the first version, from about 21:00 to 21:03; for the second, two pairs with the two filters of the first two rows, before then after each time, and one run of `TotalLimitBenchmarks`, from 21:12 to 21:30 |
 
 No build or test ran on the machine during any of these runs; documentation was edited.
@@ -58,6 +66,7 @@ dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-r
 dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*HeldWriteBenchmarks.*WithProperties" "*HeldWriteBenchmarks.Burst_TrySend"
 dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*HeldWriteBenchmarks.Pooled_TrySend*" "*HeldWriteBenchmarks.Burst_TrySend_WithLifetime"
 dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*TotalLimitBenchmarks*"
+dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*TotalLimit*"
 ```
 
 **`HeldWriteBenchmarks`** sends batches of QoS 0 messages to one connection of a started server
@@ -182,3 +191,70 @@ One thread paid about 1 ns per message; four threads at once paid 4.3 to 4.6 tim
 message, the four cores taking turns at the counter's cache line. The version measured in
 sections 3 and 4 counts only what waits (the design, 5.1), which is what the issue asks for, the
 bytes queued: a client that keeps up never touches the counter.
+
+## 6. After the review: the relief under overload, and the charge
+
+The review of the pull request found that the relief walked every slot of the registry once for
+each connection it evicted, so that a message that had to evict many small queues walked the
+slots thousands of times while holding the relief's lock; and that a charge that did not fit was
+counted for a moment before it was taken back. The relief now walks the slots once, sorts the
+connections that have bytes waiting, and evicts them largest first (the design, 5.3); the charge
+is one compare-exchange that never counts bytes that do not fit (5.2).
+
+**The commits.** "Before" is b983b76, the branch as first measured, with
+`TotalLimitOverloadBenchmarks` copied into its worktree; "after" is the commit that adds this
+section, measured from the working tree that became it. Both built with .NET SDK 11.0.100, each
+from inside its own worktree outside the repository, on the machine of section 2.
+
+**`TotalLimitOverloadBenchmarks`** starts a server whose limit for one connection and for all is
+64 KiB, connects `Queues` connections, holds a write on each, and queues one small message
+behind it, sized so that the queues fill the limit exactly (64 bytes for 1,024 queues, 16 for
+4,096). A further connection, its write also held, is sent one message of 32 KiB, which has to
+evict half the queues to fit. Each invocation is that one message, on a server made afresh in
+`[IterationSetup]`, since evictions cannot be undone: one invocation per iteration, which
+BenchmarkDotNet warns is short.
+
+Mean time of the one message, with the median in brackets where the run reported it:
+
+| Queues | Runtime | Pair 1 before | Pair 1 after | Pair 2 before | Pair 2 after |
+|---|---|---|---|---|---|
+| 1,024 | .NET 10 | 4.210 ms (4.187) | 0.249 ms (0.246) | 4.210 ms | 0.190 ms |
+| 1,024 | .NET 11 | 4.349 ms (4.339) | 0.242 ms (0.249) | 4.418 ms | 0.192 ms |
+| 4,096 | .NET 10 | 21.847 ms (21.449) | 0.641 ms (0.537) | 21.525 ms | 0.657 ms |
+| 4,096 | .NET 11 | 32.679 ms (32.559) | 0.510 ms (0.459) | 33.131 ms | 0.862 ms |
+
+A walk per eviction grows with the evictions times the slots: four times the queues took five to
+eight times as long. One walk grows with the evictions and a sort: 2.6 to 4.5 times as long.
+The figures after have a larger spread (a standard deviation of 0.13 to 0.37 ms at 4,096), from
+an invocation of well under a millisecond on a server just filled. The allocation BenchmarkDotNet
+reports for these runs (397 KB and 1,249 KB before, 82 to 318 KB after) is counted for the whole
+process, and so takes in the work the aborts start on the thread pool, as far as it runs before
+the invocation ends: the longer invocation before sees more of it. It varies between two runs of
+the same build, and is not a measure of the relief, which rents its two arrays from the shared
+pool and returns them.
+
+**`TotalLimitBenchmarks`**, the same runs, mean time per message in nanoseconds:
+
+| Benchmark | Runtime | Limit | Pair 1 before | Pair 1 after | Pair 2 before | Pair 2 after |
+|---|---|---|---|---|---|---|
+| `Held_TrySend` | .NET 10 | no | 47.01 | 43.92 | 44.10 | 43.92 |
+| `Held_TrySend` | .NET 10 | yes | 49.15 | 44.91 | 44.55 | 44.67 |
+| `Held_TrySend` | .NET 11 | no | 61.96 | 43.34 | 43.29 | 43.29 |
+| `Held_TrySend` | .NET 11 | yes | 44.18 | 44.16 | 44.08 | 44.40 |
+| `FanOut_TrySend` | .NET 10 | no | 38.22 | 37.38 | 37.15 | 37.41 |
+| `FanOut_TrySend` | .NET 10 | yes | 47.96 | 37.37 | 37.35 | 37.43 |
+| `FanOut_TrySend` | .NET 11 | no | 43.20 | 38.38 | 38.35 | 38.30 |
+| `FanOut_TrySend` | .NET 11 | yes | 38.15 | 38.36 | 38.24 | 38.29 |
+| `ContendedFanOut_TrySend` | .NET 10 | no | 28.68 | 20.71 | 15.08 | 13.46 |
+| `ContendedFanOut_TrySend` | .NET 10 | yes | 20.95 | 13.52 | 13.22 | 14.57 |
+| `ContendedFanOut_TrySend` | .NET 11 | no | 34.92 | 15.22 | 13.56 | 12.29 |
+| `ContendedFanOut_TrySend` | .NET 11 | yes | 17.71 | 16.03 | 13.28 | 15.54 |
+
+The first "before" run, the first of the session, was unsteady: standard deviations of 3.6 to
+17.0 ns on figures that are otherwise steady to 0.1 ns. Leaving it out, a message that waits
+with the limit set (`Held_TrySend`, the only shape that charges) measured 44.67 and 44.91 ns
+after against 44.55 before on .NET 10, and 44.16 and 44.40 against 44.08 on .NET 11: the
+compare-exchange costs what the add did when no other core charges at once. A message written
+at once is not charged, before or after, and `FanOut_TrySend` is level. The contended shape
+moved by up to 7 ns between two runs of the same build with no limit (13.46 to 20.71 on
+.NET 10), so its differences here are not the change's: it charges nothing either way.

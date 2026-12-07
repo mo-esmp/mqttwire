@@ -271,11 +271,38 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// Gets the bytes that wait now, the part of <see cref="_outgoingBytes"/> that the server's
     /// <see cref="MqttWireServer.OutgoingBudget"/> counts: all but the delivery being written. Read without the send
-    /// path's lock, so a moment late, or off by what another thread is changing, which may make it 0 or less for a
-    /// moment. For the server's relief, which looks for the connection that has the most waiting
-    /// (<see cref="MqttWireServer.TryMakeRoom"/>).
+    /// path's lock, from two fields that another thread may be changing, so it is a hint: a moment late, or mixing two
+    /// moments, which may count the delivery being written or make it 0 or less. For the server's relief, which looks
+    /// for the connection that has the most waiting (<see cref="MqttWireServer.TryMakeRoom"/>) and checks again under
+    /// the lock before it evicts (<see cref="TryEvictForServerTotal"/>).
     /// </summary>
     internal int QueuedBytesNow => Volatile.Read(ref _outgoingBytes) - Volatile.Read(ref _writingBytes);
+
+    /// <summary>
+    /// Tells whether a message or an answer that the server's total had no room for would still have to wait, so
+    /// that the server's relief still has to make room for it (<see cref="MqttWireServer.TryMakeRoom"/>): the
+    /// connection is open and its send path is taken, or, for a delivery, deliveries wait already or the window is
+    /// full. Takes the send path's lock; called outside it, by the relief, before each eviction.
+    /// </summary>
+    /// <param name="deliveryQoS">
+    /// The QoS of the delivery, or <see langword="null"/> for an answer of the read path.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when it would still wait; <see langword="false"/> when it could be written at once now,
+    /// without room, or when the connection is no longer open and it would not be taken at all.
+    /// </returns>
+    internal bool StillNeedsRoom(MqttQoS? deliveryQoS)
+    {
+        lock (_sendLock)
+        {
+            if (_state != ConnectionState.Active)
+            {
+                return false;
+            }
+
+            return deliveryQoS is not { } qos ? _writing : _writing || _waiting is not null || !HasWindowRoom(qos);
+        }
+    }
 
     /// <summary>
     /// Gets a value indicating whether the token of the host's <see cref="IMqttWireHandler.OnConnectAsync"/> was

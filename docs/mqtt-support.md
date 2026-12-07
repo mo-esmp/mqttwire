@@ -325,7 +325,8 @@ A client that falls further behind than the two outgoing limits allow is disconn
 
 A client that connects while the server holds `MaxConnections` connections is refused with
 CONNACK `0x97` (quota exceeded) and the reason string "The server has reached its connection
-limit.", before the host is asked; a client whose client id belongs to one of those connections
+limit.", after the host has accepted it and before `OnAdmit`, so that the refusal tells an
+unauthenticated client nothing about which client ids are connected; a client whose client id belongs to one of those connections
 takes its place and is never refused for the limit. When a message, or an acknowledgement, that
 has to wait would take the bytes waiting for all clients past `MaxTotalOutgoingBytes`, the
 connection that has the most waiting is disconnected with DISCONNECT `0x97`, and the next, until

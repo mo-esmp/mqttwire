@@ -44,9 +44,10 @@ public sealed class MqttWireServerOptions
     /// <summary>
     /// Gets or sets the most connections the server admits at once, as <see cref="MqttWireServer.ConnectionCount"/>
     /// counts them. At least 1; the default, <see langword="null"/>, is no limit. A client that connects while the
-    /// server is full is refused with CONNACK 0x97 (quota exceeded) before
-    /// <see cref="IMqttWireHandler.OnConnectAsync"/> or <see cref="IMqttWireHandler.OnAdmit"/> is called, and gets no
-    /// <see cref="IMqttWireHandler.OnClosed"/>. A client whose client identifier belongs to a connection the server
+    /// server is full is refused with CONNACK 0x97 (quota exceeded) after <see cref="IMqttWireHandler.OnConnectAsync"/>
+    /// has accepted it and before <see cref="IMqttWireHandler.OnAdmit"/> is called, and gets no
+    /// <see cref="IMqttWireHandler.OnClosed"/>. The limit is checked only then, so that the refusal tells an
+    /// unauthenticated client nothing about which client identifiers are connected. A client whose client identifier belongs to a connection the server
     /// holds is never refused for it: it takes that connection's place, so the count does not grow. Connections that
     /// have not been admitted yet are not counted; their number is Kestrel's to bound.
     /// </summary>

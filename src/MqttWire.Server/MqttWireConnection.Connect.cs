@@ -324,9 +324,10 @@ public sealed partial class MqttWireConnection
     /// abort each begin the close here: CONNACK with the host's code, <c>0x83</c>, <c>0x88</c>, <c>0x8B</c>, and
     /// nothing, respectively. When the server is stopping already (the stop's walk, which ends this connection, has
     /// begun but has not reached it yet), the host is not asked: CONNACK <c>0x8B</c>, or the walk's abort, whichever
-    /// comes first. When the server holds <see cref="MqttWireServerOptions.MaxConnections"/> connections and none has
-    /// this client id, the host is not asked either: CONNACK <c>0x97</c> (<see cref="RefuseIfFull"/>). A host task
-    /// abandoned to the token is observed later and its outcome logged and discarded.
+    /// comes first. <see cref="MqttWireServerOptions.MaxConnections"/> is not looked at here but in the admission
+    /// step, after the host has accepted: a refusal that depended on the client id before authentication would tell
+    /// an unauthenticated client whether that client id is connected. A host task abandoned to the token is observed
+    /// later and its outcome logged and discarded.
     /// </summary>
     /// <param name="request">
     /// The request for the host.
@@ -337,7 +338,7 @@ public sealed partial class MqttWireConnection
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<MqttConnectResult?> AuthenticateAsync(MqttConnectRequest request)
     {
-        if (RefuseIfStopping() || RefuseIfFull())
+        if (RefuseIfStopping())
         {
             return null;
         }
@@ -608,26 +609,6 @@ public sealed partial class MqttWireConnection
         return true;
     }
 
-    /// <summary>
-    /// Begins the close with CONNACK 0x97 when the server holds <see cref="MqttWireServerOptions.MaxConnections"/>
-    /// connections and none of them has this client id (the design of the limits across connections, section 4), so
-    /// that a client the server cannot admit costs its host no authentication. A place may be taken between this and
-    /// the admission step, which checks again, exactly.
-    /// </summary>
-    /// <returns>
-    /// <see langword="true"/> when the server is full and the close has begun; <see langword="false"/> when the
-    /// client may go on, and nothing changed.
-    /// </returns>
-    private bool RefuseIfFull()
-    {
-        if (_server.HasPlaceFor(ClientId))
-        {
-            return false;
-        }
-
-        BeginClose(CloseCause.ConnectionLimitReached, MqttReasonCode.QuotaExceeded, ConnectionLimitReason);
-        return true;
-    }
 
     /// <summary>
     /// Takes the cancellation source of the Authenticating state out of its field and disposes it, unless the sweep

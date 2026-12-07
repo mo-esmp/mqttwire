@@ -6,8 +6,9 @@ namespace MqttWire.Tests.Server;
 
 /// <summary>
 /// Tests of <see cref="MqttWireServerOptions.MaxConnections"/> (the design of the limits across connections, section
-/// 4): a client past the limit is refused with CONNACK 0x97 before its host is asked, a takeover is never refused for
-/// it, and the admission step settles two clients that both found a place.
+/// 4): a client past the limit is refused with CONNACK 0x97 in the admission step, after its host has accepted it, so
+/// that an unauthenticated client learns nothing of which client ids are connected; a takeover is never refused for
+/// it, and the admission step settles two clients whose hosts both accepted them for the last place.
 /// </summary>
 public sealed class ConnectionLimitTests
 {
@@ -18,14 +19,14 @@ public sealed class ConnectionLimitTests
 
     /// <summary>
     /// Proves that a client that connects while the server holds its limit of connections is refused with CONNACK 0x97
-    /// and the limit's reason string, without <c>OnConnectAsync</c> or <c>OnAdmit</c> being called, gets no
-    /// <c>OnClosed</c>, and is logged with event 23; the connection already admitted is untouched.
+    /// and the limit's reason string after <c>OnConnectAsync</c> has accepted it, without <c>OnAdmit</c> being called,
+    /// gets no <c>OnClosed</c>, and is logged with event 23; the connection already admitted is untouched.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
     /// </returns>
     [Fact]
-    public async Task Connect_ServerFull_RefusesWith0x97BeforeTheHostIsAsked()
+    public async Task Connect_ServerFull_RefusesWith0x97InTheAdmissionStep()
     {
         // Arrange
         ServerHarness harness = ServerHarness.Create(static options => options.MaxConnections = 1);
@@ -40,13 +41,46 @@ public sealed class ConnectionLimitTests
         second.TakeWritten().ShouldBe(
             ServerPackets.ConnAckRefused(MqttReasonCode.QuotaExceeded, MqttWireConnection.ConnectionLimitReason));
         second.Link.ClosedWith.ShouldBe(WebSocketCloseStatus.NormalClosure);
-        harness.Handler.Calls.ShouldBe(["OnConnectAsync c1", "OnAdmit c1 replaces=-"]);
+        harness.Handler.Calls.ShouldBe(["OnConnectAsync c1", "OnAdmit c1 replaces=-", "OnConnectAsync c2"]);
         harness.Log.EntriesNow().Where(static entry => entry.Id.Id == ConnectionLimitReachedEvent)
             .ShouldHaveSingleItem().Message.ShouldContain("c2");
         first.Connection.ShouldNotBeNull().StateNow.ShouldBe(ConnectionState.Active);
         first.TakeWritten().ShouldBeEmpty();
         harness.Server.ConnectionCount.ShouldBe(1);
         harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that on a full server a client the host refuses gets the host's answer whether or not its client id is
+    /// connected: an unauthenticated client cannot learn from the connection limit which client ids are in use.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Connect_ServerFullHostRefuses_AnswersTheSameForAConnectedAndAnUnusedClientId()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.MaxConnections = 1);
+        TestConnection first = harness.Connect("c1");
+        harness.Handler.Connect = static (_, _) =>
+            ValueTask.FromResult(MqttConnectResult.Refuse(MqttReasonCode.NotAuthorized));
+        TestConnection connectedId = harness.Accept();
+        TestConnection unusedId = harness.Accept();
+
+        // Act
+        connectedId.Deliver(ServerPackets.ConnectFor("c1"));
+        await connectedId.RunEnded();
+        unusedId.Deliver(ServerPackets.ConnectFor("c2"));
+        await unusedId.RunEnded();
+
+        // Assert
+        byte[] refused = ServerPackets.ConnAckRefused(MqttReasonCode.NotAuthorized);
+        connectedId.TakeWritten().ShouldBe(refused);
+        unusedId.TakeWritten().ShouldBe(refused);
+        harness.Log.EntriesNow().ShouldNotContain(static entry => entry.Id.Id == ConnectionLimitReachedEvent);
+        first.Connection.ShouldNotBeNull().StateNow.ShouldBe(ConnectionState.Active);
+        harness.Server.ConnectionCount.ShouldBe(1);
     }
 
     /// <summary>
@@ -103,8 +137,8 @@ public sealed class ConnectionLimitTests
     }
 
     /// <summary>
-    /// Proves that two clients that both find a place before their hosts answer, with one place left, are settled by
-    /// the admission step: one is admitted, the other is refused there with CONNACK 0x97, without <c>OnAdmit</c>
+    /// Proves that two clients whose hosts both accept them, with one place left, are settled by the admission step:
+    /// one is admitted, the other is refused there with CONNACK 0x97, without <c>OnAdmit</c>
     /// being called for it, and gets no <c>OnClosed</c>.
     /// </summary>
     /// <returns>
@@ -145,8 +179,7 @@ public sealed class ConnectionLimitTests
     }
 
     /// <summary>
-    /// Proves that with no limit the server reads nothing of the table before asking the host, and admits any number
-    /// of connections.
+    /// Proves that with no limit the server admits any number of connections.
     /// </summary>
     [Fact]
     public void Connect_NoLimit_AdmitsEveryClient()
@@ -162,7 +195,6 @@ public sealed class ConnectionLimitTests
 
         // Assert
         harness.Server.Options.MaxConnections.ShouldBeNull();
-        harness.Server.HasPlaceFor("c99").ShouldBeTrue();
         harness.Server.ConnectionCount.ShouldBe(20);
     }
 }

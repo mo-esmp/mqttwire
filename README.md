@@ -176,7 +176,7 @@ come before the endpoint.
 | `MaxPublishPayloadBytes` | 65,536 | The largest payload a client may publish, from 1 to 16,777,216. |
 | `MaxOutgoingMessages` | 1,000 | How many messages may wait for one client. A client that falls further behind is disconnected. |
 | `MaxOutgoingBytes` | 1,048,576 | How many bytes may wait for one client, at least 65,536: the topic, the properties and the payload of every message taken and not yet written, and the acknowledgements that wait. A client that falls further behind is disconnected. |
-| `MaxConnections` | `null` (no limit) | How many connections the server admits at once, at least 1. A client past it is refused with CONNACK `0x97` before your handler is asked; one that takes over its own client id is always let in. |
+| `MaxConnections` | `null` (no limit) | How many connections the server admits at once, at least 1. A client past it is refused with CONNACK `0x97` after your `OnConnectAsync` accepts it and before `OnAdmit`, so an unauthenticated client cannot learn which client ids are connected; one that takes over its own client id is always let in. |
 | `MaxTotalOutgoingBytes` | `null` (no limit) | How many bytes may wait for all clients together, at least `MaxOutgoingBytes`: the messages and acknowledgements queued behind each client's write in progress. A message written at once does not count. Past it, the clients that have the most waiting are disconnected first, until there is room. |
 
 An invalid option throws `OptionsValidationException` when the server is first resolved (in a
@@ -185,14 +185,18 @@ start.
 The deadlines and the other bounds are fixed.
 
 To limit how fast clients connect, put ASP.NET Core's rate limiter on the endpoint: it refuses
-an upgrade with HTTP 429 before a socket is taken.
+an upgrade before a socket is taken. It answers HTTP 503 unless you set `RejectionStatusCode`.
 
 ```csharp
-builder.Services.AddRateLimiter(options => options.AddFixedWindowLimiter("mqtt", limiter =>
+builder.Services.AddRateLimiter(options =>
 {
-    limiter.PermitLimit = 100;
-    limiter.Window = TimeSpan.FromSeconds(1);
-}));
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddFixedWindowLimiter("mqtt", limiter =>
+    {
+        limiter.PermitLimit = 100;
+        limiter.Window = TimeSpan.FromSeconds(1);
+    });
+});
 app.UseWebSockets();
 app.UseRateLimiter();
 app.MapMqttWire("/mqtt").RequireRateLimiting("mqtt");

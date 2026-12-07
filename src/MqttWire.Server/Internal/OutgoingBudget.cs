@@ -26,7 +26,7 @@ internal sealed class OutgoingBudget
     private readonly long _limit;
 
     /// <summary>
-    /// The bytes counted now; changed only with atomic adds.
+    /// The bytes counted now, never more than <see cref="_limit"/>; changed only with atomic operations.
     /// </summary>
     [FieldOffset(128)]
     private long _total;
@@ -51,9 +51,10 @@ internal sealed class OutgoingBudget
     public long Limit => _limit;
 
     /// <summary>
-    /// Counts bytes, unless they would take the total past the limit. One atomic add when they fit; a second, which
-    /// takes the first back, when they do not, so another thread may for that moment see the total too high and look
-    /// for room it already has (<see cref="HasRoom"/> then finds it).
+    /// Counts bytes, unless they would take the total past the limit. The check and the add are one compare-exchange:
+    /// bytes that do not fit are never counted, not even for a moment, so another thread never sees the total past the
+    /// limit and never evicts for room it already has. Two threads that charge at once retry; only a message that
+    /// waits is charged, so a message written at once never comes here.
     /// </summary>
     /// <param name="bytes">
     /// The bytes, at least 0 and at most <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>.
@@ -64,13 +65,24 @@ internal sealed class OutgoingBudget
     /// </returns>
     public bool TryCharge(int bytes)
     {
-        if (Interlocked.Add(ref _total, bytes) <= _limit)
+        long total = Volatile.Read(ref _total);
+        while (true)
         {
-            return true;
-        }
+            // The total never passes the limit, so the room is never negative and this never overflows, whatever the
+            // limit, long.MaxValue included.
+            if (bytes > _limit - total)
+            {
+                return false;
+            }
 
-        Interlocked.Add(ref _total, -bytes);
-        return false;
+            long seen = Interlocked.CompareExchange(ref _total, total + bytes, total);
+            if (seen == total)
+            {
+                return true;
+            }
+
+            total = seen;
+        }
     }
 
     /// <summary>
@@ -94,7 +106,8 @@ internal sealed class OutgoingBudget
     /// The bytes.
     /// </param>
     /// <returns>
-    /// <see langword="true"/> when the total and the bytes are together at most the limit.
+    /// <see langword="true"/> when the total and the bytes are together at most the limit. Computed as the room left,
+    /// which never overflows.
     /// </returns>
-    public bool HasRoom(int bytes) => Volatile.Read(ref _total) + bytes <= _limit;
+    public bool HasRoom(int bytes) => bytes <= _limit - Volatile.Read(ref _total);
 }
