@@ -124,7 +124,7 @@ hot path: a client that keeps up, whose writes complete at once, never touches i
 it leaves out is bounded without it: one delivery per connection, at most `MaxOutgoingBytes`,
 and the connections by `MaxConnections` or by Kestrel. Counting it, as a first version of this
 design did, cost two atomic adds on one shared line for every message, and four cores that sent
-at once to clients that kept up took 4.2 to 4.6 times as long for each message
+at once to clients that kept up took 4.3 to 4.6 times as long for each message
 ([the report](../bench/2026-12-limits-across-connections.md), section 4).
 
 **A connection that begins to close leaves the total at once,** with whatever still waits for
