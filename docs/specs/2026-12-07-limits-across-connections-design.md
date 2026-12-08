@@ -147,8 +147,8 @@ decided, and so evict no more connections than needed (section 5.3).
 
 ### 5.2 The counter, and what it costs
 
-One `long`, changed with `Interlocked.Add`, in an object of its own that the server holds only
-when the option is set. The connection reads the server's reference once per decision; when it
+One `long`, charged with a compare-exchange and released with `Interlocked.Add`, in an object of
+its own that the server holds only when the option is set. The connection reads the server's reference once per decision; when it
 is `null`, nothing else happens: no atomic, no branch beyond the null check, no field per
 connection. A pool that throws after a charge (the queues' or the control buffer's) has to give
 the charge back; that undo sits in small methods of its own, called only
@@ -156,7 +156,7 @@ when the counter is there, so that the method that decides on a delivery keeps n
 handler of its own and is, without the option, the one it was before.
 
 When it is set, a delivery written at once costs nothing more, and one that waits two atomic
-adds (one when it is queued, one when it is taken off the queue); a control packet that waits
+operations (one when it is queued, one when it is taken off the queue); a control packet that waits
 costs two, and an answer written at once none. The counter sits alone on its cache line, padded
 on both sides, so that its writes do not invalidate the lines of the server's fields that every
 send reads (the options, the clock, the pool) on other cores: the only sharing is of the counter
@@ -171,6 +171,14 @@ the cap, `long.MaxValue` included. (A first version added and then took a refuse
 with a second add; for that moment another core could see the total too high and evict for
 nothing, and a cap near `long.MaxValue` could wrap.) Two cores that charge at once retry, but
 only messages that wait are charged.
+
+What the sharing costs was measured (the report, section 8): four cores that each queue
+messages behind held writes, on connections of their own, take 6.2 to 8.8 times as long for
+each message with the cap set. That falls only on a broadcast to clients that have fallen
+behind, the case the cap exists for; a server whose clients keep up does not pay it. It is the
+price of an exact total. Credit taken from the total in chunks, and counted per connection,
+would make the shared writes rare at the price of a total that is no longer exact; that is left
+for an issue of its own.
 
 ### 5.3 Past the cap: the largest first
 
@@ -330,4 +338,6 @@ held and a small message waiting, fill the cap between them, and one message of 
 has to evict half of them; measured with a relief that walks the slots once per eviction and
 with the one walk of section 5.3. And the usual overload: the small queues fill half the cap and
 one connection the other half, so that evicting that one is enough; measured with a relief that
-rents and sorts for every candidate and with one that only looks for the largest.
+rents and sorts for every candidate and with one that only looks for the largest. And several
+cores that queue at once (`ContendedHeld_TrySend`): four threads, each queueing batches behind
+held writes on connections of its own, with and without the cap.

@@ -53,19 +53,19 @@ public sealed partial class MqttWireConnection
     /// waits. In the same hold it detaches what waits behind the write, the queue of deliveries and the waiting
     /// control packets, and leaves counted only the write in progress (<see cref="DetachWaiting"/>); they go back to
     /// their pools once the lock is released (<see cref="ReleaseDetached"/>), not when that write ends, so a write
-    /// that never ends holds no more than its own buffer. When a write is in progress, which includes the send path reserved for a CONNACK during and after the
-    /// admission step, the link is aborted now and nothing else is done: a socket that is not taking data is never
-    /// asked to carry its own notice, and no packet precedes a CONNACK. The abort is registered in the same hold
-    /// (<see cref="BeginAbort"/>), so the run cannot end before it has been issued. When no write is in progress, this
-    /// call takes the send path, hands the packet that carries the reason code to the link, and then the WebSocket close,
-    /// without waiting for the peer; the sweep aborts the link at the close deadline. The packet is DISCONNECT for a
-    /// connection that was Active, except when the client disconnected, the link was lost or the send path faulted;
-    /// CONNACK for one that was not admitted, when the code is a failure and the first packet was a CONNECT (plan
-    /// decision 7); otherwise none. Aborting returns nothing: the write in progress ends by itself and returns its own
-    /// buffer (design 6.8). A fault inside MqttWire while the packet is encoded (the pool throws) aborts the link
-    /// instead, logged with event 20; nothing is thrown. The call that makes the move logs the end, once the lock is
-    /// released and before it acts (<see cref="LogEnd"/>); a call that finds the move made logs nothing. Safe from any
-    /// thread; a call after the first changes nothing.
+    /// that never ends holds no more than its own buffer. When a write is in progress, which includes the send path
+    /// reserved for a CONNACK during and after the admission step, the link is aborted now and nothing else is done: a
+    /// socket that is not taking data is never asked to carry its own notice, and no packet precedes a CONNACK. The
+    /// abort is registered in the same hold (<see cref="BeginAbort"/>), so the run cannot end before it has been
+    /// issued. When no write is in progress, this call takes the send path, hands the packet that carries the reason
+    /// code to the link, and then the WebSocket close, without waiting for the peer; the sweep aborts the link at the
+    /// close deadline. The packet is DISCONNECT for a connection that was Active, except when the client disconnected,
+    /// the link was lost or the send path faulted; CONNACK for one that was not admitted, when the code is a failure
+    /// and the first packet was a CONNECT (plan decision 7); otherwise none. Aborting returns nothing: the write in
+    /// progress ends by itself and returns its own buffer (design 6.8). A fault inside MqttWire while the packet is
+    /// encoded (the pool throws) aborts the link instead, logged with event 20; nothing is thrown. The call that makes
+    /// the move logs the end, once the lock is released and before it acts (<see cref="LogEnd"/>); a call that finds
+    /// the move made logs nothing. Safe from any thread; a call after the first changes nothing.
     /// </summary>
     /// <param name="cause">
     /// Why the connection ends.

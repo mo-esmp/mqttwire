@@ -7,7 +7,8 @@ contention to the hot path. This report measures both: the send path before and 
 with no limit set, and the send path with and without `MaxTotalOutgoingBytes` after it. Section 6
 measures what the review of the pull request changed: the relief past the cap under overload,
 and the charge made as one compare-exchange. Section 7 measures the relief that looks for the
-largest queue before it rents or sorts anything.
+largest queue before it rents or sorts anything, and section 8 what the one total costs when
+several cores queue messages at once.
 `MaxConnections` is checked once per CONNECT, under a lock the admission already takes, and is
 not measured here.
 
@@ -43,6 +44,11 @@ not measured here.
   runs and within the noise at 4,096.
 - **Charging with one compare-exchange costs what the atomic add did:** `Held_TrySend` with the
   limit was within 0.4 ns of the version it replaced on both runtimes.
+- **Several cores that queue messages at once do contend for the one total** (section 8). Four
+  threads, each queueing batches behind held writes on connections of its own, took 104 to 186 ns
+  of wall time for each message with the limit set, against 15 to 21 ns without it: 6.2 to 8.8
+  times as long. Only messages that wait are charged, so this is the cost of a broadcast to
+  clients that have fallen behind, not of one to clients that keep up.
 
 ## 2. What was measured
 
@@ -61,6 +67,7 @@ inside it; "after" from the branch's own worktree, also outside the repository.
 | The cost of `MaxTotalOutgoingBytes` | `TotalLimitBenchmarks` (new), with and without the limit | One run of the branch on 2026-12-07, from 21:36 to 21:42 |
 | The relief and the charge after the review (section 6) | `TotalLimitOverloadBenchmarks` (new) and `TotalLimitBenchmarks`, filter `*TotalLimit*` | Two pairs on 2026-12-07, before then after each time: from 22:40 to 23:02, and from 23:02 to 23:13 |
 | The relief that looks for the largest first (section 7) | `TotalLimitOverloadBenchmarks`, with the second shape, filter `*TotalLimitOverload*` | Two pairs on 2026-12-08, before then after each time, from 09:49 to 09:52 |
+| Several cores that queue at once (section 8) | `TotalLimitBenchmarks`, filter `*TotalLimitBenchmarks.*Held*` | Two runs of the branch on 2026-12-08, from 23:14 to 23:19 and from 23:19 to 23:30 |
 | The versions that were changed (section 5) | The same two classes | One pair of `Pooled_TrySend` and `Burst_TrySend` for the first version, from about 21:00 to 21:03; for the second, two pairs with the two filters of the first two rows, before then after each time, and one run of `TotalLimitBenchmarks`, from 21:12 to 21:30 |
 
 No build or test ran on the machine during any of these runs; documentation was edited.
@@ -74,6 +81,7 @@ dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-r
 dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*HeldWriteBenchmarks.Pooled_TrySend*" "*HeldWriteBenchmarks.Burst_TrySend_WithLifetime"
 dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*TotalLimitBenchmarks*"
 dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*TotalLimit*"
+dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*TotalLimitBenchmarks.*Held*"
 ```
 
 **`HeldWriteBenchmarks`** sends batches of QoS 0 messages to one connection of a started server
@@ -315,3 +323,49 @@ benchmark the shared pool holds the arrays from the iteration before, so the rel
 rented them without allocating. What the change saves in memory is not in these figures: the
 relief of the second shape no longer rents at all, so it no longer allocates the two arrays,
 each as long as the slot table, when the pool has given them up since the last relief.
+
+## 8. Several cores that queue at once
+
+A review of this report found that no benchmark charged the total from several cores at once:
+`ContendedFanOut_TrySend` writes every message at once and never touches the total, and
+`Held_TrySend` charges it from one thread. `ContendedHeld_TrySend`, added to
+`TotalLimitBenchmarks`, does: four threads at once, each with 16 connections of its own, hold
+the write of each, send it a batch of 64, the first of which becomes the held write while the
+other 63 wait, and then release them, which writes what waited on the same thread. Each round
+of each thread queues 1,008 messages; every one is charged when it is queued and released when
+it leaves the queue, so with the limit set the four threads write the one counter, with a
+compare-exchange and an atomic add per message. The limit is 1 GiB and never reached.
+
+**The commit.** 54b99e1 with the new benchmark, measured from the working tree that became the
+commit that adds this section; built with .NET SDK 11.0.101 from the branch's worktree outside
+the repository, on the machine of section 2. No build or test ran during the runs.
+
+Mean wall time per message, in nanoseconds, with the standard deviation in brackets.
+`Held_TrySend` ran in the same runs:
+
+| Benchmark | Runtime | Run 1 without | Run 1 with | Run 2 without | Run 2 with |
+|---|---|---|---|---|---|
+| `ContendedHeld_TrySend` | .NET 10 | 14.79 (0.14) | 104.12 (1.59) | 21.22 (2.62) | 185.81 (41.37) |
+| `ContendedHeld_TrySend` | .NET 11 | 18.61 (0.47) | 114.49 (9.11) | 17.95 (1.89) | 125.58 (14.59) |
+| `Held_TrySend` | .NET 10 | 45.24 (0.48) | 45.27 (0.73) | 48.47 (1.31) | 91.65 (40.90) |
+| `Held_TrySend` | .NET 11 | 43.30 (0.06) | 44.55 (0.05) | 44.75 (0.83) | 48.24 (0.54) |
+
+Nothing was allocated per message, with the limit or without it.
+
+With the limit set, the four threads took 6.2 to 8.8 times as long for each message: about 90
+to 165 ns more of wall time, which is 360 to 660 ns more on each thread, for two atomic
+operations on a line the other three cores write as well. On one thread the same two cost 0 to
+3.5 ns in these runs (`Held_TrySend`, run 1 and .NET 11 of run 2). The second run on .NET 10
+was unsteady: `Held_TrySend` with the limit has a deviation of 41 ns there, and its figures for
+.NET 10 with the limit are the least to be relied on. Run 1 alone gives 7.0 times on .NET 10
+and 6.2 on .NET 11. The runs do not separate the line moving between the cores from the
+compare-exchange trying again when another core changed the total in between.
+
+This is the cost the design accepts for an exact total (5.2): only a message that waits is
+charged, so a server whose clients keep up pays nothing (`ContendedFanOut_TrySend`, section 4),
+and the cost falls on a broadcast to clients that have fallen behind, the case the limit exists
+for. It is less than the first version's on the path that matters most, since that one charged
+every message, also one written at once (section 5). A connection that took credit from the
+total in chunks and counted its queue against that credit would write the shared counter
+rarely, at the price of a total that is no longer exact; that is a change to the design, left
+for an issue of its own.

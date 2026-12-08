@@ -477,8 +477,8 @@ public sealed class MqttWireServer
                 if (existing is null && Options.MaxConnections is int maxConnections
                     && !Registry.HasPlaceForNew(maxConnections))
                 {
-                    // A takeover replaces a connection and so always has a place; a new one is refused before the host
-                    // is asked.
+                    // A takeover replaces a connection and so always has a place; a new one is refused before OnAdmit
+                    // is called.
                     full = true;
                     return MqttAdmitResult.Refuse(MqttReasonCode.QuotaExceeded, MqttWireConnection.ConnectionLimitReason);
                 }

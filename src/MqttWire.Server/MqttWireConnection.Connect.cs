@@ -609,7 +609,6 @@ public sealed partial class MqttWireConnection
         return true;
     }
 
-
     /// <summary>
     /// Takes the cancellation source of the Authenticating state out of its field and disposes it, unless the sweep
     /// or the stop took it first and disposes it itself; the mark that one of them left

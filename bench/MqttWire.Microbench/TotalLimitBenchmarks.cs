@@ -5,13 +5,14 @@ namespace MqttWire.Microbench;
 
 /// <summary>
 /// Measures what <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> costs the server's send path when it is set
-/// and never reached, against the same server without it (the design of the limits across connections, 5.2): a
-/// message that waits is counted in the server's total with one atomic add and taken out of it with another when it
-/// leaves the queue; one written at once is not counted. Three shapes: a batch that waits behind a held write on one
-/// connection; one message to each of 64 connections whose writes complete at once, from one thread; and the same
-/// from four threads at once, each to 16 connections of its own, which would contend for the one total if it counted
-/// them. The limit, when set, is far above what the benchmarks hold. The class is not sealed because BenchmarkDotNet generates a class that
-/// derives from it.
+/// and never reached, against the same server without it (the design of the limits across connections, 5.2): a message
+/// that waits is counted in the server's total with one compare-exchange and taken out of it with an atomic add when it
+/// leaves the queue; one written at once is not counted. Four shapes: a batch that waits behind a held write on one
+/// connection; one message to each of 64 connections whose writes complete at once, from one thread; the same from four
+/// threads at once, each to 16 connections of its own, which would contend for the one total if it counted them; and
+/// four threads at once, each queueing batches behind held writes on 16 connections of its own, which do contend for
+/// it. The limit, when set, is far above what the benchmarks hold. The class is not sealed because BenchmarkDotNet
+/// generates a class that derives from it.
 /// </summary>
 [MemoryDiagnoser]
 public class TotalLimitBenchmarks
@@ -35,6 +36,12 @@ public class TotalLimitBenchmarks
     /// How many times each thread of the contended fan-out sends to each of its connections in one invocation.
     /// </summary>
     private const int Rounds = 64;
+
+    /// <summary>
+    /// How many times each thread of the contended held shape holds and releases each of its connections in one
+    /// invocation.
+    /// </summary>
+    private const int HeldRounds = 4;
 
     /// <summary>
     /// The payload of every message, 64 bytes.
@@ -62,6 +69,11 @@ public class TotalLimitBenchmarks
     private MqttWireConnection[] _fanOut = null!;
 
     /// <summary>
+    /// The links of <see cref="_fanOut"/>, which the contended held shape holds; set in [GlobalSetup].
+    /// </summary>
+    private ServerConnections.DiscardingLink[] _fanOutLinks = null!;
+
+    /// <summary>
     /// The topic of every message.
     /// </summary>
     private MqttTopic _topic;
@@ -87,14 +99,16 @@ public class TotalLimitBenchmarks
         _server = new ServerConnections(TotalLimit ? static options => options.MaxTotalOutgoingBytes = 1L << 30 : null);
         _held = _server.Connect("held", out _heldLink);
         _fanOut = new MqttWireConnection[FanOut];
+        _fanOutLinks = new ServerConnections.DiscardingLink[FanOut];
         for (int i = 0; i < FanOut; i++)
         {
-            _fanOut[i] = _server.Connect($"fan-{i}");
+            _fanOut[i] = _server.Connect($"fan-{i}", out _fanOutLinks[i]);
         }
 
         Check(Held_TrySend(), Batch);
         Check(FanOut_TrySend(), FanOut);
         Check(ContendedFanOut_TrySend(), Threads * Rounds * (FanOut / Threads));
+        Check(ContendedHeld_TrySend(), Threads * HeldRounds * (FanOut / Threads) * Batch);
     }
 
     /// <summary>
@@ -161,6 +175,48 @@ public class TotalLimitBenchmarks
                 for (int i = first; i < first + (FanOut / Threads); i++)
                 {
                     mine += _fanOut[i].TrySend(_topic, _payload, MqttQoS.AtMostOnce) == MqttSendResult.Taken ? 1 : 0;
+                }
+            }
+
+            Interlocked.Add(ref taken, mine);
+        });
+        return taken;
+    }
+
+    /// <summary>
+    /// Sends from four threads at once, each to 16 connections of its own whose writes it holds: in each of
+    /// <see cref="HeldRounds"/> rounds a thread holds the write of each of its connections, sends it a batch, the
+    /// first message of which becomes the held write and the others wait, and then releases them all, which writes
+    /// what waited on that thread. Every message that waits is counted in the server's one total when it is taken and
+    /// uncounted when it leaves the queue, so with the limit set the four threads write the same counter.
+    /// </summary>
+    /// <returns>
+    /// The number of messages taken.
+    /// </returns>
+    [Benchmark(OperationsPerInvoke = Threads * HeldRounds * (FanOut / Threads) * Batch)]
+    public int ContendedHeld_TrySend()
+    {
+        int taken = 0;
+        Parallel.For(0, Threads, new ParallelOptions { MaxDegreeOfParallelism = Threads }, thread =>
+        {
+            int mine = 0;
+            int first = thread * (FanOut / Threads);
+            int end = first + (FanOut / Threads);
+            for (int round = 0; round < HeldRounds; round++)
+            {
+                for (int i = first; i < end; i++)
+                {
+                    MqttWireConnection connection = _fanOut[i];
+                    _fanOutLinks[i].HoldNextWrite();
+                    for (int message = 0; message < Batch; message++)
+                    {
+                        mine += connection.TrySend(_topic, _payload, MqttQoS.AtMostOnce) == MqttSendResult.Taken ? 1 : 0;
+                    }
+                }
+
+                for (int i = first; i < end; i++)
+                {
+                    _fanOutLinks[i].Release();
                 }
             }
 
