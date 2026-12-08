@@ -180,16 +180,17 @@ is not taken in that hold. The caller, outside the connection's lock, asks the s
 1. Under one lock of the server's (relief is rare, and one relief at a time cannot evict twice
    for one shortfall), it checks the total again: another relief may have made the room already,
    and then nothing is evicted.
-2. Otherwise it walks the connection slots once, as the sweep does, without the registry's lock,
-   and keeps the open connections that have bytes waiting, with what each has waiting, in two
-   arrays rented from the shared pool; it sorts them by those bytes. The caller's own connection
-   is one of them, with what waits for it, not with the message it wants to add: the message is
-   not queued yet, and a connection with nothing waiting is never the one evicted to make room
-   for others. The walk reads each connection's figures without its lock, so it only nominates.
-3. It takes the candidates largest first. Before each, it checks the total again, and asks the
-   caller's connection, under its lock, whether what it wants to add would still wait: its write
-   may have ended in the meantime, so that the message is now written at once, or the connection
-   may have closed. When there is room, or nothing would wait any more, it stops.
+2. Otherwise it walks the connection slots, as the sweep does, without the registry's lock, for
+   the open connection that has the most bytes waiting, and counts those that have any. It rents
+   and sorts nothing for this: in the usual overload, one reader that holds most of the total,
+   evicting that one connection is the whole relief. The caller's own connection is one of the
+   candidates, with what waits for it, not with the message it wants to add: the message is not
+   queued yet, and a connection with nothing waiting is never the one evicted to make room for
+   others. The walk reads each connection's figures without its lock, so it only nominates.
+3. Before an eviction, it checks the total again, and asks the caller's connection, under its
+   lock, whether what it wants to add would still wait: its write may have ended in the
+   meantime, so that the message is now written at once, or the connection may have closed. When
+   there is room, or nothing would wait any more, it stops.
 4. The candidate is evicted, with DISCONNECT `0x97`, as `MaxOutgoingBytes` evicts, if something
    still waits for it when its lock is held, in the hold that moves it to Closing: since the walk
    its queue may have been written out, or the walk may have read two of its counts at different
@@ -197,8 +198,25 @@ is not taken in that hold. The caller, outside the connection's lock, asks the s
    (section 5.1), so the check of step 3 sees the room at once. The host's `OnClosed` gets
    `OutgoingLimitPassed`, as for the per-connection limit; the log tells the two apart
    (section 7).
-5. Back to step 3 with the next candidate, until there is room, or the caller no longer needs
-   it, or the caller's own connection was the one evicted.
+5. When the largest did not free enough and the walk counted more connections with bytes
+   waiting, it walks the slots a second time, into two arrays rented from the shared pool for as
+   many connections as the first walk counted (not for the slots, of which a server that once
+   held many connections has many), sorts them by the bytes each has waiting, and takes them
+   largest first: step 3, then step 4, for each, until there is room, or the caller no longer
+   needs it, or the caller's own connection was the one evicted. Only the entries written are
+   cleared before the connections' array goes back to the pool. Should more connections have
+   bytes waiting by then than the arrays hold, the walk stops when they are full, and those it
+   did not reach are left for the next relief.
+
+**A walk that finds nothing is not believed.** A connection changes its two counts, what it holds
+and what it is writing, in two statements under its lock, and a walk that reads them between
+the two can take what waits for it for nothing. The eviction's own check under the lock makes a
+figure that is too high harmless. One that is too low is not: when a single connection holds
+the total, the walk then finds no candidate at all, and a relief that took its word would evict
+the caller, a connection with nothing waiting, in place of the one that holds everything. So
+when the first walk finds no connection with bytes waiting, the slots are walked again with each
+open connection's lock taken for its figure, which waits for such a change to end. That costs a
+lock per connection, in a case that needs two threads at one moment.
 
 Then the caller decides again, in a new hold of its lock, as if the message had just come: it is
 written at once, or charged, or, should the total be past the cap again by then, the caller asks
@@ -211,18 +229,22 @@ way, and so is asked again before each eviction whether it would still wait.
 since the walk, which took its bytes out of the total; so one relief evicts each connection at
 most once. Since the cap is at least `MaxOutgoingBytes` and a message is never over that (it
 would be `TooLarge`), the caller's connection, once it is the largest or the only one left,
-makes room by its own eviction. A walk that finds no connection with bytes waiting (all of the
-total is in charges being made at that moment) evicts the caller's connection, if it still needs
-the room. A relief that runs out of candidates without room has the caller decide again and ask
+makes room by its own eviction. When the walk under the locks finds no connection with bytes
+waiting either (all of the total is in charges being made at that moment), the caller's
+connection is evicted, if it still needs the room. A relief that runs out of candidates without room has the caller decide again and ask
 again; that goes on only for as long as other threads keep emptying the queues the walk chose,
 and filling queues again, in the moment between a walk and its checks.
 
-**What it costs.** Nothing until the cap is reached. Then one walk of the slots per relief,
-reading two integers per connection, and a sort of the connections that have bytes waiting:
-when many small queues have to go to make room for one message, they go in one relief, not one
-walk each. The arrays come from the shared pool and go back to it, the connections' cleared, so
-the relief allocates nothing once the pool holds them. The cost is on the thread that sends,
-which is the price of the evictions themselves; the overload benchmark measures it (section 8). The walk runs under the server's
+**What it costs.** Nothing until the cap is reached. Then one walk of the slots, reading two
+integers per connection, and the eviction of the largest queue: no array, no sort. Only a relief
+that has to evict more than one connection walks a second time, rents two arrays as long as the
+connections that have bytes waiting, and sorts them: when many small queues have to go to make
+room for one message, they go in one relief, not one walk each. The arrays come from the shared
+pool and go back to it, so that relief allocates nothing while the pool holds them; the pool
+gives up arrays that lie unused, and a later relief of that kind then allocates them again, in
+proportion to the connections that have bytes waiting. The cost is on the thread that sends,
+which is the price of the evictions themselves; the overload benchmark measures both kinds
+(section 8). The walk runs under the server's
 relief lock and never under a connection's or the registry's; the eviction takes the evicted
 connection's lock, which is the order every close takes, and calls no host code (`OnClosed` runs
 later, on the thread pool), so no lock is ever taken in the opposite order.
@@ -281,7 +303,9 @@ Unit tests over the in-memory link, with the harness:
   written at once is taken with the total at the cap, and evicts nobody; a message that would
   wait and pass the cap evicts the connection that has the most waiting, not the sender, and is
   taken; a sender that has the most waiting is evicted itself and `TrySend` answers `Evicted`; a
-  connection with nothing waiting is never evicted, also when the walk chose it; one relief
+  connection with nothing waiting is never evicted, also when the walk chose it; a walk that
+  reads the counts of the connection that holds the total between its two changes of them, and
+  so finds nothing waiting anywhere, evicts that connection all the same, not the sender; one relief
   evicts many small queues, largest first, to make room for one message; a sender whose write
   ends while the first candidate is being evicted stops the relief, and its message is written at
   once; a sender that closes then stops it too, and answers `NotOpen`; an answer that passes the
@@ -304,4 +328,6 @@ for hosts that set none), and with and without the cap after it (the cost of the
 overload case (`TotalLimitOverloadBenchmarks`): 1,024 or 4,096 connections, each with a write
 held and a small message waiting, fill the cap between them, and one message of half the cap
 has to evict half of them; measured with a relief that walks the slots once per eviction and
-with the one walk of section 5.3.
+with the one walk of section 5.3. And the usual overload: the small queues fill half the cap and
+one connection the other half, so that evicting that one is enough; measured with a relief that
+rents and sorts for every candidate and with one that only looks for the largest.

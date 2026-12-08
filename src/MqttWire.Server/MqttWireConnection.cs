@@ -273,10 +273,28 @@ public sealed partial class MqttWireConnection
     /// <see cref="MqttWireServer.OutgoingBudget"/> counts: all but the delivery being written. Read without the send
     /// path's lock, from two fields that another thread may be changing, so it is a hint: a moment late, or mixing two
     /// moments, which may count the delivery being written or make it 0 or less. For the server's relief, which looks
-    /// for the connection that has the most waiting (<see cref="MqttWireServer.TryMakeRoom"/>) and checks again under
-    /// the lock before it evicts (<see cref="TryEvictForServerTotal"/>).
+    /// for the connection that has the most waiting (<see cref="MqttWireServer.TryMakeRoom"/>), checks again under
+    /// the lock before it evicts (<see cref="TryEvictForServerTotal"/>), and reads <see cref="GetQueuedBytes"/> when
+    /// these figures say that nothing waits anywhere.
     /// </summary>
     internal int QueuedBytesNow => Volatile.Read(ref _outgoingBytes) - Volatile.Read(ref _writingBytes);
+
+    /// <summary>
+    /// Gets the bytes that wait now, as <see cref="QueuedBytesNow"/> does but exactly: read in a hold of the send
+    /// path's lock, which waits for a change of the two counts in progress on another thread to end. For the walk of
+    /// the server's relief that follows one that found nothing waiting anywhere (<see cref="MqttWireServer.TryMakeRoom"/>);
+    /// called outside the lock.
+    /// </summary>
+    /// <returns>
+    /// The bytes waiting; 0 for a connection that is not open, which counts nothing in the server's total.
+    /// </returns>
+    internal int GetQueuedBytes()
+    {
+        lock (_sendLock)
+        {
+            return _state == ConnectionState.Active ? _outgoingBytes - _writingBytes : 0;
+        }
+    }
 
     /// <summary>
     /// Tells whether a message or an answer that the server's total had no room for would still have to wait, so

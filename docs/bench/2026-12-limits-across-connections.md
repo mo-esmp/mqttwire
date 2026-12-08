@@ -6,7 +6,8 @@ that they cost nothing when off and that the shared counter of `MaxTotalOutgoing
 contention to the hot path. This report measures both: the send path before and after the change
 with no limit set, and the send path with and without `MaxTotalOutgoingBytes` after it. Section 6
 measures what the review of the pull request changed: the relief past the cap under overload,
-and the charge made as one compare-exchange.
+and the charge made as one compare-exchange. Section 7 measures the relief that looks for the
+largest queue before it rents or sorts anything.
 `MaxConnections` is checked once per CONNECT, under a lock the admission already takes, and is
 not measured here.
 
@@ -35,6 +36,11 @@ not measured here.
 - **Under overload the relief takes one walk, not one per eviction** (section 6). One message
   that has to evict half of 1,024 small queues took 0.19 to 0.25 ms against 4.2 to 4.4 ms with a
   walk per eviction; half of 4,096, 0.51 to 0.86 ms against 21.5 to 33.1 ms.
+- **The usual overload, one connection that holds most of the total, is relieved without
+  renting or sorting** (section 7): evicting the one large queue among 4,096 small ones took 53
+  to 61 µs against 229 to 335 µs, and among 1,024, 23 to 29 µs against 43 to 62 µs. A relief
+  that has to evict many pays one more walk for it, 8 to 95 µs slower at 1,024 queues in these
+  runs and within the noise at 4,096.
 - **Charging with one compare-exchange costs what the atomic add did:** `Held_TrySend` with the
   limit was within 0.4 ns of the version it replaced on both runtimes.
 
@@ -54,6 +60,7 @@ inside it; "after" from the branch's own worktree, also outside the repository.
 | The send path with no limit, before and after | `HeldWriteBenchmarks`, with `--both-runtimes` | Two pairs on 2026-12-07 with two filters and in both orders: all six benchmarks, before then after, from 21:42 to 21:51; `Pooled_TrySend` and `Burst_TrySend` only, after then before, from 21:51 to 21:55. Two more pairs, after then before, of the benchmarks that differed, with two more filters: from 21:57 to 22:02, and from 22:03 to 22:09 with the methods that undo a charge marked `NoInlining` in the "after" build, which was then reverted |
 | The cost of `MaxTotalOutgoingBytes` | `TotalLimitBenchmarks` (new), with and without the limit | One run of the branch on 2026-12-07, from 21:36 to 21:42 |
 | The relief and the charge after the review (section 6) | `TotalLimitOverloadBenchmarks` (new) and `TotalLimitBenchmarks`, filter `*TotalLimit*` | Two pairs on 2026-12-07, before then after each time: from 22:40 to 23:02, and from 23:02 to 23:13 |
+| The relief that looks for the largest first (section 7) | `TotalLimitOverloadBenchmarks`, with the second shape, filter `*TotalLimitOverload*` | Two pairs on 2026-12-08, before then after each time, from 09:49 to 09:52 |
 | The versions that were changed (section 5) | The same two classes | One pair of `Pooled_TrySend` and `Burst_TrySend` for the first version, from about 21:00 to 21:03; for the second, two pairs with the two filters of the first two rows, before then after each time, and one run of `TotalLimitBenchmarks`, from 21:12 to 21:30 |
 
 No build or test ran on the machine during any of these runs; documentation was edited.
@@ -258,3 +265,53 @@ compare-exchange costs what the add did when no other core charges at once. A me
 at once is not charged, before or after, and `FanOut_TrySend` is level. The contended shape
 moved by up to 7 ns between two runs of the same build with no limit (13.46 to 20.71 on
 .NET 10), so its differences here are not the change's: it charges nothing either way.
+
+## 7. The relief that looks for the largest first
+
+A second review found that the relief of section 6 always paid for its worst case: it rented two
+arrays as long as the slot table, sorted every connection that had bytes waiting and cleared the
+whole rented array, also when evicting the one largest queue made the room. The relief now walks
+the slots for the largest queue without renting anything and evicts it; only when that is not
+enough does it walk again, into arrays as long as the connections that have bytes waiting, and
+sort (the design, 5.3).
+
+**The commits.** "Before" is d881ca9, the relief of section 6, with the benchmark's second shape
+copied into its worktree; "after" is the commit that adds this section, measured from the
+working tree that became it. Both built with .NET SDK 11.0.100, each from inside its own
+worktree outside the repository, on the machine of section 2. No build or test ran during the
+runs.
+
+**The second shape,** `TrySend_EvictsTheOneLargeQueue`: `Queues` connections, each with a write
+held and a small message waiting, fill half the limit of 64 KiB between them, and one more
+connection holds the other half in one message. The message of 32 KiB to the sender fits once
+that one connection is evicted. `TrySend_EvictsHalfTheQueues` is the shape of section 6.
+
+Mean time of the one message, in microseconds, with the standard deviation in brackets:
+
+| Benchmark | Queues | Runtime | Pair 1 before | Pair 1 after | Pair 2 before | Pair 2 after |
+|---|---|---|---|---|---|---|
+| `TrySend_EvictsTheOneLargeQueue` | 1,024 | .NET 10 | 62.2 (11.0) | 27.9 (4.1) | 61.1 (11.8) | 26.0 (3.5) |
+| `TrySend_EvictsTheOneLargeQueue` | 1,024 | .NET 11 | 47.9 (7.1) | 28.9 (5.6) | 43.1 (4.9) | 23.3 (2.8) |
+| `TrySend_EvictsTheOneLargeQueue` | 4,096 | .NET 10 | 228.9 (15.6) | 60.7 (7.7) | 275.0 (51.1) | 59.5 (9.3) |
+| `TrySend_EvictsTheOneLargeQueue` | 4,096 | .NET 11 | 272.7 (57.2) | 58.8 (12.4) | 335.3 (97.1) | 52.8 (8.3) |
+| `TrySend_EvictsHalfTheQueues` | 1,024 | .NET 10 | 260.8 (49.7) | 269.0 (41.0) | 203.0 (27.9) | 297.8 (50.8) |
+| `TrySend_EvictsHalfTheQueues` | 1,024 | .NET 11 | 244.3 (26.5) | 312.3 (61.2) | 210.2 (16.6) | 292.7 (68.5) |
+| `TrySend_EvictsHalfTheQueues` | 4,096 | .NET 10 | 716.7 (245.1) | 617.5 (158.6) | 673.6 (242.3) | 558.9 (179.3) |
+| `TrySend_EvictsHalfTheQueues` | 4,096 | .NET 11 | 844.6 (223.4) | 784.6 (244.8) | 685.4 (253.8) | 750.3 (322.9) |
+
+Evicting the one large queue is 1.7 to 2.4 times as fast among 1,024 queues and 3.8 to 6.4 times
+among 4,096: what is left is the walk, which reads two integers of each connection, and one
+eviction. What went is the sort of every candidate and the clearing of the rented array.
+
+A relief that has to evict many now walks the slots twice, once for the largest and once into
+the arrays. Among 1,024 queues the two runs after were slower than the two before on both
+runtimes, by 8 to 95 µs on means whose standard deviations are 17 to 69 µs; a walk of that many
+connections costs about what the whole relief of the second shape does, 23 to 29 µs. Among
+4,096 the means after were lower in three of the four comparisons, with standard deviations of
+159 to 323 µs: no difference these runs can show.
+
+The allocation BenchmarkDotNet reports for the second shape is 80 bytes before and after: in a
+benchmark the shared pool holds the arrays from the iteration before, so the relief before
+rented them without allocating. What the change saves in memory is not in these figures: the
+relief of the second shape no longer rents at all, so it no longer allocates the two arrays,
+each as long as the slot table, when the pool has given them up since the last relief.

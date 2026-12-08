@@ -1,4 +1,5 @@
-﻿using MqttWire.Server;
+﻿using System.Reflection;
+using MqttWire.Server;
 using MqttWire.Server.Internal;
 
 namespace MqttWire.Tests.Server;
@@ -410,6 +411,68 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
+    /// Proves that a relief whose walk reads a connection's counts in the middle of that connection's own change of
+    /// them, where what waits for it looks like nothing, does not take the walk's word that nothing waits anywhere and
+    /// evict the sender: it looks again under each connection's lock, and evicts the connection that holds the total.
+    /// The test holds that connection's lock with its counts as they are between the two statements that end a
+    /// write's count, and lets go once the sender's thread waits for the lock or has ended.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_WalkReadsCountsMidChange_EvictsTheHolderNotTheSender()
+    {
+        // Arrange
+        const int Writing = 30_000 + TopicBytes;
+        ServerHarness harness = CreateAtTheLimit();
+        TestConnection holder = harness.Connect("c1");
+        TestConnection sender = harness.Connect("c2");
+        MqttWireConnection holding = holder.Connection.ShouldNotBeNull();
+        MqttWireConnection sending = sender.Connection.ShouldNotBeNull();
+        holder.Link.HoldWrites();
+        Send(holder, 30_000).ShouldBe(MqttSendResult.Taken);
+        Send(holder, 30_000).ShouldBe(MqttSendResult.Taken);
+        Plug(sender);
+        FieldInfo outgoingBytes = PrivateField("_outgoingBytes");
+        Lock sendLock = (Lock)PrivateField("_sendLock").GetValue(holding).ShouldNotBeNull();
+        MqttSendResult result = MqttSendResult.NotOpen;
+        Thread thread = new(() => result = sending.TrySend(ServerHarness.Topic, new byte[40_000], MqttQoS.AtMostOnce));
+
+        // Act
+        bool reached;
+        sendLock.Enter();
+        try
+        {
+            // As after "_outgoingBytes -= _writingBytes" and before "_writingBytes = 0": the two read together say
+            // that nothing waits for the holder, which has 30,003 bytes waiting.
+            outgoingBytes.SetValue(holding, (int)outgoingBytes.GetValue(holding).ShouldNotBeNull() - Writing);
+            int seenWithoutTheLock = holding.QueuedBytesNow;
+            thread.Start();
+            reached = SpinWait.SpinUntil(
+                () => !thread.IsAlive || (thread.ThreadState & ThreadState.WaitSleepJoin) != 0, BoundedWaits.Limit);
+            outgoingBytes.SetValue(holding, (int)outgoingBytes.GetValue(holding).ShouldNotBeNull() + Writing);
+            seenWithoutTheLock.ShouldBe(0);
+        }
+        finally
+        {
+            sendLock.Exit();
+        }
+
+        thread.JoinWithin("The sender's thread");
+        holder.CompleteHeldWrites(new IOException("The socket was aborted."));
+        sender.CompleteHeldWrites();
+
+        // Assert
+        reached.ShouldBeTrue();
+        result.ShouldBe(MqttSendResult.Taken);
+        sending.StateNow.ShouldBe(ConnectionState.Active);
+        await holder.RunEnded();
+        await sender.WhenSendPathIdleAsync().Within("The sender's writes");
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed"]);
+    }
+
+    /// <summary>
     /// Proves that an answer of the read path that has to wait, and would take the server's total past its limit,
     /// makes room the same way: the connection that has the most waiting is evicted, and the answer waits, counted.
     /// </summary>
@@ -635,6 +698,19 @@ public sealed class TotalOutgoingLimitTests
         options.MaxOutgoingBytes = Limit;
         options.MaxTotalOutgoingBytes = Limit;
     });
+
+    /// <summary>
+    /// Gets a private field of <see cref="MqttWireConnection"/>, for the test that sets up a state only two threads
+    /// at one moment make.
+    /// </summary>
+    /// <param name="name">
+    /// The field's name.
+    /// </param>
+    /// <returns>
+    /// The field.
+    /// </returns>
+    private static FieldInfo PrivateField(string name) =>
+        typeof(MqttWireConnection).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).ShouldNotBeNull();
 
     /// <summary>
     /// Holds a connection's writes and sends it a message with an empty payload, which becomes the write held, so
