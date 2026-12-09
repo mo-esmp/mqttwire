@@ -372,8 +372,8 @@ public sealed partial class MqttWireConnection
 
             if (link is not null && result == MqttSendResult.Taken)
             {
-                result = link.TakeLinkDelivery(delivery, out bool redirect);
-                if (!redirect)
+                result = link.TakeLinkDelivery(delivery);
+                if (result != Redirected)
                 {
                     return result;
                 }

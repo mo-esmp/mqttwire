@@ -88,6 +88,35 @@ public sealed class SessionTests
     }
 
     /// <summary>
+    /// Proves that a message sent while the session's link is ending, for a reason that keeps the session, is parked
+    /// in the session rather than refused, and is written on the link that resumes it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_WhileTheLinkEndsKeepingTheSession_ParksTheMessage()
+    {
+        // Arrange
+        ServerHarness harness = CreateHarness();
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        first.Deliver(ServerPackets.Disconnect(MqttReasonCode.Success));
+
+        // Act
+        MqttSendResult result = handle.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtLeastOnce);
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+        TestConnection second = harness.Accept();
+        second.Deliver(ConnectFor(cleanStart: false));
+        byte[] written = second.TakeWritten();
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        written.ShouldBe([.. s_connAckSessionPresent, .. ServerPackets.Delivery(MqttQoS.AtLeastOnce, 1, "m1"u8)]);
+    }
+
+    /// <summary>
     /// Proves that the subscriptions stay with the session: a PUBLISH and a SUBSCRIBE on the resumed link reach the
     /// host with the handle it had, not with the new connection.
     /// </summary>
