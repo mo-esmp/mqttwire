@@ -96,7 +96,8 @@ internal static class ConnAckCodec
     }
 
     /// <summary>
-    /// Writes a CONNACK packet with session present 0 and the properties that are set, in the order Session Expiry
+    /// Writes a CONNACK packet with the Session Present flag, 0 for a refusal whatever the fields say, and the
+    /// properties that are set, in the order Session Expiry
     /// Interval, Receive Maximum, Maximum QoS, Subscription Identifier Available, Server Keep Alive, Reason String,
     /// user properties.
     /// </summary>
@@ -129,7 +130,7 @@ internal static class ConnAckCodec
         int headerLength = PacketHeader.Write(destination, PacketType.ConnAck, 0, remainingLength);
         MqttWriter writer = new(destination[headerLength..]);
 
-        writer.WriteByte(0);
+        writer.WriteByte(fields.SessionPresent && (byte)fields.ReasonCode < 0x80 ? SessionPresentFlag : (byte)0);
         writer.WriteByte((byte)fields.ReasonCode);
         writer.WriteVariableByteInteger(propertiesLength);
 

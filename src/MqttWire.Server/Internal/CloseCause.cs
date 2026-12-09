@@ -2,7 +2,7 @@
 
 /// <summary>
 /// Why a connection ended, as the server records it for its log (design 6.12): every member of
-/// <see cref="MqttCloseReason"/> with the same value, and six ends the public enum does not name. Four of them end
+/// <see cref="MqttCloseReason"/> with the same value, and seven ends the public enum does not name. Four of them end
 /// a connection that was never admitted, so no <see cref="IMqttWireHandler.OnClosed"/> reports them; a fault of the
 /// send path is reported as <see cref="MqttCloseReason.ConnectionLost"/>, and an eviction for the server's total as
 /// <see cref="MqttCloseReason.OutgoingLimitPassed"/>. It is narrowed to <see cref="MqttCloseReason"/> only where
@@ -86,6 +86,16 @@ internal enum CloseCause : byte
     ServerStopping = (byte)MqttCloseReason.ServerStopping,
 
     /// <summary>
+    /// The link resumed a session: the end of the link's own connection as the host knows it.
+    /// </summary>
+    SessionResumed = (byte)MqttCloseReason.SessionResumed,
+
+    /// <summary>
+    /// An away session's interval passed.
+    /// </summary>
+    SessionExpired = (byte)MqttCloseReason.SessionExpired,
+
+    /// <summary>
     /// The host refused the CONNECT, in <see cref="IMqttWireHandler.OnConnectAsync"/> or in
     /// <see cref="IMqttWireHandler.OnAdmit"/>; the connection was never admitted.
     /// </summary>
@@ -120,4 +130,11 @@ internal enum CloseCause : byte
     /// host as <see cref="MqttCloseReason.OutgoingLimitPassed"/>.
     /// </summary>
     ServerOutgoingLimitPassed,
+
+    /// <summary>
+    /// A new link of the same client resumed the session this link ran, before the server saw this one's socket end:
+    /// the link ends with DISCONNECT <c>0x8E</c> and keeps the session for the new one. Never reported: the session
+    /// lives on under the same connection.
+    /// </summary>
+    SessionMoved,
 }

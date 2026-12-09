@@ -39,7 +39,11 @@ internal enum EndpointKind
 /// nothing; the traffic floor's connect without a CONNECT and then send and receive, during the activity, the
 /// very bytes MqttWire's do.
 /// </param>
-internal sealed class IdleClients(Uri endpoint, EndpointKind kind) : IAsyncDisposable
+/// <param name="session">
+/// Whether every MQTT connection asks for a session of an hour, and ends it with a Session Expiry Interval of 0
+/// when it disconnects.
+/// </param>
+internal sealed class IdleClients(Uri endpoint, EndpointKind kind, bool session) : IAsyncDisposable
 {
     /// <summary>
     /// How many connections are opened, or worked with, at the same time.
@@ -60,6 +64,11 @@ internal sealed class IdleClients(Uri endpoint, EndpointKind kind) : IAsyncDispo
     /// A DISCONNECT with the reason code "normal disconnection".
     /// </summary>
     private static readonly byte[] s_disconnect = [0xE0, 0x00];
+
+    /// <summary>
+    /// A DISCONNECT with a Session Expiry Interval of 0, which ends the connection's session with it.
+    /// </summary>
+    private static readonly byte[] s_disconnectEndingSession = [0xE0, 0x07, 0x00, 0x05, 0x11, 0x00, 0x00, 0x00, 0x00];
 
     /// <summary>
     /// A PUBLISH at QoS 0 to the topic <c>b</c> with 16 bytes of payload and no properties.
@@ -133,7 +142,7 @@ internal sealed class IdleClients(Uri endpoint, EndpointKind kind) : IAsyncDispo
             opened[index] = connection;
             if (kind == EndpointKind.Mqtt)
             {
-                await connection.SendAsync(BuildConnect(ClientIdOf(index)), limit.Token);
+                await connection.SendAsync(BuildConnect(ClientIdOf(index), session), limit.Token);
                 ReadOnlyMemory<byte> connAck = await connection.ReadPacketAsync(limit.Token);
 
                 // A CONNACK: the flags, then the reason code, which must be success.
@@ -218,7 +227,8 @@ internal sealed class IdleClients(Uri endpoint, EndpointKind kind) : IAsyncDispo
     /// </returns>
     public async Task CloseAsync()
     {
-        await ForEachAsync(static (connection, cancellationToken) => connection.CloseAsync(cancellationToken));
+        byte[] disconnect = session ? s_disconnectEndingSession : s_disconnect;
+        await ForEachAsync((connection, cancellationToken) => connection.CloseAsync(disconnect, cancellationToken));
         _connections.Clear();
     }
 
@@ -240,22 +250,27 @@ internal sealed class IdleClients(Uri endpoint, EndpointKind kind) : IAsyncDispo
     }
 
     /// <summary>
-    /// Builds a CONNECT for MQTT 5 with a clean start, no keep-alive, no properties and a client id.
+    /// Builds a CONNECT for MQTT 5 with a clean start, no keep-alive, and a client id; its one property, with a
+    /// session, is a Session Expiry Interval of an hour.
     /// </summary>
     /// <param name="clientId">
     /// The client id, of at most 100 ASCII characters, so that the packet's length fits one byte.
     /// </param>
+    /// <param name="session">
+    /// Whether the connection asks for a session.
+    /// </param>
     /// <returns>
     /// The packet's bytes.
     /// </returns>
-    private static byte[] BuildConnect(string clientId)
+    private static byte[] BuildConnect(string clientId, bool session)
     {
         byte[] id = Encoding.ASCII.GetBytes(clientId);
+        byte[] properties = session ? [0x05, 0x11, 0x00, 0x00, 0x0E, 0x10] : [0x00];
         return
         [
-            0x10, (byte)(13 + id.Length),
+            0x10, (byte)(12 + properties.Length + id.Length),
             0x00, 0x04, (byte)'M', (byte)'Q', (byte)'T', (byte)'T',
-            0x05, 0x02, 0x00, 0x00, 0x00,
+            0x05, 0x02, 0x00, 0x00, .. properties,
             0x00, (byte)id.Length, .. id,
         ];
     }
@@ -428,17 +443,20 @@ internal sealed class IdleClients(Uri endpoint, EndpointKind kind) : IAsyncDispo
         /// Sends a DISCONNECT, waits for the server's close and answers it. A connection that is gone already is
         /// left as it is.
         /// </summary>
+        /// <param name="disconnect">
+        /// The DISCONNECT to send.
+        /// </param>
         /// <param name="cancellationToken">
         /// Ends the wait.
         /// </param>
         /// <returns>
         /// A task that completes when the WebSocket is closed.
         /// </returns>
-        public async Task CloseAsync(CancellationToken cancellationToken)
+        public async Task CloseAsync(byte[] disconnect, CancellationToken cancellationToken)
         {
             try
             {
-                await SendAsync(s_disconnect, cancellationToken);
+                await SendAsync(disconnect, cancellationToken);
                 while (true)
                 {
                     ValueWebSocketReceiveResult received = await socket.ReceiveAsync(_buffer.AsMemory(), cancellationToken);

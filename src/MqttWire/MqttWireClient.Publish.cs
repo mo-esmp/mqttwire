@@ -679,6 +679,12 @@ public sealed partial class MqttWireClient
 
         Debug.Assert(length == size, "The publish was measured differently from how it was written.");
 
+        // A session keeps a copy before the send path has it, so that the acknowledgement always finds it.
+        if (added is not null)
+        {
+            Session?.Keep(packetIdentifier, packet.AsSpan(0, length));
+        }
+
         // The send path writes it now or queues it, in call order, and returns the buffer once the write has ended.
         // A failed write ends the connection, which completes the record with ConnectionLost.
         if (Send(packet, length, SendKind.Publish) || reportsEnd)
@@ -845,6 +851,7 @@ public sealed partial class MqttWireClient
                 && ReferenceEquals(current, record))
             {
                 records.Remove(current);
+                Session?.Forget(packetIdentifier);
             }
         }
     }
@@ -903,12 +910,14 @@ public sealed partial class MqttWireClient
             {
                 // Released with PUBREL; the identifier and the publish slot stay in use until PUBCOMP (MQTT 4.3.3).
                 OutgoingRecords.Advance(record, RecordKind.PublishQoS2AwaitingPubComp, _time.GetTimestamp());
+                Session?.MarkReleased(ack.PacketIdentifier);
                 return RecordReply(PacketType.PubRel, ack.PacketIdentifier, MqttReasonCode.Success);
             }
 
             // Read before Remove recycles the record.
             completion = record.Completion;
             records.Remove(record);
+            Session?.Forget(ack.PacketIdentifier);
         }
 
         // A publish made with TryPublish has no completion: its exchange ends here, with nobody to tell. Otherwise the

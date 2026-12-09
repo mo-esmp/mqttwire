@@ -1,4 +1,4 @@
-using System.Net.WebSockets;
+﻿using System.Net.WebSockets;
 
 namespace MqttWire;
 
@@ -62,4 +62,14 @@ public sealed class MqttWireClientOptions
     /// wait deadlocks. Starting the dispose without waiting for it is fine.
     /// </remarks>
     public Action<MqttClientCloseInfo>? OnClosed { get; init; }
+
+    /// <summary>
+    /// Gets the session the client connects with, kept across connections, or <see langword="null"/>, the default,
+    /// for none: the client then asks for a clean start and keeps nothing, as a client without a session always has.
+    /// One client at a time uses a session: <see cref="MqttWireClient.ConnectAsync"/> of a client whose session
+    /// another client holds throws <see cref="InvalidOperationException"/>. A client holds it from its
+    /// <see cref="MqttWireClient.ConnectAsync"/> until its connection has ended, before
+    /// <see cref="OnClosed"/> is called.
+    /// </summary>
+    public MqttClientSession? Session { get; init; }
 }

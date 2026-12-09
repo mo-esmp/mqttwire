@@ -1,0 +1,319 @@
+﻿using MqttWire.Codec;
+using MqttWire.Tests.Codec;
+
+namespace MqttWire.Tests.Client;
+
+/// <summary>
+/// Tests of the client's session (the design of sessions, 5): it asks for a session with Clean Start 1 the first time
+/// and 0 after, keeps what is in flight, sends it again with DUP after a CONNACK with Session Present 1, forgets it
+/// after one with Session Present 0, and is held by one client at a time.
+/// </summary>
+public sealed class ClientSessionTests
+{
+    /// <summary>
+    /// A QoS 1 PUBLISH to <c>a/b</c> of <c>hi</c> with packet identifier 1, sent again: DUP 1.
+    /// </summary>
+    private static readonly byte[] s_publishQoS1Dup = Hex.Parse("3A 0A 00 03 61 2F 62 00 01 00 68 69");
+
+    /// <summary>
+    /// The PUBREL of packet identifier 2.
+    /// </summary>
+    private static readonly byte[] s_pubRel2 = Hex.Parse("62 02 00 02");
+
+    /// <summary>
+    /// The payload the tests publish.
+    /// </summary>
+    private static readonly byte[] s_hi = "hi"u8.ToArray();
+
+    /// <summary>
+    /// Proves that the constructor refuses an interval that is not more than zero, not whole seconds, or over
+    /// 4,294,967,295 seconds.
+    /// </summary>
+    /// <param name="ticks">
+    /// The interval, in ticks.
+    /// </param>
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-10_000_000L)]
+    [InlineData(15_000_000L)]
+    [InlineData((uint.MaxValue + 1L) * 10_000_000L)]
+    public void Constructor_InvalidInterval_Throws(long ticks)
+    {
+        // Arrange
+        TimeSpan interval = TimeSpan.FromTicks(ticks);
+
+        // Act
+        Action create = () => _ = new MqttClientSession(interval);
+
+        // Assert
+        create.ShouldThrow<ArgumentOutOfRangeException>();
+    }
+
+    /// <summary>
+    /// Proves that a client with a new session connects with Clean Start 1 and the session's interval.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_NewSession_AsksCleanStart1WithTheInterval()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness harness = ClientHarness.Create(session: session);
+
+        // Act
+        MqttConnectAck ack = await harness.ConnectAsync(ClientPackets.ConnAckAccepted);
+
+        // Assert
+        ConnectPacket connect = DecodeConnect(harness.NextPacket());
+        connect.CleanStart.ShouldBeTrue();
+        connect.Properties.TryGetInteger(PropertyId.SessionExpiryInterval, out uint expiry).ShouldBeTrue();
+        expiry.ShouldBe(300u);
+        ack.IsConnected.ShouldBeTrue();
+        ack.SessionPresent.ShouldBeFalse();
+        session.GrantedExpiryInterval.ShouldBe(TimeSpan.FromMinutes(5));
+    }
+
+    /// <summary>
+    /// Proves that a client connects with Clean Start 0 once its session has connected before.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionUsedBefore_AsksCleanStart0()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        await LoseConnectionAsync(await ConnectedAsync(session));
+        ClientHarness second = ClientHarness.Create(session: session);
+
+        // Act
+        MqttConnectAck ack = await second.ConnectAsync(ClientPackets.ConnAckSessionPresent);
+
+        // Assert
+        DecodeConnect(second.NextPacket()).CleanStart.ShouldBeFalse();
+        ack.IsConnected.ShouldBeTrue();
+        ack.SessionPresent.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that after a CONNACK with Session Present 1 the client sends the PUBREL of a publish past its PUBREC
+    /// first, then the publish that had no PUBACK again with DUP 1 and its identifier, and that a new publish takes an
+    /// identifier not in use.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionPresent1_SendsPubRelThenPublishesWithDup()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = await ConnectedAsync(session);
+        _ = first.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+        _ = first.Client.PublishAsync("a/b", s_hi, MqttQoS.ExactlyOnce);
+        first.Link.Deliver(Hex.Parse("50 02 00 02"));
+        await LoseConnectionAsync(first);
+        ClientHarness second = ClientHarness.Create(session: session);
+
+        // Act
+        await second.ConnectAsync(ClientPackets.ConnAckSessionPresent);
+        _ = second.NextPacket();
+        byte[] pubRel = second.NextPacket();
+        byte[] publish = second.NextPacket();
+        _ = second.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+        byte[] next = second.NextPacket();
+
+        // Assert
+        pubRel.ShouldBe(s_pubRel2);
+        publish.ShouldBe(s_publishQoS1Dup);
+        next.ShouldBe(Hex.Parse("32 0A 00 03 61 2F 62 00 03 00 68 69"));
+        session.KeptCount.ShouldBe(3);
+    }
+
+    /// <summary>
+    /// Proves that the acknowledgements of what was sent again end their exchanges, and the session keeps nothing
+    /// more.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Acknowledgement_OfWhatWasSentAgain_FreesTheSession()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = await ConnectedAsync(session);
+        _ = first.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+        _ = first.Client.PublishAsync("a/b", s_hi, MqttQoS.ExactlyOnce);
+        first.Link.Deliver(Hex.Parse("50 02 00 02"));
+        await LoseConnectionAsync(first);
+        CountingPool pool = new();
+        ClientHarness second = ClientHarness.Create(pool: pool, session: session);
+        await second.ConnectAsync(ClientPackets.ConnAckSessionPresent);
+
+        // Act
+        second.Link.Deliver(ClientPackets.PubAck1);
+        second.Link.Deliver(Hex.Parse("70 02 00 02"));
+        int kept = session.KeptCount;
+        await LoseConnectionAsync(second);
+
+        // Assert
+        kept.ShouldBe(0);
+        session.KeptCount.ShouldBe(0);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a CONNACK with Session Present 0 clears the session: nothing is sent again, and the next connect
+    /// after it asks Clean Start 0 with nothing kept.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionPresent0_ForgetsWhatWasKept()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = await ConnectedAsync(session);
+        _ = first.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+        await LoseConnectionAsync(first);
+        ClientHarness second = ClientHarness.Create(session: session);
+
+        // Act
+        await second.ConnectAsync(ClientPackets.ConnAckAccepted);
+        _ = second.NextPacket();
+        _ = second.Client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce);
+
+        // Assert
+        second.NextPacket().ShouldBe(ClientPackets.PublishQoS0);
+        session.KeptCount.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a QoS 2 message received before the connection was lost, without its PUBREL, is not handed to the
+    /// application again when the server sends it again on the resumed connection.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Receive_QoS2SentAgainAfterResumption_IsNotHandedOverTwice()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        int messages = 0;
+        ClientHarness first = ClientHarness.Create(
+            onMessage: (in MqttPublish _) => Interlocked.Increment(ref messages), session: session);
+        await first.ConnectAsync(ClientPackets.ConnAckAccepted);
+        first.Link.Deliver(ClientPackets.PublishQoS2Id7);
+        await LoseConnectionAsync(first);
+        ClientHarness second = ClientHarness.Create(
+            onMessage: (in MqttPublish _) => Interlocked.Increment(ref messages), session: session);
+        await second.ConnectAsync(ClientPackets.ConnAckSessionPresent);
+        _ = second.NextPacket();
+
+        // Act
+        second.Link.Deliver(ClientPackets.PublishQoS2Id7Dup);
+        byte[] pubRec = second.NextPacket();
+
+        // Assert
+        pubRec.ShouldBe(ClientPackets.PubRec7);
+        messages.ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that a session is held by one client at a time: a second client's <c>ConnectAsync</c> throws while the
+    /// first is connected, and nothing changes.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionHeldByAConnectedClient_Throws()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = await ConnectedAsync(session);
+        ClientHarness second = ClientHarness.Create(session: session);
+
+        // Act
+        Func<Task> connect = () => second.Client.ConnectAsync();
+
+        // Assert
+        await connect.ShouldThrowAsync<InvalidOperationException>();
+        first.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a client without a session asks for none: Clean Start 1 and no Session Expiry Interval.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_NoSession_AsksForNone()
+    {
+        // Arrange
+        ClientHarness harness = ClientHarness.Create();
+
+        // Act
+        await harness.ConnectAsync(ClientPackets.ConnAckAccepted);
+
+        // Assert
+        ConnectPacket connect = DecodeConnect(harness.NextPacket());
+        connect.CleanStart.ShouldBeTrue();
+        connect.Properties.TryGetInteger(PropertyId.SessionExpiryInterval, out _).ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Connects a client with a session, and takes its CONNECT.
+    /// </summary>
+    /// <param name="session">
+    /// The session.
+    /// </param>
+    /// <returns>
+    /// The connected client's harness.
+    /// </returns>
+    private static async Task<ClientHarness> ConnectedAsync(MqttClientSession session)
+    {
+        ClientHarness harness = ClientHarness.Create(session: session);
+        await harness.ConnectAsync(ClientPackets.ConnAckAccepted);
+        _ = harness.NextPacket();
+        return harness;
+    }
+
+    /// <summary>
+    /// Ends a client's link from the server's side and waits until the client has reported the end, by which time
+    /// its session is free.
+    /// </summary>
+    /// <param name="harness">
+    /// The client's harness.
+    /// </param>
+    /// <returns>
+    /// A task that completes once the client has closed.
+    /// </returns>
+    private static async Task LoseConnectionAsync(ClientHarness harness)
+    {
+        harness.Link.EndFromPeer();
+        await harness.Client.DisposeAsync().AsTask().Within("The client's end");
+    }
+
+    /// <summary>
+    /// Decodes a CONNECT the client wrote.
+    /// </summary>
+    /// <param name="packet">
+    /// The packet.
+    /// </param>
+    /// <returns>
+    /// The decoded CONNECT.
+    /// </returns>
+    private static ConnectPacket DecodeConnect(byte[] packet)
+    {
+        ConnectCodec.TryDecode(packet, out ConnectPacket connect).ShouldBe(MqttReasonCode.Success);
+        return connect;
+    }
+}

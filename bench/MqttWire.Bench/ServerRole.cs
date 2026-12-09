@@ -96,10 +96,13 @@ internal static class ServerRole
     /// <param name="tls">
     /// Whether Kestrel serves TLS, with a self-signed certificate made in memory.
     /// </param>
+    /// <param name="session">
+    /// Whether the server keeps sessions, for up to an hour.
+    /// </param>
     /// <returns>
     /// A task that completes when the host has stopped.
     /// </returns>
-    public static async Task RunAsync(int port, bool tls)
+    public static async Task RunAsync(int port, bool tls, bool session)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
 
@@ -112,7 +115,13 @@ internal static class ServerRole
                 listen.UseHttps(CreateCertificate());
             }
         }));
-        builder.Services.AddMqttWireServer<NothingHandler>();
+        builder.Services.AddMqttWireServer<NothingHandler>(options =>
+        {
+            if (session)
+            {
+                options.MaxSessionExpiryInterval = TimeSpan.FromHours(1);
+            }
+        });
 
         WebApplication app = builder.Build();
         app.UseWebSockets();

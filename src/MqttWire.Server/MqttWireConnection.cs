@@ -606,7 +606,9 @@ public sealed partial class MqttWireConnection
     /// is aborted instead, so a client that is not reading is never waited for. A connection that is not admitted yet
     /// (the call comes from inside <see cref="IMqttWireHandler.OnAdmit"/>) is aborted too, with no packet.
     /// <see cref="IMqttWireHandler.OnClosed"/> then reports <see cref="MqttCloseReason.ClosedByHost"/>, unless the
-    /// connection was already ending for another reason, which it keeps.
+    /// connection was already ending for another reason, which it keeps. On a connection with a session it ends the
+    /// session: its current link closes as above, or, while the client is away, the session ends at once and
+    /// <see cref="IMqttWireHandler.OnClosed"/> is queued to the thread pool.
     /// </summary>
     /// <param name="reason">
     /// The reason code to send to the client in DISCONNECT, when one is sent.
@@ -620,6 +622,12 @@ public sealed partial class MqttWireConnection
     public void Close(MqttReasonCode reason, string? reasonString = null)
     {
         ReasonStrings.ThrowIfNotEncodable(reasonString: reasonString, paramName: nameof(reasonString));
+        if (_session is { } session)
+        {
+            CloseSession(session, reason, ReasonStrings.Cut(reasonString));
+            return;
+        }
+
         BeginClose(CloseCause.ClosedByHost, reason, ReasonStrings.Cut(reasonString));
     }
 

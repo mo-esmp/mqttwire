@@ -218,6 +218,19 @@ public sealed partial class MqttWireClient
         closeTimer?.Dispose();
         keepAliveTimer?.Dispose();
         CompleteInFlightRequests();
+
+        // The session keeps what it needs from this connection and is free for the next client before OnClosed, from
+        // which the next client may connect.
+        if (Session is { } session)
+        {
+            if (wasConnected)
+            {
+                session.SaveIncoming(_incomingQoS2);
+            }
+
+            session.Release(this);
+        }
+
         _receive.Clear();
 
         // Answers still waiting are not sent once the end is recorded; their buffer goes back here.

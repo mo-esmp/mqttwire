@@ -265,8 +265,8 @@ internal static class ConnectCodec
     }
 
     /// <summary>
-    /// Writes a CONNECT packet: protocol 5, clean start, no Will, a Receive Maximum and, when given, a Maximum Packet
-    /// Size after it.
+    /// Writes a CONNECT packet: protocol 5, Clean Start as <see cref="ConnectFields.ResumeSession"/> says, no Will, a
+    /// Session Expiry Interval when given, a Receive Maximum and, when given, a Maximum Packet Size after it.
     /// </summary>
     /// <param name="destination">
     /// Where to write; it must hold at least <see cref="GetSize"/> bytes.
@@ -300,7 +300,7 @@ internal static class ConnectCodec
         int headerLength = PacketHeader.Write(destination, PacketType.Connect, 0, remainingLength);
         MqttWriter writer = new(destination[headerLength..]);
 
-        byte flags = CleanStartFlag;
+        byte flags = fields.ResumeSession ? (byte)0 : CleanStartFlag;
         if (fields.UserName is not null)
         {
             flags |= UserNameFlag;
@@ -316,6 +316,11 @@ internal static class ConnectCodec
         writer.WriteByte(flags);
         writer.WriteUInt16(fields.KeepAliveSeconds);
         writer.WriteVariableByteInteger(propertiesLength);
+        if (fields.SessionExpiryInterval is uint sessionExpiryInterval)
+        {
+            PropertyWriter.WriteUInt32(ref writer, PropertyId.SessionExpiryInterval, sessionExpiryInterval);
+        }
+
         PropertyWriter.WriteUInt16(ref writer, PropertyId.ReceiveMaximum, fields.ReceiveMaximum);
         if (fields.MaximumPacketSize is uint maximumPacketSize)
         {
@@ -371,6 +376,11 @@ internal static class ConnectCodec
         }
 
         propertiesLength = PropertyWriter.UInt16Size;
+        if (fields.SessionExpiryInterval is not null)
+        {
+            propertiesLength += PropertyWriter.UInt32Size;
+        }
+
         if (fields.MaximumPacketSize is not null)
         {
             propertiesLength += PropertyWriter.UInt32Size;

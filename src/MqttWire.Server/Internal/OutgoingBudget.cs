@@ -86,6 +86,23 @@ internal sealed class OutgoingBudget
     }
 
     /// <summary>
+    /// Counts bytes without a check: what a session parked while its client was away, which enters the total when a
+    /// new link takes it over (the design of sessions, 4.5). The total may pass the limit by that much, at most
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>; until it is back under, every <see cref="TryCharge"/>
+    /// fails and the server's relief makes room as usual.
+    /// </summary>
+    /// <param name="bytes">
+    /// The bytes, at least 0.
+    /// </param>
+    public void ChargeOver(int bytes)
+    {
+        if (bytes != 0)
+        {
+            Interlocked.Add(ref _total, bytes);
+        }
+    }
+
+    /// <summary>
     /// Takes counted bytes away; 0 costs nothing.
     /// </summary>
     /// <param name="bytes">

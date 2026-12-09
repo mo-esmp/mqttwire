@@ -26,6 +26,13 @@ public static class Program
     public const string MaxPublishPayloadBytesKey = "max-publish-payload-bytes";
 
     /// <summary>
+    /// The configuration key, or <c>--max-session-expiry-seconds</c> argument, that sets
+    /// <see cref="MqttWireServerOptions.MaxSessionExpiryInterval"/>, in seconds; without it the host keeps no
+    /// session, the server's default.
+    /// </summary>
+    public const string MaxSessionExpirySecondsKey = "max-session-expiry-seconds";
+
+    /// <summary>
     /// The line on standard input that stops the host when it runs as a program.
     /// </summary>
     public const string StopCommand = "STOP";
@@ -93,11 +100,18 @@ public static class Program
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
         string? maxPublishPayloadBytes = builder.Configuration[MaxPublishPayloadBytesKey];
+        string? maxSessionExpirySeconds = builder.Configuration[MaxSessionExpirySecondsKey];
         builder.Services.AddMqttWireServer<ExactTopicHandler>(options =>
         {
             if (maxPublishPayloadBytes is not null)
             {
                 options.MaxPublishPayloadBytes = int.Parse(maxPublishPayloadBytes, CultureInfo.InvariantCulture);
+            }
+
+            if (maxSessionExpirySeconds is not null)
+            {
+                options.MaxSessionExpiryInterval =
+                    TimeSpan.FromSeconds(uint.Parse(maxSessionExpirySeconds, CultureInfo.InvariantCulture));
             }
         });
         return builder;

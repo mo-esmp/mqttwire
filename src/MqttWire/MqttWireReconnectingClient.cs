@@ -1,4 +1,4 @@
-using System.Buffers;
+﻿using System.Buffers;
 using MqttWire.Client;
 using MqttWire.Codec;
 using MqttWire.Link;
@@ -110,6 +110,18 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     private readonly Dictionary<string, SubscribesInFlight> _subscribesInFlight = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// The session every attempt connects with, or <see langword="null"/> when
+    /// <see cref="MqttWireReconnectOptions.SessionExpiryInterval"/> is zero.
+    /// </summary>
+    private readonly MqttClientSession? _session;
+
+    /// <summary>
+    /// The filters remembered when the last connection with a session ended, which the server keeps with the
+    /// session; <see langword="null"/> before, and without a session. Under <see cref="_gate"/>.
+    /// </summary>
+    private List<string>? _sessionFilters;
+
+    /// <summary>
     /// The connection the application's requests go to, from just before <c>OnConnected</c> until the cycle sees
     /// the connection end; otherwise <see langword="null"/>.
     /// </summary>
@@ -208,6 +220,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(options), options.MaxDelay, "The maximum delay must be at least the initial delay and at most 4,294,967,294 milliseconds.");
         }
 
+        _session = CreateSession(options.SessionExpiryInterval);
         _options = options;
         _connector = connector;
         _time = timeProvider;
@@ -739,6 +752,35 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         or MqttReasonCode.Banned;
 
     /// <summary>
+    /// Creates the session of a reconnecting client.
+    /// </summary>
+    /// <param name="expiryInterval">
+    /// <see cref="MqttWireReconnectOptions.SessionExpiryInterval"/>.
+    /// </param>
+    /// <returns>
+    /// The session, or <see langword="null"/> for an interval of zero.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The interval is negative, not whole seconds, or over 4,294,967,295 seconds.
+    /// </exception>
+    private static MqttClientSession? CreateSession(TimeSpan expiryInterval)
+    {
+        if (expiryInterval == TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        if (expiryInterval < TimeSpan.Zero || expiryInterval.Ticks % TimeSpan.TicksPerSecond != 0
+            || expiryInterval.Ticks / TimeSpan.TicksPerSecond > uint.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(expiryInterval), expiryInterval,
+                "The session expiry interval must be zero, or whole seconds up to 4,294,967,295 seconds.");
+        }
+
+        return new MqttClientSession(expiryInterval);
+    }
+
+    /// <summary>
     /// Checks the options the <c>ClientOptions</c> callback returned for one connection.
     /// </summary>
     /// <param name="clientOptions">
@@ -752,15 +794,23 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// </exception>
     /// <exception cref="ArgumentException">
     /// The options set <see cref="MqttWireClientOptions.OnMessage"/> or <see cref="MqttWireClientOptions.OnClosed"/>,
-    /// which the reconnecting client must own.
+    /// which the reconnecting client must own, or <see cref="MqttWireClientOptions.Session"/> when the reconnecting
+    /// client has a session of its own.
     /// </exception>
-    private static MqttWireClientOptions CheckClientOptions(MqttWireClientOptions? clientOptions)
+    private MqttWireClientOptions CheckClientOptions(MqttWireClientOptions? clientOptions)
     {
         ArgumentNullException.ThrowIfNull(clientOptions);
         if (clientOptions.OnMessage is not null || clientOptions.OnClosed is not null)
         {
             throw new ArgumentException(
                 "The options of a reconnecting client's connection must leave OnMessage and OnClosed null; set them on MqttWireReconnectOptions.",
+                nameof(clientOptions));
+        }
+
+        if (_session is not null && clientOptions.Session is not null)
+        {
+            throw new ArgumentException(
+                "The options of a reconnecting client's connection must leave Session null when MqttWireReconnectOptions.SessionExpiryInterval is set.",
                 nameof(clientOptions));
         }
 
@@ -1044,16 +1094,9 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     private async Task<(AttemptEnd End, MqttConnectAck? Refusal)> AttemptAsync(bool isReconnect, CancellationToken stop)
     {
         TaskCompletionSource<MqttClientCloseInfo> closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        MqttWireClient client;
-        try
+        MqttWireClient? client = await CreateClientAsync(closed, stop).ConfigureAwait(false);
+        if (client is null)
         {
-            MqttWireClientOptions clientOptions = CheckClientOptions(await _options.ClientOptions(stop).ConfigureAwait(false));
-            client = new MqttWireClient(clientOptions, _forwardMessage, info => closed.TrySetResult(info), _connector, _time, ArrayPool<byte>.Shared);
-        }
-        catch (Exception exception)
-        {
-            stop.ThrowIfCancellationRequested();
-            ReportError(exception);
             return (AttemptEnd.Failed, null);
         }
 
@@ -1079,7 +1122,10 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
                     : (AttemptEnd.Failed, null);
             }
 
-            (bool resubscribed, List<string>? granted) = await ResubscribeAsync(client, stop).ConfigureAwait(false);
+            // With Session Present 1 the server kept the subscriptions: none is made again.
+            (bool resubscribed, List<string>? granted) = ack.SessionPresent
+                ? (true, TakeSessionFilters())
+                : await ResubscribeAsync(client, stop).ConfigureAwait(false);
             if (!resubscribed)
             {
                 return (AttemptEnd.Failed, null);
@@ -1101,6 +1147,41 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         {
             // Waits until the client has finished, so no OnMessage comes after it; a second call only waits.
             await client.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Creates the client of one attempt, with the options the <c>ClientOptions</c> callback returns and the
+    /// reconnecting client's session.
+    /// </summary>
+    /// <param name="closed">
+    /// Completes with the client's <c>OnClosed</c>.
+    /// </param>
+    /// <param name="stop">
+    /// Stops the attempt.
+    /// </param>
+    /// <returns>
+    /// The client, or <see langword="null"/> when the callback or the options failed, which was reported with
+    /// <c>OnCallbackError</c>.
+    /// </returns>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="stop"/> was cancelled.
+    /// </exception>
+    private async Task<MqttWireClient?> CreateClientAsync(TaskCompletionSource<MqttClientCloseInfo> closed, CancellationToken stop)
+    {
+        try
+        {
+            MqttWireClientOptions clientOptions = CheckClientOptions(await _options.ClientOptions(stop).ConfigureAwait(false));
+            return new MqttWireClient(clientOptions, _forwardMessage, info => closed.TrySetResult(info), _connector, _time, ArrayPool<byte>.Shared)
+            {
+                Session = _session,
+            };
+        }
+        catch (Exception exception)
+        {
+            stop.ThrowIfCancellationRequested();
+            ReportError(exception);
+            return null;
         }
     }
 
@@ -1136,6 +1217,14 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         }
 
         _current = null;
+        if (_session is not null)
+        {
+            lock (_gate)
+            {
+                _sessionFilters = [.. _subscriptions.Keys];
+            }
+        }
+
         await client.DisposeAsync().ConfigureAwait(false);
 
         // The client calls OnClosed for a connection that connected before its dispose completes; this only keeps
@@ -1145,6 +1234,23 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         if (stopping)
         {
             throw new OperationCanceledException(stop);
+        }
+    }
+
+    /// <summary>
+    /// Takes the filters the server kept with a resumed session, for <see cref="PublishConnection"/>, which
+    /// unsubscribes on the new connection those the application unsubscribed while it was away.
+    /// </summary>
+    /// <returns>
+    /// The filters, or <see langword="null"/> for none.
+    /// </returns>
+    private List<string>? TakeSessionFilters()
+    {
+        lock (_gate)
+        {
+            List<string>? filters = _sessionFilters;
+            _sessionFilters = null;
+            return filters;
         }
     }
 

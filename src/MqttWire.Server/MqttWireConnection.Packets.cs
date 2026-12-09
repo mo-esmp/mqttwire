@@ -121,7 +121,7 @@ public sealed partial class MqttWireConnection
         MqttPublishResult result;
         try
         {
-            result = _server.Handler.OnPublish(this, message);
+            result = _server.Handler.OnPublish(HostConnection, message);
         }
         catch (Exception exception)
         {
@@ -258,7 +258,7 @@ public sealed partial class MqttWireConnection
             MqttSubscribeResult result;
             try
             {
-                result = _server.Handler.OnSubscribe(this, Encoding.UTF8.GetString(subscription.TopicFilter), options);
+                result = _server.Handler.OnSubscribe(HostConnection, Encoding.UTF8.GetString(subscription.TopicFilter), options);
             }
             catch (Exception exception)
             {
@@ -324,7 +324,7 @@ public sealed partial class MqttWireConnection
 
             try
             {
-                _server.Handler.OnUnsubscribe(this, Encoding.UTF8.GetString(filter));
+                _server.Handler.OnUnsubscribe(HostConnection, Encoding.UTF8.GetString(filter));
             }
             catch (Exception exception)
             {
@@ -381,6 +381,15 @@ public sealed partial class MqttWireConnection
         if (code != MqttReasonCode.Success)
         {
             CloseUndecodable(code);
+            return false;
+        }
+
+        // A Session Expiry Interval replaces the session's; asking for one after a CONNECT that had none is a
+        // protocol error (MQTT-3.14.2-2).
+        if (disconnect.Properties.TryGetInteger(PropertyId.SessionExpiryInterval, out uint sessionExpiry)
+            && !ApplyDisconnectSessionExpiry(sessionExpiry))
+        {
+            BeginClose(CloseCause.ProtocolError, MqttReasonCode.ProtocolError, reasonString: null);
             return false;
         }
 

@@ -278,6 +278,12 @@ public sealed partial class MqttWireConnection
     /// </summary>
     private void EndRun()
     {
+        if (_session is { } session)
+        {
+            EndSessionRun(session);
+            return;
+        }
+
         ConnectionRegistry registry = _server.Registry;
         registry.RemoveFromTable(this);
         _state = ConnectionState.Closed;

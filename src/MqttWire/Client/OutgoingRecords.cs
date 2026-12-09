@@ -194,6 +194,40 @@ internal sealed class OutgoingRecords(int publishLimit)
     }
 
     /// <summary>
+    /// Gets the most publishes in flight at once: the server's Receive Maximum, within the client's own limit.
+    /// </summary>
+    public int PublishLimit => publishLimit;
+
+    /// <summary>
+    /// Puts back in use the identifier of a publish a resumed session sends again, or releases again: a record with
+    /// that identifier, no completion, since the publish's caller was told when its connection was lost, and the
+    /// phase it had. Called before any other record is added, with an identifier not in use.
+    /// </summary>
+    /// <param name="packetIdentifier">
+    /// The identifier.
+    /// </param>
+    /// <param name="kind">
+    /// The publish's phase.
+    /// </param>
+    /// <param name="now">
+    /// The time, a timestamp of the client's clock.
+    /// </param>
+    public void AddKept(ushort packetIdentifier, RecordKind kind, long now)
+    {
+        if (!_recordPool.TryPop(result: out OutgoingRecord? record))
+        {
+            record = new OutgoingRecord();
+        }
+
+        record.PacketIdentifier = packetIdentifier;
+        record.Kind = kind;
+        record.PhaseStartedAt = now;
+        record.Completion = null;
+        _records[packetIdentifier] = record;
+        PublishesInFlight++;
+    }
+
+    /// <summary>
     /// Finds the record of a packet identifier.
     /// </summary>
     /// <param name="packetIdentifier">

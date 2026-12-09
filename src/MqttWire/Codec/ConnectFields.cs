@@ -1,8 +1,8 @@
 ﻿namespace MqttWire.Codec;
 
 /// <summary>
-/// What the client writes into a CONNECT: protocol 5, clean start, no Will, a Receive Maximum and, when given, a
-/// Maximum Packet Size.
+/// What the client writes into a CONNECT: protocol 5, Clean Start 1 unless a session is resumed, no Will, a Session
+/// Expiry Interval when given, a Receive Maximum and, when given, a Maximum Packet Size.
 /// </summary>
 internal readonly ref struct ConnectFields
 {
@@ -25,6 +25,18 @@ internal readonly ref struct ConnectFields
     /// The keep-alive interval in seconds.
     /// </summary>
     public ushort KeepAliveSeconds { get; init; }
+
+    /// <summary>
+    /// Whether to write Clean Start 0, which asks the server to resume the session it keeps for the client id
+    /// (MQTT 5, 3.1.2.4); <see langword="false"/>, the default, writes Clean Start 1.
+    /// </summary>
+    public bool ResumeSession { get; init; }
+
+    /// <summary>
+    /// The Session Expiry Interval property in seconds, or <see langword="null"/>, the default, to leave the property
+    /// out, which the server takes as 0: the session ends with the connection (MQTT 5, 3.1.2.11.2).
+    /// </summary>
+    public uint? SessionExpiryInterval { get; init; }
 
     /// <summary>
     /// The Receive Maximum property: how many QoS 1 and 2 publications the client accepts at once. The client

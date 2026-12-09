@@ -83,6 +83,21 @@ public sealed class MqttConnectRequest
     public IPEndPoint? RemoteEndPoint { get; }
 
     /// <summary>
+    /// Gets a value indicating whether the CONNECT asked for a clean start: <see langword="false"/> when it asked to
+    /// resume the session the server keeps for the client id. Whether a session is resumed is decided in the
+    /// admission step, and <see cref="MqttWireConnection.SessionPresent"/> tells the host in
+    /// <see cref="IMqttWireHandler.OnAdmit"/>.
+    /// </summary>
+    public bool CleanStart { get; internal init; } = true;
+
+    /// <summary>
+    /// Gets the Session Expiry Interval the CONNECT asked for, before the server caps it to
+    /// <see cref="MqttWireServerOptions.MaxSessionExpiryInterval"/>; <see cref="TimeSpan.Zero"/> when it asked for
+    /// none, and 4,294,967,295 seconds for a session that never expires.
+    /// </summary>
+    public TimeSpan SessionExpiryInterval { get; internal init; }
+
+    /// <summary>
     /// Gets a value indicating whether the WebSocket request came over HTTPS, as the request itself says
     /// (<see cref="HttpRequest.IsHttps"/>).
     /// </summary>

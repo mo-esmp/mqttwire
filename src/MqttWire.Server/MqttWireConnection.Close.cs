@@ -207,8 +207,14 @@ public sealed partial class MqttWireConnection
     private void DetachWaiting(out WaitingDeliveries? waiting, out ControlBuffer control)
     {
         Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
-        waiting = _waiting;
-        _waiting = null;
+        // A session's link keeps its queue for the end of its run, which parks it or drops it (EndSessionRun).
+        waiting = null;
+        if (_session is null)
+        {
+            waiting = _waiting;
+            _waiting = null;
+        }
+
         control = _control;
         _control = default;
         _outgoingBytes = _writingBytes;
@@ -341,16 +347,22 @@ public sealed partial class MqttWireConnection
     /// </returns>
     internal static bool TryNarrow(CloseCause cause, out MqttCloseReason reason)
     {
-        if (cause <= CloseCause.ServerStopping)
+        if (cause <= CloseCause.SessionExpired)
         {
             reason = (MqttCloseReason)cause;
             return true;
         }
 
-        if (cause == CloseCause.ServerOutgoingLimitPassed)
+        switch (cause)
         {
-            reason = MqttCloseReason.OutgoingLimitPassed;
-            return true;
+            case CloseCause.ServerOutgoingLimitPassed:
+                reason = MqttCloseReason.OutgoingLimitPassed;
+                return true;
+
+            case CloseCause.SessionMoved:
+                // Never an end of the session; should it reach the host all the same, it was taken over.
+                reason = MqttCloseReason.TakenOver;
+                return true;
         }
 
         reason = MqttCloseReason.ConnectionLost;

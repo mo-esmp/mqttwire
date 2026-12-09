@@ -8,8 +8,14 @@
 /// an idle connection holds none. It is not thread-safe: the connection's lock guards it. The arrays grow by
 /// doubling and keep their storage while the object is pooled; a record holds no reference, so a cleared object
 /// keeps nothing alive. The packet identifier counter of the deliveries is not here but the owner's, passed to
-/// <see cref="AddDelivery"/>, so that it outlives the pooled object and is never carried to another owner.
+/// <see cref="AddDelivery(ExchangePhase, long, ref ushort, in PendingDelivery)"/>, so that it outlives the pooled object and is never carried to another owner.
 /// </summary>
+/// <remarks>
+/// For a connection with a session (the design of sessions, 4.5) it also keeps, beside each delivery's record, the
+/// message of that delivery until its PUBACK or PUBREC, so that the delivery can be sent again on the session's next
+/// link; and the order the records are to be sent again in (<see cref="ExchangeRecord.Sequence"/>). For any other
+/// connection it keeps no message, and its array of messages is never made.
+/// </remarks>
 internal sealed class ExchangeRecords
 {
     /// <summary>
@@ -23,6 +29,11 @@ internal sealed class ExchangeRecords
     private const int MaxRecords = ServerLimits.ReceiveMaximum;
 
     /// <summary>
+    /// The message <see cref="MessageAt"/> gives for a record that has none kept: the default value, never written.
+    /// </summary>
+    private static readonly PendingDelivery s_none;
+
+    /// <summary>
     /// The records of the client's QoS 2 publishes, in no order; the first <see cref="IncomingCount"/> are in use.
     /// </summary>
     private ExchangeRecord[] _incoming = [];
@@ -31,6 +42,17 @@ internal sealed class ExchangeRecords
     /// The records of the server's deliveries, in no order; the first <see cref="DeliveryCount"/> are in use.
     /// </summary>
     private ExchangeRecord[] _deliveries = [];
+
+    /// <summary>
+    /// The messages of the deliveries, at the index of their record, while <see cref="KeepsMessages"/>; the default
+    /// value where none is kept (a delivery past its PUBREC). Made with the first message kept, and empty until then.
+    /// </summary>
+    private PendingDelivery[] _messages = [];
+
+    /// <summary>
+    /// The next <see cref="ExchangeRecord.Sequence"/> to give.
+    /// </summary>
+    private uint _nextSequence;
 
     /// <summary>
     /// Gets the number of the client's QoS 2 publishes that wait for their PUBREL.
@@ -46,6 +68,23 @@ internal sealed class ExchangeRecords
     /// Gets a value indicating whether no record is held.
     /// </summary>
     public bool IsEmpty => IncomingCount == 0 && DeliveryCount == 0;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the messages of the deliveries are kept, for a connection with a
+    /// session; set by the connection when it takes the object from the pool, and cleared when the object goes back.
+    /// </summary>
+    public bool KeepsMessages { get; set; }
+
+    /// <summary>
+    /// Gets the bytes of the messages kept (<see cref="PendingDelivery.Charge"/> of each), which count against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> until their acknowledgement; 0 when none is kept.
+    /// </summary>
+    public int HeldBytes { get; private set; }
+
+    /// <summary>
+    /// Gets the number of deliveries that are still to be sent again on a resumed session's new link.
+    /// </summary>
+    public int ResendCount { get; private set; }
 
     /// <summary>
     /// Gets the earliest <see cref="ExchangeRecord.EnteredAt"/> of every record, in both arrays; 0 when no record is
@@ -179,6 +218,9 @@ internal sealed class ExchangeRecords
     /// The owner's counter: the last identifier it handed out, or 0 before the first, so that the first is 1. Set
     /// to the identifier handed out; unchanged when this throws.
     /// </param>
+    /// <param name="message">
+    /// The delivery's message, kept beside the record when <see cref="KeepsMessages"/>, and otherwise not looked at.
+    /// </param>
     /// <returns>
     /// The delivery's packet identifier.
     /// </returns>
@@ -186,9 +228,15 @@ internal sealed class ExchangeRecords
     /// <see cref="ServerLimits.ReceiveMaximum"/> records are held already (a caller bug: the client's window is full
     /// before that); nothing changes.
     /// </exception>
-    public ushort AddDelivery(ExchangePhase phase, long now, ref ushort lastIdentifier)
+    public ushort AddDelivery(ExchangePhase phase, long now, ref ushort lastIdentifier, in PendingDelivery message)
     {
         _deliveries = Add(_deliveries, DeliveryCount);
+        if (KeepsMessages && _messages.Length < _deliveries.Length)
+        {
+            // Grown with the records, so that a message always has the index of its record.
+            Array.Resize(ref _messages, _deliveries.Length);
+        }
+
         ushort identifier = Next(lastIdentifier);
         while (IndexOf(_deliveries, DeliveryCount, identifier) >= 0)
         {
@@ -196,11 +244,155 @@ internal sealed class ExchangeRecords
         }
 
         lastIdentifier = identifier;
+        if (KeepsMessages)
+        {
+            _messages[DeliveryCount] = message;
+            HeldBytes += message.Charge;
+        }
+
         _deliveries[DeliveryCount++] = new ExchangeRecord
         {
-            PacketIdentifier = identifier, Phase = phase, EnteredAt = now,
+            PacketIdentifier = identifier, Phase = phase, Sequence = _nextSequence++, EnteredAt = now,
         };
         return identifier;
+    }
+
+    /// <summary>
+    /// Adds the record of a delivery whose message is not kept, as <see cref="AddDelivery(ExchangePhase, long, ref ushort, in PendingDelivery)"/>
+    /// does.
+    /// </summary>
+    /// <param name="phase">
+    /// The delivery's phase.
+    /// </param>
+    /// <param name="now">
+    /// The time, a timestamp of the server's clock.
+    /// </param>
+    /// <param name="lastIdentifier">
+    /// The owner's counter.
+    /// </param>
+    /// <returns>
+    /// The delivery's packet identifier.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// <see cref="ServerLimits.ReceiveMaximum"/> records are held already; nothing changes.
+    /// </exception>
+    public ushort AddDelivery(ExchangePhase phase, long now, ref ushort lastIdentifier) =>
+        AddDelivery(phase, now, ref lastIdentifier, s_none);
+
+    /// <summary>
+    /// Gets the message kept for a delivery.
+    /// </summary>
+    /// <param name="index">
+    /// The index of the delivery's record.
+    /// </param>
+    /// <returns>
+    /// The message; the default value when none is kept for it.
+    /// </returns>
+    public ref readonly PendingDelivery MessageAt(int index)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, DeliveryCount);
+        return ref index < _messages.Length ? ref _messages[index] : ref s_none;
+    }
+
+    /// <summary>
+    /// Lets go of the message of a QoS 2 delivery whose PUBREC came, which from now on is sent again as a PUBREL
+    /// alone, and gives the record its place among the PUBRELs, after every PUBREC that came before.
+    /// </summary>
+    /// <param name="index">
+    /// The index of the delivery's record, now waiting for PUBCOMP.
+    /// </param>
+    public void ReleaseMessageAt(int index)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, DeliveryCount);
+        _deliveries[index].Sequence = _nextSequence++;
+        DropMessageAt(index);
+    }
+
+    /// <summary>
+    /// Marks every delivery to be sent again on a resumed session's new link, and starts every record's deadline
+    /// again: the deliveries that wait for PUBACK or PUBREC are sent again with DUP, those that wait for PUBCOMP have
+    /// their PUBREL sent again (MQTT 5, 4.4).
+    /// </summary>
+    /// <param name="now">
+    /// The time, a timestamp of the server's clock.
+    /// </param>
+    public void MarkForResend(long now)
+    {
+        foreach (ref ExchangeRecord record in _incoming.AsSpan(start: 0, IncomingCount))
+        {
+            record.EnteredAt = now;
+        }
+
+        foreach (ref ExchangeRecord record in _deliveries.AsSpan(start: 0, DeliveryCount))
+        {
+            record.EnteredAt = now;
+            record.Resend = true;
+        }
+
+        ResendCount = DeliveryCount;
+    }
+
+    /// <summary>
+    /// Takes the next delivery to send again: the PUBREL of the earliest PUBREC first, then the earliest PUBLISH,
+    /// the latter only while the client's window has room for it. Its deadline starts now.
+    /// </summary>
+    /// <param name="window">
+    /// The client's Receive Maximum.
+    /// </param>
+    /// <param name="now">
+    /// The time, a timestamp of the server's clock.
+    /// </param>
+    /// <param name="index">
+    /// The index of the record taken when the result is <see langword="true"/>; otherwise -1.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when a delivery was taken; <see langword="false"/> when none is to be sent again, or
+    /// only PUBLISHes the window has no room for, and nothing changed.
+    /// </returns>
+    public bool TryTakeResend(int window, long now, out int index)
+    {
+        index = -1;
+        int publish = -1;
+        Span<ExchangeRecord> deliveries = _deliveries.AsSpan(start: 0, DeliveryCount);
+        for (int i = 0; i < deliveries.Length; i++)
+        {
+            ref ExchangeRecord record = ref deliveries[i];
+            if (!record.Resend)
+            {
+                continue;
+            }
+
+            if (record.Phase == ExchangePhase.DeliveryAwaitingPubComp)
+            {
+                if (index < 0 || record.Sequence < deliveries[index].Sequence)
+                {
+                    index = i;
+                }
+            }
+            else if (publish < 0 || record.Sequence < deliveries[publish].Sequence)
+            {
+                publish = i;
+            }
+        }
+
+        // A PUBLISH sent again takes a place in the window that its first sending took and that the new link has not
+        // counted yet: those still to be sent again are left out of what is in flight.
+        if (index < 0 && publish >= 0 && DeliveryCount - ResendCount < window)
+        {
+            index = publish;
+        }
+
+        if (index < 0)
+        {
+            return false;
+        }
+
+        deliveries[index].Resend = false;
+        deliveries[index].EnteredAt = now;
+        ResendCount--;
+        return true;
     }
 
     /// <summary>
@@ -216,7 +408,19 @@ internal sealed class ExchangeRecords
     {
         ArgumentOutOfRangeException.ThrowIfNegative(index);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, DeliveryCount);
-        _deliveries[index] = _deliveries[--DeliveryCount];
+        if (_deliveries[index].Resend)
+        {
+            ResendCount--;
+        }
+
+        DropMessageAt(index);
+        int last = --DeliveryCount;
+        _deliveries[index] = _deliveries[last];
+        if (index < _messages.Length)
+        {
+            _messages[index] = _messages[last];
+            _messages[last] = default;
+        }
     }
 
     /// <summary>
@@ -224,8 +428,36 @@ internal sealed class ExchangeRecords
     /// </summary>
     public void Clear()
     {
+        // No reference to a host's memory outlives the owner's use of it.
+        Array.Clear(_messages);
         IncomingCount = 0;
         DeliveryCount = 0;
+        HeldBytes = 0;
+        ResendCount = 0;
+        KeepsMessages = false;
+        _nextSequence = 0;
+    }
+
+    /// <summary>
+    /// Lets go of the message kept at an index, when there is one, and takes its bytes out of
+    /// <see cref="HeldBytes"/>.
+    /// </summary>
+    /// <param name="index">
+    /// The index of a delivery's record.
+    /// </param>
+    private void DropMessageAt(int index)
+    {
+        if (index >= _messages.Length)
+        {
+            return;
+        }
+
+        ref PendingDelivery message = ref _messages[index];
+        if (!message.Topic.IsDefault)
+        {
+            HeldBytes -= message.Charge;
+            message = default;
+        }
     }
 
     /// <summary>

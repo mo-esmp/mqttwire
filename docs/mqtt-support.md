@@ -41,12 +41,12 @@ handler. Where this document says "the host", that handler decides.
 | Transport | WebSockets, on ASP.NET Core (server) and `ClientWebSocket` (client). No raw TCP. |
 | Frameworks | .NET 10 and .NET 11. Each package carries a build for each, from the same source: everything in this document holds on both. `0.1.0-preview.2` and earlier were built for .NET 10 only. |
 | QoS | 0, 1 and 2, in both directions, as complete exchanges inside one connection. |
-| Sessions | None. The server does not look at the Clean Start flag: every connection starts with nothing, and the CONNACK says Session Present 0. Session Expiry Interval is answered with 0. Nothing is kept for a client that is away, and nothing is sent a second time. |
+| Sessions | Off by default: every connection starts with nothing, a client that asks for a session is answered Session Expiry Interval 0 and Session Present 0, and nothing is sent a second time. With `MaxSessionExpiryInterval` set, the server keeps the session of a client that asks for one while it is away, in memory and within the outgoing limits: the host's connection object, the deliveries in flight and the messages the host sends meanwhile. A client that comes back with Clean Start 0 before it expires gets Session Present 1 and what was in flight again (section 4). The client keeps its side in an `MqttClientSession`. |
 | Subscriptions | Passed to the host, filter by filter, each with the QoS and the options the client asked for. The server keeps no subscription table and matches no wildcard. A host can keep its subscriptions in `MqttTopicRouter`, an optional table for exact topics that sends each publish to a topic's subscribers; the server does not use it. |
 | Retained messages | Not stored by the server. It passes the retain flag and the properties of a publish, its Message Expiry Interval among them, and the retain options of a subscription, to the host, and writes the retain flag, the lifetime and the properties the host gives a message. `MqttTopicRouter` keeps one retained message for a topic for a host that wants it: in memory, within limits, no longer than the message's lifetime, and sent to a subscriber as its Retain Handling says (section 3). |
 | Properties of a PUBLISH | Read by the host and the client's handler, written by the host (`TrySend`) and the client (`PublishAsync`, `TryPublish`), and sent on, unaltered, by `MqttTopicRouter`: the Message Expiry Interval, Payload Format Indicator, Content Type, Response Topic, Correlation Data and user properties (section 5). |
 | Authentication | User name and password in CONNECT, checked by the host. Enhanced authentication (AUTH) is refused. |
-| Not implemented | Will messages, topic aliases, shared subscriptions, subscription identifiers, stored sessions, MQTT 3.x (section 8). |
+| Not implemented | Will messages, topic aliases, shared subscriptions, subscription identifiers, sessions that outlive the server's process, MQTT 3.x (section 8). |
 
 ## 2. Packets
 
@@ -101,7 +101,8 @@ the one for a CONNECT over 16,384 bytes.
 
 **One connection per client id.** A new connection with a client id that is in use takes the
 old one over, when the host allows it: the old connection gets DISCONNECT `0x8E` (session taken
-over).
+over). A client that comes back with Clean Start 0 to a session the server keeps resumes it
+instead (section 4).
 
 **After the CONNACK:**
 
@@ -167,8 +168,9 @@ All three levels work in both directions. The connecting client chooses the QoS 
 publishes; the host chooses the QoS of what it sends. The server's `MaxQoS` option (1 or 2) caps
 both.
 
-- **The exchanges are complete and standard, inside one connection.** They add no guarantee
-  across reconnects: there is no stored session, and a message is never sent a second time.
+- **The exchanges are complete and standard.** Without a session they live inside one
+  connection and add no guarantee across reconnects: a message is never sent a second time. With
+  a session they survive a reconnect (below).
 - **From the client, QoS 2:** the identifier is remembered from PUBREC until PUBREL. A publish
   the host refuses is answered with a failing PUBREC and is not remembered.
 - **To the client, QoS 1 and 2:** the server honours the client's Receive Maximum, at most 256.
@@ -190,6 +192,42 @@ treats the connection as lost when an acknowledgement is outstanding for longer 
 keep-alive interval. That holds for a publish made with `TryPublish` as for one made with
 `PublishAsync`: the packets are the same, and `TryPublish` only keeps nothing through which the
 caller could be told how the exchange ended, so a refusal in a PUBACK or PUBREC is not reported.
+
+**Sessions** (off unless `MaxSessionExpiryInterval` is set;
+[the design](specs/2026-12-09-sessions-design.md)):
+
+- **What is kept.** A client that connects with a Session Expiry Interval over 0 gets a session,
+  its interval capped to `MaxSessionExpiryInterval`. When its link ends for a reason of the
+  client's or the network's (the connection lost, a DISCONNECT, a deadline, a malformed packet, a
+  protocol error), the session is kept for the interval: the host's `MqttWireConnection` stays
+  the same object with its subscriptions, `TrySend` to it parks the message and answers `Taken`,
+  and no `OnClosed` is called. All QoS are parked, QoS 0 too.
+- **Resumption.** A client that comes back with Clean Start 0 gets CONNACK Session Present 1,
+  then a PUBREL for each delivery past its PUBREC, then each delivery that had no acknowledgement
+  again, with DUP 1 and its packet identifier, within the client's new Receive Maximum, then the
+  messages parked while it was away, in order. The new connection's `SessionPresent` is true in
+  `OnAdmit`; `OnClosed(SessionResumed)` is called for it once it carries the session. A client
+  that comes back while its old link is still open has that link closed with `0x8E`, and resumes
+  once it has ended.
+- **What ends a session**, with the reason `OnClosed` gives the host's connection: Clean Start 1
+  (`TakenOver`); its interval passing while the client is away (`SessionExpired`, up to one
+  sweep late); the host's `Close` (`ClosedByHost`); a parked message that would pass
+  `MaxOutgoingMessages` or `MaxOutgoingBytes`, which count the deliveries in flight it keeps
+  while the client is away (`OutgoingLimitPassed`; `TrySend` answers `Evicted`), or that is too
+  large for the client's last Maximum Packet Size (`MessageTooLargeToSend`; `TooLarge`); a
+  DISCONNECT with Session Expiry Interval 0 (`ClientDisconnected`); every other end of a link
+  that is the host's or the server's; and the server's stop (`ServerStopping`).
+- **Across the server,** an away session counts in `MaxConnections`; what it parks is outside
+  `MaxTotalOutgoingBytes`, and joins it when its client comes back.
+
+The client takes part with `MqttWireClientOptions.Session`, an `MqttClientSession` that asks for
+its interval, with Clean Start 1 the first time and 0 after. It keeps a copy of each QoS 1 and 2
+publish until its PUBACK or PUBREC, and the identifier of each released one until its PUBCOMP; on
+Session Present 1 it sends those PUBRELs and those publishes again, with DUP 1, before
+`ConnectAsync` completes, and drops the publishes past the server's new Receive Maximum. A QoS 2
+publish it received and had no PUBREL for is not handed to the application again. One client
+holds a session at a time. The reconnecting client's `SessionExpiryInterval` gives it one session
+for its lifetime.
 
 ## 5. Properties
 
@@ -213,7 +251,8 @@ Topic with a wildcard, is a protocol error (`0x82`).
 
 | Property | Treatment |
 |---|---|
-| Session Expiry Interval | Overridden: when the client asks for more than 0, the CONNACK carries Session Expiry Interval 0. |
+| Session Expiry Interval | Passed to the host (`MqttConnectRequest.SessionExpiryInterval`). Without sessions, overridden: when the client asks for more than 0, the CONNACK carries Session Expiry Interval 0. With them, honoured up to `MaxSessionExpiryInterval`, and the CONNACK says the interval the server uses when it differs from what the client asked. |
+| Clean Start flag | Passed to the host (`MqttConnectRequest.CleanStart`). With sessions, 0 resumes the client's session and 1 ends it; without, it changes nothing. |
 | Receive Maximum | Honoured for what the server sends at QoS 1 and 2, up to 256. 0 is a protocol error. |
 | Maximum Packet Size | Honoured for everything the server sends, the refusing CONNACK included. 0 is a protocol error; less than 4,096 is refused. |
 | Topic Alias Maximum | Ignored: the server never uses aliases. |
@@ -232,18 +271,19 @@ Topic with a wildcard, is a protocol error (`0x82`).
 | Topic Alias | Refused: DISCONNECT `0x94`. A Topic Alias of 0 is a protocol error (`0x82`). |
 | Subscription Identifier in a PUBLISH | Protocol error (`0x82`). |
 | Subscription Identifier in a SUBSCRIBE | Refused: DISCONNECT `0xA1`. A Subscription Identifier of 0 is a protocol error (`0x82`). |
-| User Property, Reason String, Session Expiry Interval (in the other packets) | Ignored. |
+| Session Expiry Interval (in a DISCONNECT) | For a connection with a session, 0 ends the session with the connection, and more keeps it, capped as in the CONNECT. More than 0 after a CONNECT that asked for 0 is a protocol error (`0x82`), with or without sessions. |
+| User Property, Reason String (in the other packets) | Ignored. |
 
 **CONNACK, written by the server**
 
 | Property | When |
 |---|---|
-| Session Present | Always 0. |
+| Session Present | 1 when the connection resumed a session; 0 otherwise. |
 | Receive Maximum | Always 256. |
 | Subscription Identifiers Available | Always 0. |
 | User Property | The ones the host returned, at most 1,024 bytes. |
 | Maximum QoS | 1, only when the server's `MaxQoS` is 1. |
-| Session Expiry Interval | 0, only when the client asked for more. |
+| Session Expiry Interval | Without sessions, 0, only when the client asked for more. With them, the interval the server uses, only when it differs from what the client asked. |
 | Server Keep Alive | 60, only when the client asked for none or for more than 60 seconds. |
 | Reason String | On a refusal, when there is one. A refusing CONNACK carries nothing else. |
 
@@ -271,18 +311,19 @@ DISCONNECT carry a reason code and, for a refusal, a Reason String of at most 25
 
 | Field or property | Value |
 |---|---|
-| Clean Start | Always 1. |
+| Clean Start | 1, or 0 when the client has a session that has connected before. |
 | Keep Alive | The `KeepAlive` option, 1 to 65,535 seconds; 15 by default. |
 | Receive Maximum | 1,024. |
 | Maximum Packet Size | The `MaxIncomingPacketBytes` option, 4,096 to 268,435,460; 1 MiB by default. |
 | Client id, user name, password | From the options. |
-| Will, Session Expiry Interval, authentication properties, user properties | Never sent. |
+| Session Expiry Interval | The session's interval, when the client has a session; otherwise not sent. |
+| Will, authentication properties, user properties | Never sent. |
 
 **CONNACK, read by the client**
 
 | Property | Treatment |
 |---|---|
-| Session Present | Must be 0; otherwise the client ends the connection with DISCONNECT `0x82`. |
+| Session Present | Must be 0 unless the client asked to resume a session; otherwise the client ends the connection with DISCONNECT `0x82`. With a session, 1 resumes it and 0 clears it. |
 | Reason String, User Property | Given to the caller in the connect result. |
 | Server Keep Alive, Receive Maximum, Maximum Packet Size | Honoured. Maximum Packet Size limits every packet sent after the CONNACK: a publish, subscribe or unsubscribe over it fails with `PacketTooLarge` and is not sent. |
 | Maximum QoS | Honoured: a publish above it fails at once and is not sent. |
@@ -320,6 +361,7 @@ SUBSCRIBE asks for one filter with a QoS and no other option.
 | `MaxOutgoingBytes` | 1,048,576 | at least 65,536 | How many bytes may wait for one client: the topic, the properties and the payload of every message taken and not yet written, and the waiting acknowledgements. |
 | `MaxConnections` | none | at least 1 | How many connections the server admits at once. |
 | `MaxTotalOutgoingBytes` | none | at least `MaxOutgoingBytes` | How many bytes may wait for all clients together: what `MaxOutgoingBytes` counts for each, less the message being written. |
+| `MaxSessionExpiryInterval` | 0 | 0 to 4,294,967,295 s, whole seconds | The longest a session is kept for a client that is away; 0 keeps none (section 4). |
 
 A client that falls further behind than the two outgoing limits allow is disconnected.
 
@@ -392,9 +434,11 @@ fixed.
 | Write | 15 s for one piece of at most 64 KiB to be taken by the network | The link is aborted. |
 | Acknowledgement | 30 s for each phase of a QoS 1 or 2 exchange | Close, `0x82`. |
 | Close | 2 s from the decision to close | The link is aborted. |
+| Session expiry | The session's Session Expiry Interval, from the end of its link | The away session ends; `OnClosed(SessionExpired)`. |
 
 **When the host stops,** a new WebSocket request gets HTTP 503, every connection is closed with
-`0x8B` within the close deadline, and the server waits until all have ended. Two exceptions:
+`0x8B` within the close deadline, every away session ends, and the server waits until all have
+ended. Two exceptions:
 
 - **A connection with a write in progress** is aborted and gets no `0x8B`, like every close
   that meets a write in progress.
@@ -419,14 +463,16 @@ deadline. The acknowledgement deadline stays, at twice the client's own `KeepAli
 
 The reconnecting client (`MqttWireReconnectingClient`) makes a new connection for every
 attempt. By default it waits 500 ms before the first retry and doubles the wait up to 15
-seconds (`InitialDelay` and `MaxDelay`), each with a random part of ±20 %. It subscribes again to what was subscribed through it, sends nothing a
-second time, and stops for good on CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0x8A`.
+seconds (`InitialDelay` and `MaxDelay`), each with a random part of ±20 %. It subscribes again
+to what was subscribed through it, unless its session was resumed (`SessionExpiryInterval`,
+Session Present 1); without a session it sends nothing a second time. It stops for good on
+CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0x8A`.
 
 ## 8. Not implemented
 
 **Not planned:**
 
-- **Sessions that survive a reconnect,** and with them offline messages and re-sending.
+- **Sessions that outlive the server's process:** a session is kept in memory only.
 - **Will messages.**
 - **Topic aliases,** in either direction.
 - **Shared subscriptions** as a feature of the server. A `$share/` filter is passed to the host

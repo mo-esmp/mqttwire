@@ -301,7 +301,7 @@ public sealed partial class MqttTopicRouter
         {
             // A connection moves to Closing before its OnClosed is called, and never back. So whichever of this
             // and the host's Remove takes the lock second finds the other's work: nothing is added behind a Remove.
-            if (connection.StateNow >= ConnectionState.Closing)
+            if (connection.HasEnded)
             {
                 return false;
             }

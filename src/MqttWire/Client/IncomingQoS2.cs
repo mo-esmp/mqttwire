@@ -58,6 +58,14 @@ internal sealed class IncomingQoS2
     }
 
     /// <summary>
+    /// Copies the identifiers remembered, for a session that keeps them across connections.
+    /// </summary>
+    /// <returns>
+    /// The identifiers, in no order; empty when none is remembered.
+    /// </returns>
+    public ushort[] ToArray() => _identifiers is null ? [] : _identifiers.AsSpan(0, Count).ToArray();
+
+    /// <summary>
     /// Forgets an identifier.
     /// </summary>
     /// <param name="packetIdentifier">

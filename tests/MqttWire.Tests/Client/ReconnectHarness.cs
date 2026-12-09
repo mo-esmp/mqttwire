@@ -1,4 +1,4 @@
-using System.Buffers;
+﻿using System.Buffers;
 using Microsoft.Extensions.Time.Testing;
 using MqttWire.Codec;
 using MqttWire.Tests.Link;
@@ -86,16 +86,21 @@ internal sealed class ReconnectHarness
     /// Called inside every callback after it was logged, with the log line, so a test can throw or act there; or
     /// <see langword="null"/>.
     /// </param>
+    /// <param name="sessionExpiryInterval">
+    /// <see cref="MqttWireReconnectOptions.SessionExpiryInterval"/>; zero, the default, for no session.
+    /// </param>
     /// <returns>
     /// The harness, with the client not yet started.
     /// </returns>
     public static ReconnectHarness Create(
         Func<int, CancellationToken, ValueTask<MqttWireClientOptions>>? clientOptions = null,
-        Action<string>? onCallback = null)
+        Action<string>? onCallback = null,
+        TimeSpan sessionExpiryInterval = default)
     {
         ReconnectHarness harness = new();
         MqttWireReconnectOptions options = new()
         {
+            SessionExpiryInterval = sessionExpiryInterval,
             ClientOptions = cancellationToken =>
             {
                 int call = Interlocked.Increment(ref harness._optionsCalls);

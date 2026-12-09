@@ -121,6 +121,45 @@ public sealed class OptionsTests
     }
 
     /// <summary>
+    /// Proves that a session cap that is negative, not whole seconds, or over 4,294,967,295 seconds is refused.
+    /// </summary>
+    /// <param name="ticks">
+    /// The cap, in ticks.
+    /// </param>
+    [Theory]
+    [InlineData(-10_000_000L)]
+    [InlineData(15_000_000L)]
+    [InlineData((uint.MaxValue + 1L) * 10_000_000L)]
+    public void Validate_MaxSessionExpiryIntervalOutOfRange_Fails(long ticks)
+    {
+        // Arrange
+        MqttWireServerOptions options = new() { MaxSessionExpiryInterval = TimeSpan.FromTicks(ticks) };
+
+        // Act
+        ValidateOptionsResult result = Validate(options);
+
+        // Assert
+        result.Failed.ShouldBeTrue();
+        result.Failures.ShouldHaveSingleItem().ShouldContain("MaxSessionExpiryInterval");
+    }
+
+    /// <summary>
+    /// Proves that a session cap of whole seconds up to 4,294,967,295 seconds is accepted.
+    /// </summary>
+    [Fact]
+    public void Validate_MaxSessionExpiryIntervalLargest_Succeeds()
+    {
+        // Arrange
+        MqttWireServerOptions options = new() { MaxSessionExpiryInterval = TimeSpan.FromSeconds(uint.MaxValue) };
+
+        // Act
+        ValidateOptionsResult result = Validate(options);
+
+        // Assert
+        result.Succeeded.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Proves that a queue limit of zero messages is refused.
     /// </summary>
     [Fact]

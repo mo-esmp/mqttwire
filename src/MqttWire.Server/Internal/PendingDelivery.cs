@@ -33,4 +33,13 @@ namespace MqttWire.Server.Internal;
 /// </param>
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct PendingDelivery(MqttTopic Topic, ReadOnlyMemory<byte> Payload, MqttQoS QoS,
-    bool Retain = false, uint ExpiresAtSecond = 0, MqttMessageProperties Properties = default);
+    bool Retain = false, uint ExpiresAtSecond = 0, MqttMessageProperties Properties = default)
+{
+    /// <summary>
+    /// Gets what the message is charged against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> for as long as
+    /// it is held: the UTF-8 bytes of its topic, the bytes of its payload and those of its properties, all of which a
+    /// held message keeps alive. Never more than the limit for a message that was taken, so it fits an
+    /// <see cref="int"/>.
+    /// </summary>
+    public int Charge => Topic.Utf8.Length + Payload.Length + Properties.Length;
+}

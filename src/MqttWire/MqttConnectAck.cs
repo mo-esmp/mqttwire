@@ -1,4 +1,4 @@
-namespace MqttWire;
+﻿namespace MqttWire;
 
 /// <summary>
 /// What <c>ConnectAsync</c> reports: connected, or why not.
@@ -36,6 +36,14 @@ public sealed class MqttConnectAck
         UserProperties = userProperties ?? [];
         Exception = exception;
     }
+
+    /// <summary>
+    /// Gets a value indicating whether the server kept the session the client asked to resume (Session Present):
+    /// the subscriptions it had are in force, and what was in flight has been sent again. Always
+    /// <see langword="false"/> for a client without a session, for its session's first connection, and for a
+    /// connection that failed.
+    /// </summary>
+    public bool SessionPresent { get; internal init; }
 
     /// <summary>
     /// Gets a value indicating whether the client is connected.

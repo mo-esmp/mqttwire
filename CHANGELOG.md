@@ -39,6 +39,23 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   reconnecting client's take the same path as `MqttWireClient`'s
   ([the design](docs/specs/2026-12-03-publish-properties-design.md),
   [the measurement](docs/bench/2026-12-publish-properties.md)).
+- **Sessions across a reconnect** (#43), off unless asked for: the new `MqttClientSession`,
+  given in `MqttWireClientOptions.Session`, asks the server to keep the session for its
+  `ExpiryInterval`, with Clean Start 1 the first time and 0 after. While connected, the client
+  keeps a copy of each QoS 1 and 2 publish until its acknowledgement; on Session Present 1 it
+  sends the PUBRELs it owed and those publishes again, with DUP 1, before `ConnectAsync`
+  completes, and a QoS 2 message it received and had no PUBREL for is not handed over twice.
+  `MqttConnectAck.SessionPresent` says whether the server kept the session, and
+  `GrantedExpiryInterval` what the server uses. One client holds a session at a time; a second
+  one's `ConnectAsync` throws `InvalidOperationException`. A client without a session sends the
+  same bytes and keeps nothing, as before
+  ([the design](docs/specs/2026-12-09-sessions-design.md),
+  [the measurement](docs/bench/2026-12-sessions.md)).
+- **The reconnecting client keeps a session** (#43) when `MqttWireReconnectOptions.SessionExpiryInterval`
+  is over zero: one `MqttClientSession` for its lifetime, used by every attempt. On Session
+  Present 1 it does not subscribe again, and unsubscribes on the new connection what the
+  application unsubscribed while it was away. The options its `ClientOptions` callback returns
+  must then leave `Session` null.
 
 ### MqttWire.Server
 
@@ -134,6 +151,38 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
     `MapMqttWire` returns
   ([the design](docs/specs/2026-12-07-limits-across-connections-design.md),
   [the measurement](docs/bench/2026-12-limits-across-connections.md)).
+- **Sessions across a reconnect** (#43), off by default: with
+  `MqttWireServerOptions.MaxSessionExpiryInterval` set, the server keeps the session of a client
+  that asks for one, its Session Expiry Interval capped to the option, while the client is away.
+  - The `MqttWireConnection` the host was given stays the same object across the reconnect, so
+    its subscriptions, `MqttTopicRouter`'s included, stay in force. `TrySend` to it while the
+    client is away is `Taken` and waits, QoS 0 included; the new
+    `MqttWireConnection.IsConnected` says whether the client is connected now.
+  - A client that comes back with Clean Start 0 gets Session Present 1, then a PUBREL for each
+    delivery past its PUBREC, then the unacknowledged deliveries again with DUP 1 and their
+    packet identifiers, within its new Receive Maximum, then what waited, in order. The new
+    connection has `SessionPresent` true in `OnAdmit`, with the session's connection as
+    `replaces`, and gets `OnClosed(SessionResumed)` once the session is its own.
+  - A session ends, with one `OnClosed` for the host's connection: `SessionExpired` once its
+    interval passes, `TakenOver` for Clean Start 1, `OutgoingLimitPassed` for a waiting message
+    past `MaxOutgoingMessages` or `MaxOutgoingBytes` (`TrySend` answers `Evicted`),
+    `MessageTooLargeToSend` for one too large for the client (`TooLarge`), `ClosedByHost`,
+    `ServerStopping`, or a DISCONNECT with Session Expiry Interval 0.
+  - An away session counts in `MaxConnections`; what it holds is outside
+    `MaxTotalOutgoingBytes` while the client is away.
+  - `MqttConnectRequest.CleanStart` and `MqttConnectRequest.SessionExpiryInterval` tell
+    `OnConnectAsync` what the client asked for.
+  - Four new log events: 25 a session kept, 26 a session resumed, 27 a session expired, 28 an
+    away session ended.
+
+  ([the design](docs/specs/2026-12-09-sessions-design.md),
+  [the measurement](docs/bench/2026-12-sessions.md)).
+- **Breaking: `MqttCloseReason` has two new members** (#43), `SessionResumed` and
+  `SessionExpired`, reported only when sessions are on. A `switch` over it without a default
+  case no longer covers every value.
+- **Changed: a DISCONNECT that asks for a session after a CONNECT that asked for none is a
+  protocol error** (#43, MQTT-3.14.2-2): the server answers DISCONNECT `0x82`, and `OnClosed`
+  says `ProtocolError` where it said `ClientDisconnected`.
 
 ## 0.1.0-preview.5 (2026-12-01)
 

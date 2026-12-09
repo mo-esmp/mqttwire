@@ -18,6 +18,11 @@ internal sealed class MqttWireServerOptionsValidator : IValidateOptions<MqttWire
     private const int MinOutgoingBytes = 65_536;
 
     /// <summary>
+    /// The longest Session Expiry Interval MQTT can carry: 4,294,967,295 seconds.
+    /// </summary>
+    private static readonly TimeSpan s_maxSessionExpiry = TimeSpan.FromSeconds(uint.MaxValue);
+
+    /// <summary>
     /// Checks the options.
     /// </summary>
     /// <param name="name">The name of the options instance; not used.</param>
@@ -60,6 +65,14 @@ internal sealed class MqttWireServerOptionsValidator : IValidateOptions<MqttWire
         if (options.MaxTotalOutgoingBytes < options.MaxOutgoingBytes)
         {
             failures.Add("MaxTotalOutgoingBytes must be at least MaxOutgoingBytes, or null for no limit.");
+        }
+
+        TimeSpan sessionExpiry = options.MaxSessionExpiryInterval;
+        if (sessionExpiry < TimeSpan.Zero
+            || sessionExpiry > s_maxSessionExpiry
+            || sessionExpiry.Ticks % TimeSpan.TicksPerSecond != 0)
+        {
+            failures.Add("MaxSessionExpiryInterval must be whole seconds from 0 to 4,294,967,295.");
         }
 
         return failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(failures);

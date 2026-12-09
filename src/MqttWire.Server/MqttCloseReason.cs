@@ -84,4 +84,18 @@ public enum MqttCloseReason
     /// The server is stopping.
     /// </summary>
     ServerStopping,
+
+    /// <summary>
+    /// This connection resumed the session of the connection it replaces, which the host keeps: the session's new
+    /// link runs under that connection from now on, and this one is no longer the host's to use. Reported once the
+    /// new link has taken the session over, so that every connection <see cref="IMqttWireHandler.OnAdmit"/> accepted
+    /// gets one <see cref="IMqttWireHandler.OnClosed"/>.
+    /// </summary>
+    SessionResumed,
+
+    /// <summary>
+    /// The client did not come back within the session's Session Expiry Interval, and the session it left was
+    /// removed.
+    /// </summary>
+    SessionExpired,
 }

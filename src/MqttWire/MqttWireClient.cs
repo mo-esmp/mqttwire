@@ -54,6 +54,13 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// </summary>
     private readonly ArrayPool<byte> _pool;
 
+
+    /// <summary>
+    /// Whether the CONNECT asked to resume the session (Clean Start 0), so that a CONNACK with Session Present 1 is
+    /// accepted; set when the CONNECT is encoded.
+    /// </summary>
+    private bool _resuming;
+
     /// <summary>
     /// The read loop's buffer.
     /// </summary>
@@ -346,6 +353,17 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     internal MqttWireClientOptions Options { get; }
 
     /// <summary>
+    /// Gets the session the client connects with, or <see langword="null"/> for none: the one the reconnecting client
+    /// sets for its whole lifetime, or else <see cref="MqttWireClientOptions.Session"/>. Set only by an object
+    /// initializer, before the client is used.
+    /// </summary>
+    internal MqttClientSession? Session
+    {
+        get => field ?? Options.Session;
+        init;
+    }
+
+    /// <summary>
     /// Gets the keep-alive interval rounded up to whole seconds.
     /// </summary>
     internal TimeSpan KeepAlive { get; }
@@ -429,6 +447,12 @@ public sealed partial class MqttWireClient : IAsyncDisposable
             {
                 return Task.FromException<MqttConnectAck>(
                     new InvalidOperationException("ConnectAsync can be called once: a client serves one connection."));
+            }
+
+            if (Session is { } session && !session.TryAcquire(this))
+            {
+                return Task.FromException<MqttConnectAck>(new InvalidOperationException(
+                    "The session is held by another client, which has not ended yet: a session serves one client at a time."));
             }
 
             _phase = Phase.Connecting;
