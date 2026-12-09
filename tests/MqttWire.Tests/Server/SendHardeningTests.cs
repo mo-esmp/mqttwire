@@ -121,6 +121,44 @@ public sealed class SendHardeningTests
     }
 
     /// <summary>
+    /// Proves that a PINGRESP that has to wait, counted in the server's
+    /// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/>, leaves the server's total again when the pool throws
+    /// as the control buffer is rented for it: once the connection has ended, the total is 0.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Answer_PoolThrowsOnRentWithTheServersTotalLimit_LeavesNothingInTheTotal()
+    {
+        // Arrange
+        ThrowingPool pool = new();
+        ServerHarness harness = ServerHarness.Create(
+            static options => options.MaxTotalOutgoingBytes = 1 << 20, pool: pool);
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, new byte[100], MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+
+        // The first rent is the read buffer the PINGREQ is read into, the second the buffer its PINGRESP is encoded
+        // into, the third the control buffer the PINGRESP waits in, behind the held write.
+        pool.ThrowOnRent(which: 3);
+
+        // Act
+        connection.Deliver(ClientPackets.PingReq);
+        bool thrown = pool.HasThrown;
+        await Task.Run(() => connection.Link.CompleteHeldWrites()).Within("The completion of the held write");
+        await connection.RunEnded();
+
+        // Assert
+        thrown.ShouldBeTrue();
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 ConnectionLost"]);
+        harness.Log.Entries.ShouldContain(entry => entry.Id.Id == SendPathFaultedEvent && entry.Exception == pool.Thrown);
+        budget.Total.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that a delivery whose payload throws when the drain, carrying on after the write before it, encodes it,
     /// releases everything that waits: m1 is held, m2 (whose payload throws) and m3 wait; when m1's write ends the
     /// link is aborted, nothing waits, the run completes, and m3's payload is no longer referenced.
@@ -358,6 +396,43 @@ public sealed class SendHardeningTests
         server.GetCounts().ShouldBe(ServerHarness.Idle);
         harness.ClosedCalls().ShouldBe(["OnClosed c1 ConnectionLost"]);
         harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message that waits, counted in the server's
+    /// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/>, leaves the server's total again when the pool of the
+    /// queues throws as its queue is rented: the message is not taken, the connection ends, and the total is 0.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_QueuesPoolThrowsWithTheServersTotalLimit_LeavesNothingInTheTotal()
+    {
+        // Arrange
+        ThrowingQueuesPool queues = new();
+        ServerPools pools = new(queues, new ThrowingRecordsPool());
+        ServerHarness harness = ServerHarness.Create(static options => options.MaxTotalOutgoingBytes = 1 << 20,
+            pools: pools);
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+        queues.ThrowOnGet = true;
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce);
+        long afterThrow = budget.Total;
+        await Task.Run(() => connection.Link.CompleteHeldWrites()).Within("The completion of the held write");
+        await connection.RunEnded();
+
+        // Assert
+        result.ShouldBe(MqttSendResult.NotOpen);
+        afterThrow.ShouldBe(0);
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 ConnectionLost"]);
+        harness.Log.Entries.ShouldContain(entry => entry.Id.Id == SendPathFaultedEvent && entry.Exception == queues.Thrown);
+        budget.Total.ShouldBe(0);
     }
 
     /// <summary>
@@ -600,6 +675,45 @@ public sealed class SendHardeningTests
         protected override void Dispose(bool disposing)
         {
             // Nothing to release.
+        }
+    }
+
+    /// <summary>
+    /// A pool of queues of waiting deliveries that throws on <see cref="Get"/> once told to, as a pool may that cannot
+    /// allocate.
+    /// </summary>
+    private sealed class ThrowingQueuesPool : ObjectPool<WaitingDeliveries>
+    {
+        /// <summary>
+        /// Gets the exception <see cref="Get"/> throws.
+        /// </summary>
+        public InvalidOperationException Thrown { get; } = new("The queue cannot be had.");
+
+        /// <summary>
+        /// Gets or sets a value indicating whether <see cref="Get"/> throws.
+        /// </summary>
+        public bool ThrowOnGet { get; set; }
+
+        /// <summary>
+        /// Hands out new queues, unless told to throw.
+        /// </summary>
+        /// <returns>
+        /// An empty queue.
+        /// </returns>
+        /// <exception cref="InvalidOperationException">
+        /// <see cref="ThrowOnGet"/> is set.
+        /// </exception>
+        public override WaitingDeliveries Get() => ThrowOnGet ? throw Thrown : new WaitingDeliveries();
+
+        /// <summary>
+        /// Takes a queue back and drops it.
+        /// </summary>
+        /// <param name="obj">
+        /// The queue.
+        /// </param>
+        public override void Return(WaitingDeliveries obj)
+        {
+            // Dropped: the test needs no reuse.
         }
     }
 

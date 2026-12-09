@@ -45,6 +45,12 @@ public sealed class MqttWireServer
     private long _lastSweepTicks;
 
     /// <summary>
+    /// The lock under which <see cref="TryMakeRoom"/> evicts, so that two threads short of room for the same bytes
+    /// never evict a connection each.
+    /// </summary>
+    private readonly Lock _reliefGate = new();
+
+    /// <summary>
     /// Creates the server; it enforces no deadline until <see cref="Start"/>.
     /// </summary>
     /// <param name="handler">
@@ -123,6 +129,7 @@ public sealed class MqttWireServer
         StartedAt = time.GetTimestamp();
         Pool = pool;
         Pools = pools ?? new ServerPools();
+        OutgoingBudget = options.MaxTotalOutgoingBytes is long limit ? new OutgoingBudget(limit) : null;
         ConnectDeadlineLength = ToTimestampLength(ServerLimits.ConnectDeadline, time);
         AuthenticationDeadlineLength = ToTimestampLength(ServerLimits.AuthenticationDeadline, time);
         CloseDeadlineLength = ToTimestampLength(ServerLimits.CloseDeadline, time);
@@ -194,6 +201,13 @@ public sealed class MqttWireServer
     /// Gets the pools of the objects a busy connection needs; an idle connection holds none of them.
     /// </summary>
     internal ServerPools Pools { get; }
+
+    /// <summary>
+    /// Gets the bytes waiting to be sent for all open connections together, or <see langword="null"/> when
+    /// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> is not set: then nothing is counted across
+    /// connections, and a connection's send path does no more than read this property.
+    /// </summary>
+    internal OutgoingBudget? OutgoingBudget { get; }
 
     /// <summary>
     /// Gets a value indicating whether the server is stopping: from the first call of <see cref="StopAsync"/> on, the
@@ -429,18 +443,25 @@ public sealed class MqttWireServer
     /// The connection the new one took the client id from when the result accepts and there was one; otherwise
     /// <see langword="null"/>. It may be closing already.
     /// </param>
+    /// <param name="full">
+    /// <see langword="true"/> when the connection was refused because the server holds
+    /// <see cref="MqttWireServerOptions.MaxConnections"/> connections and this one would replace none; otherwise
+    /// <see langword="false"/>.
+    /// </param>
     /// <returns>
     /// The host's answer. A refusal with <see cref="MqttReasonCode.ServerShuttingDown"/>, without asking the host,
-    /// when the server is stopping or the connection is no longer Authenticating (it has begun to close). A refusal
-    /// changes nothing.
+    /// when the server is stopping or the connection is no longer Authenticating (it has begun to close); a refusal
+    /// with <see cref="MqttReasonCode.QuotaExceeded"/>, without asking the host either, when the server is full
+    /// (<paramref name="full"/>). A refusal changes nothing.
     /// </returns>
     /// <exception cref="Exception">
     /// <see cref="IMqttWireHandler.OnAdmit"/> threw (the host's bug), or the clock or the table did; the lock is
     /// released, the send path is no longer reserved, and the connection was not admitted.
     /// </exception>
-    internal MqttAdmitResult Admit(MqttWireConnection connection, out MqttWireConnection? replaced)
+    internal MqttAdmitResult Admit(MqttWireConnection connection, out MqttWireConnection? replaced, out bool full)
     {
         replaced = null;
+        full = false;
         lock (Registry.Gate)
         {
             // Entering the step reserves the connection's send path for its CONNACK; a refusal gives it up again.
@@ -453,6 +474,15 @@ public sealed class MqttWireServer
             try
             {
                 MqttWireConnection? existing = Registry.Find(connection.ClientId);
+                if (existing is null && Options.MaxConnections is int maxConnections
+                    && !Registry.HasPlaceForNew(maxConnections))
+                {
+                    // A takeover replaces a connection and so always has a place; a new one is refused before OnAdmit
+                    // is called.
+                    full = true;
+                    return MqttAdmitResult.Refuse(MqttReasonCode.QuotaExceeded, MqttWireConnection.ConnectionLimitReason);
+                }
+
                 MqttAdmitResult result = Handler.OnAdmit(connection, existing);
                 if (!result.IsAccepted)
                 {
@@ -475,6 +505,245 @@ public sealed class MqttWireServer
                 {
                     connection.LeaveRefusedAdmission();
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Makes room in <see cref="OutgoingBudget"/> for bytes a connection could not count (the design of the limits
+    /// across connections, 5.3). It walks the slots, without the locks, for the open connection that has the most
+    /// bytes waiting, and evicts it with <c>0x97</c>: in the usual case, one connection that holds most of the total,
+    /// that is all, and nothing is rented or sorted. Only when the bytes still do not fit, and more connections have
+    /// bytes waiting, does it walk again, into arrays from the shared pool as long as the connections the first walk
+    /// counted, and evict those largest first (<see cref="EvictLargestFirst"/>), until the bytes fit, or until the
+    /// requester no longer needs to queue them: each eviction takes the waiting bytes out of the total in that close,
+    /// and before each the requester is asked again, under its lock, whether its message or answer would still wait
+    /// (<see cref="MqttWireConnection.StillNeedsRoom"/>). The requester is one of the candidates, with what waits for
+    /// it, not with the bytes it asks room for. A candidate whose queue has been written out since the walk is left
+    /// open (<see cref="MqttWireConnection.TryEvictForServerTotal"/>). A walk reads each connection's two counts
+    /// without its lock, and so may catch one between its two changes of them, where what waits for it looks like
+    /// nothing; so a walk that finds nothing waiting anywhere is not believed: the slots are walked again with each
+    /// connection's lock taken (<see cref="MqttWireConnection.GetQueuedBytes"/>), which waits for such a change to end.
+    /// Only when that walk finds nothing either, with the total still short and the requester still in need, is the
+    /// requester evicted, a connection with nothing waiting: the total is then in charges being made at that moment.
+    /// One relief runs at a time, so two threads short of room for the same bytes never evict a connection each: the
+    /// second finds the room the first made. Called outside every connection's lock and the registry's; an eviction
+    /// takes the evicted connection's lock and calls no code of the host's.
+    /// </summary>
+    /// <param name="requester">
+    /// The connection that asks for room.
+    /// </param>
+    /// <param name="bytes">
+    /// The bytes it could not count, at most <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>, so at most the
+    /// limit.
+    /// </param>
+    /// <param name="deliveryQoS">
+    /// The QoS of the delivery that asks, or <see langword="null"/> for an answer of the read path.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the requester is to decide again: there may be room now, or it may not need it any
+    /// more; <see langword="false"/> when the requester itself was evicted.
+    /// </returns>
+    internal bool TryMakeRoom(MqttWireConnection requester, int bytes, MqttQoS? deliveryQoS)
+    {
+        // Only a connection of a server with the limit set is ever refused a charge, and so asks.
+        OutgoingBudget budget = OutgoingBudget!;
+        lock (_reliefGate)
+        {
+            if (budget.HasRoom(bytes))
+            {
+                return true;
+            }
+
+            MqttWireConnection?[] slots = Registry.Slots;
+            int count = FindLargestQueue(slots, underLock: false, out MqttWireConnection? largest);
+            if (count == 0)
+            {
+                // The total is short, so something waits somewhere: a walk that saw nothing caught the connections
+                // that hold it in the middle of a change. Under their locks the counts are whole.
+                count = FindLargestQueue(slots, underLock: true, out largest);
+            }
+
+            if (budget.HasRoom(bytes) || !requester.StillNeedsRoom(deliveryQoS))
+            {
+                return true;
+            }
+
+            if (largest is null)
+            {
+                // Nothing waits anywhere, under the locks either: the total is in charges being made now.
+                requester.BeginClose(CloseCause.ServerOutgoingLimitPassed, MqttReasonCode.QuotaExceeded,
+                    reasonString: null);
+                return false;
+            }
+
+            if (largest.TryEvictForServerTotal() && ReferenceEquals(largest, requester))
+            {
+                return false;
+            }
+
+            // With one queue found, or the room made, or the need gone, the requester decides again, and asks again
+            // if it is still short; the arrays are rented only for a relief that has to evict more than one.
+            return count == 1 || budget.HasRoom(bytes) || !requester.StillNeedsRoom(deliveryQoS)
+                || EvictLargestFirst(budget, requester, bytes, deliveryQoS, slots, count - 1);
+        }
+    }
+
+    /// <summary>
+    /// Finds the open connection that has the most bytes waiting now, and counts those that have any, walking the
+    /// slots without the registry's lock, as the sweep does, and renting nothing.
+    /// </summary>
+    /// <param name="slots">
+    /// The registry's slots.
+    /// </param>
+    /// <param name="underLock">
+    /// <see langword="false"/> to read each connection's counts without its lock
+    /// (<see cref="MqttWireConnection.QueuedBytesNow"/>): a figure may then be a moment late, or mix two moments and
+    /// be too low or too high, which the eviction checks again under the lock. <see langword="true"/> to take each
+    /// connection's lock for its figure (<see cref="MqttWireConnection.GetQueuedBytes"/>), for the walk that follows
+    /// one that found nothing.
+    /// </param>
+    /// <param name="largest">
+    /// The connection that has the most waiting, the first of them when several have as much; <see langword="null"/>
+    /// when none has any.
+    /// </param>
+    /// <returns>
+    /// How many open connections have bytes waiting.
+    /// </returns>
+    private static int FindLargestQueue(MqttWireConnection?[] slots, bool underLock, out MqttWireConnection? largest)
+    {
+        largest = null;
+        int most = 0;
+        int count = 0;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            MqttWireConnection? connection = Volatile.Read(ref slots[i]);
+            if (connection is null || connection.StateNow != ConnectionState.Active)
+            {
+                continue;
+            }
+
+            int bytes = underLock ? connection.GetQueuedBytes() : connection.QueuedBytesNow;
+            if (bytes <= 0)
+            {
+                continue;
+            }
+
+            count++;
+            if (bytes > most)
+            {
+                most = bytes;
+                largest = connection;
+            }
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// Evicts more connections for a relief whose largest queue did not free enough: walks the slots again into two
+    /// arrays from the shared pool, sorts the connections found by the bytes each has waiting, and evicts them largest
+    /// first until the bytes fit or the requester no longer needs to queue them. Called in the hold of the relief's
+    /// lock by <see cref="TryMakeRoom"/>. The arrays are rented for the connections the first walk counted, not for
+    /// the slots, and only the entries written are cleared before the connections' array goes back. Should more
+    /// connections have bytes waiting by now than the arrays hold, the walk stops when they are full, and the
+    /// connections it did not reach are left for the next relief: the requester asks again if it is still short.
+    /// </summary>
+    /// <param name="budget">
+    /// The server's total.
+    /// </param>
+    /// <param name="requester">
+    /// The connection that asks for room.
+    /// </param>
+    /// <param name="bytes">
+    /// The bytes it could not count.
+    /// </param>
+    /// <param name="deliveryQoS">
+    /// The QoS of the delivery that asks, or <see langword="null"/> for an answer.
+    /// </param>
+    /// <param name="slots">
+    /// The registry's slots.
+    /// </param>
+    /// <param name="expected">
+    /// How many connections the first walk left with bytes waiting, at least 1: the least the arrays hold.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the requester is to decide again; <see langword="false"/> when it was evicted.
+    /// </returns>
+    private static bool EvictLargestFirst(OutgoingBudget budget, MqttWireConnection requester, int bytes,
+        MqttQoS? deliveryQoS, MqttWireConnection?[] slots, int expected)
+    {
+        MqttWireConnection[] candidates = ArrayPool<MqttWireConnection>.Shared.Rent(expected);
+        int[] queued = ArrayPool<int>.Shared.Rent(expected);
+        int count = 0;
+        try
+        {
+            CollectQueues(slots, candidates, queued, ref count);
+
+            // Ascending, so the largest is last; the sort allocates nothing for arrays of value keys.
+            Array.Sort(queued, candidates, index: 0, count);
+            for (int i = count - 1; i >= 0; i--)
+            {
+                if (budget.HasRoom(bytes) || !requester.StillNeedsRoom(deliveryQoS))
+                {
+                    return true;
+                }
+
+                MqttWireConnection candidate = candidates[i];
+                if (candidate.TryEvictForServerTotal() && ReferenceEquals(candidate, requester))
+                {
+                    return false;
+                }
+            }
+
+            // Every candidate was evicted or had emptied its queue: the requester decides again, and asks again if it
+            // is still short.
+            return true;
+        }
+        finally
+        {
+            // Only what was written: the pool may have handed out arrays far longer than was asked for.
+            Array.Clear(candidates, index: 0, count);
+            ArrayPool<MqttWireConnection>.Shared.Return(candidates);
+            ArrayPool<int>.Shared.Return(queued);
+        }
+    }
+
+    /// <summary>
+    /// Collects the open connections that have bytes waiting now (<see cref="MqttWireConnection.QueuedBytesNow"/>)
+    /// into the arrays of <see cref="EvictLargestFirst"/>, walking the slots without the lock, until the slots end or
+    /// the arrays are full.
+    /// </summary>
+    /// <param name="slots">
+    /// The registry's slots.
+    /// </param>
+    /// <param name="candidates">
+    /// Where the connections go.
+    /// </param>
+    /// <param name="queued">
+    /// Where the bytes each has waiting go, at the same index.
+    /// </param>
+    /// <param name="count">
+    /// How many connections have been written, counted as each is, so that the caller clears exactly those.
+    /// </param>
+    private static void CollectQueues(MqttWireConnection?[] slots, MqttWireConnection[] candidates, int[] queued,
+        ref int count)
+    {
+        int capacity = Math.Min(candidates.Length, queued.Length);
+        for (int i = 0; i < slots.Length && count < capacity; i++)
+        {
+            MqttWireConnection? connection = Volatile.Read(ref slots[i]);
+            if (connection is null || connection.StateNow != ConnectionState.Active)
+            {
+                continue;
+            }
+
+            int bytes = connection.QueuedBytesNow;
+            if (bytes > 0)
+            {
+                candidates[count] = connection;
+                queued[count] = bytes;
+                count++;
             }
         }
     }

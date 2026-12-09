@@ -493,4 +493,32 @@ internal static partial class ServerLog
     [LoggerMessage(EventId = 22, Level = LogLevel.Error,
         Message = "{Method} for client {ClientId} had not returned when the server stopped; the stop does not wait for it.")]
     public static partial void HostCallDidNotReturn(ILogger logger, string clientId, string method);
+
+    /// <summary>
+    /// Logs that a client was refused with CONNACK 0x97 because the server held
+    /// <see cref="MqttWireServerOptions.MaxConnections"/> connections and the client would have replaced none.
+    /// </summary>
+    /// <param name="logger">
+    /// The server's logger.
+    /// </param>
+    /// <param name="clientId">
+    /// The client identifier of the CONNECT.
+    /// </param>
+    [LoggerMessage(EventId = 23, Level = LogLevel.Debug,
+        Message = "Client {ClientId} was refused: the server has reached its connection limit.")]
+    public static partial void ConnectionLimitReached(ILogger logger, string clientId);
+
+    /// <summary>
+    /// Logs that the bytes waiting for all clients reached <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/>
+    /// and the client held the most of them, so its connection was evicted.
+    /// </summary>
+    /// <param name="logger">
+    /// The server's logger.
+    /// </param>
+    /// <param name="clientId">
+    /// The client identifier of the connection.
+    /// </param>
+    [LoggerMessage(EventId = 24, Level = LogLevel.Debug,
+        Message = "The bytes waiting for all clients reached the server's limit and client {ClientId} held the most; the connection was evicted.")]
+    public static partial void ServerOutgoingLimitPassed(ILogger logger, string clientId);
 }

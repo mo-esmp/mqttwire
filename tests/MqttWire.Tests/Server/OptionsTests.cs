@@ -28,6 +28,8 @@ public sealed class OptionsTests
         options.MaxPublishPayloadBytes.ShouldBe(65_536);
         options.MaxOutgoingMessages.ShouldBe(1_000);
         options.MaxOutgoingBytes.ShouldBe(1_048_576);
+        options.MaxConnections.ShouldBeNull();
+        options.MaxTotalOutgoingBytes.ShouldBeNull();
     }
 
     /// <summary>
@@ -152,6 +154,47 @@ public sealed class OptionsTests
         // Assert
         failed.Failed.ShouldBeTrue();
         failed.Failures.ShouldHaveSingleItem().ShouldContain("MaxOutgoingBytes");
+        succeeded.Succeeded.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a connection limit below 1 is refused, and 1 itself is accepted.
+    /// </summary>
+    [Fact]
+    public void Validate_MaxConnectionsZero_Fails()
+    {
+        // Arrange
+        MqttWireServerOptions zero = new() { MaxConnections = 0 };
+        MqttWireServerOptions one = new() { MaxConnections = 1 };
+
+        // Act
+        ValidateOptionsResult failed = Validate(zero);
+        ValidateOptionsResult succeeded = Validate(one);
+
+        // Assert
+        failed.Failed.ShouldBeTrue();
+        failed.Failures.ShouldHaveSingleItem().ShouldContain("MaxConnections");
+        succeeded.Succeeded.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a limit on the bytes of all connections below the limit of one connection is refused, so that a
+    /// message one connection may hold always fits the total, and the limit of one connection itself is accepted.
+    /// </summary>
+    [Fact]
+    public void Validate_MaxTotalOutgoingBytesBelowMaxOutgoingBytes_Fails()
+    {
+        // Arrange
+        MqttWireServerOptions below = new() { MaxOutgoingBytes = 65_536, MaxTotalOutgoingBytes = 65_535 };
+        MqttWireServerOptions equal = new() { MaxOutgoingBytes = 65_536, MaxTotalOutgoingBytes = 65_536 };
+
+        // Act
+        ValidateOptionsResult failed = Validate(below);
+        ValidateOptionsResult succeeded = Validate(equal);
+
+        // Assert
+        failed.Failed.ShouldBeTrue();
+        failed.Failures.ShouldHaveSingleItem().ShouldContain("MaxTotalOutgoingBytes");
         succeeded.Succeeded.ShouldBeTrue();
     }
 

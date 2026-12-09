@@ -13,7 +13,10 @@ public sealed class CloseCauseTests
     /// The causes of ends before an admission, which no <c>OnClosed</c> reports.
     /// </summary>
     private static readonly CloseCause[] s_beforeAdmission =
-        [CloseCause.RefusedByHost, CloseCause.AuthenticationTimedOut, CloseCause.ConnectTimedOut];
+        [
+            CloseCause.RefusedByHost, CloseCause.AuthenticationTimedOut, CloseCause.ConnectTimedOut,
+            CloseCause.ConnectionLimitReached,
+        ];
 
     /// <summary>
     /// Proves that every member of the public enum has a member of the internal enum with the same name and value.
@@ -57,8 +60,9 @@ public sealed class CloseCauseTests
 
     /// <summary>
     /// Proves that narrowing gives each cause the public reason the design says: itself for those the public enum
-    /// names, <see cref="MqttCloseReason.ConnectionLost"/> for a fault of the send path, and nothing for the three
-    /// ends before an admission.
+    /// names, <see cref="MqttCloseReason.ConnectionLost"/> for a fault of the send path,
+    /// <see cref="MqttCloseReason.OutgoingLimitPassed"/> for an eviction for the server's total, and nothing for the
+    /// four ends before an admission.
     /// </summary>
     [Fact]
     public void TryNarrow_EveryCause_GivesThePublicReasonOrNone()
@@ -76,6 +80,10 @@ public sealed class CloseCauseTests
             if (cause == CloseCause.SendPathFaulted)
             {
                 reason.ShouldBe(MqttCloseReason.ConnectionLost);
+            }
+            else if (cause == CloseCause.ServerOutgoingLimitPassed)
+            {
+                reason.ShouldBe(MqttCloseReason.OutgoingLimitPassed);
             }
             else if (!beforeAdmission)
             {

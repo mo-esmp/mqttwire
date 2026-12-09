@@ -464,9 +464,52 @@ public sealed class ServerCloseTests
     }
 
     /// <summary>
+    /// Proves that a close that finds a write in progress releases what waits behind it, a delivery and a PINGRESP,
+    /// in that close: the queue and the control packets' buffer go back to their pools then, not when the stuck write
+    /// ends, and only the write itself stays counted.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Close_WriteHeldWithADeliveryAndAnAnswerWaiting_ReleasesThemInTheClose()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+        connection.Deliver(ClientPackets.PingReq);
+        ConnectionCounts beforeTheClose = server.GetCounts();
+
+        // Act
+        server.Close(MqttReasonCode.AdministrativeAction);
+        ConnectionCounts afterTheClose = server.GetCounts();
+        int outstandingAfterTheClose = harness.Pool.Outstanding;
+        connection.CompleteHeldWrites(new IOException("The socket was aborted."));
+        await connection.RunEnded();
+
+        // Assert
+        beforeTheClose.WaitingDeliveries.ShouldBe(1);
+        beforeTheClose.WaitingControlPackets.ShouldBe(1);
+        afterTheClose.WaitingDeliveries.ShouldBe(0);
+        afterTheClose.WaitingControlPackets.ShouldBe(0);
+        afterTheClose.OutgoingBytes.ShouldBe(5);
+        afterTheClose.IsWriting.ShouldBeTrue();
+
+        // The buffer of the write in progress, which the link still holds.
+        outstandingAfterTheClose.ShouldBe(1);
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 ClosedByHost"]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that a write the link does not take is bounded by the write deadline: after 14 seconds the connection
     /// is open, and at the first sweep past 15 the link is aborted, no DISCONNECT is attempted, <c>OnClosed</c>
-    /// reports <see cref="MqttCloseReason.WriteTimedOut"/>, and what waited behind the write is released.
+    /// reports <see cref="MqttCloseReason.WriteTimedOut"/>, and what waited behind the write is released in the abort,
+    /// without waiting for the stuck write to end.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -499,9 +542,11 @@ public sealed class ServerCloseTests
         stateAt14.ShouldBe(ConnectionState.Active);
         abortedAt16.ShouldBeTrue();
 
-        // Aborting released nothing: the delivery and the PINGRESP still waited behind the write in progress.
-        heldAt16.WaitingDeliveries.ShouldBe(1);
-        heldAt16.WaitingControlPackets.ShouldBe(1);
+        // Aborting released what waited behind the write in progress, the delivery and the PINGRESP, and left counted
+        // only the write itself, "m1" to "a/b".
+        heldAt16.WaitingDeliveries.ShouldBe(0);
+        heldAt16.WaitingControlPackets.ShouldBe(0);
+        heldAt16.OutgoingBytes.ShouldBe(5);
         connection.TakeWritten().ShouldBeEmpty();
         connection.Link.ClosedWith.ShouldBeNull();
         harness.ClosedCalls().ShouldBe(["OnClosed c1 WriteTimedOut"]);

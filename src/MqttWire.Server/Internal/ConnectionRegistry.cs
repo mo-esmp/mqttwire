@@ -226,6 +226,22 @@ internal sealed class ConnectionRegistry
     }
 
     /// <summary>
+    /// Tells whether a new connection, one that replaces none, would fit under a limit on the connections in the
+    /// table. The caller holds <see cref="Gate"/>, so the answer holds until it releases it.
+    /// </summary>
+    /// <param name="maxConnections">
+    /// The most connections the table may hold, at least 1.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the table holds fewer connections than the limit.
+    /// </returns>
+    public bool HasPlaceForNew(int maxConnections)
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        return _table.Count < maxConnections;
+    }
+
+    /// <summary>
     /// Makes a connection the one that has its client id, in place of any other. The caller holds
     /// <see cref="Gate"/>.
     /// </summary>

@@ -109,6 +109,31 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   of two.
 - The `GroupChat` sample passes the subscription's options to its router and sends with
   `PublishFrom`.
+- **Limits across connections** (#40), both off by default and costing nothing then:
+  - `MqttWireServerOptions.MaxConnections` caps the connections the server admits at once, as
+    `ConnectionCount` counts them. A client past it is refused with CONNACK `0x97` (quota
+    exceeded) after `OnConnectAsync` has accepted it and before `OnAdmit` is called, and gets no
+    `OnClosed`; checked only then, the refusal tells an unauthenticated client nothing about
+    which client ids are connected. A client that takes over its own client id is never refused
+    for it.
+  - `MqttWireServerOptions.MaxTotalOutgoingBytes` caps the bytes waiting for all clients
+    together: what `MaxOutgoingBytes` counts for each, less the message being written. It may
+    not be lower than `MaxOutgoingBytes`. A message written at once is not counted, so clients
+    that keep up never touch the shared count. When a message, or an acknowledgement, that has
+    to wait would pass it, the connection that has the most waiting is disconnected with `0x97`,
+    and the next, until there is room; `OnClosed` says `OutgoingLimitPassed`. The message is
+    then taken, or `TrySend` answers `Evicted` when its own connection had the most waiting. A
+    connection with nothing waiting is never disconnected for it, and the disconnections stop as
+    soon as the message would no longer wait.
+  - A connection that begins to close while its write is stuck gives the messages and
+    acknowledgements waiting behind that write back at once, not when the write ends, with or
+    without the limits.
+  - Two new log events: 23 for a client refused for the connection limit, 24 for a connection
+    evicted for the total.
+  - A limit on how fast clients connect is left to ASP.NET Core's rate limiter, on the endpoint
+    `MapMqttWire` returns
+  ([the design](docs/specs/2026-12-07-limits-across-connections-design.md),
+  [the measurement](docs/bench/2026-12-limits-across-connections.md)).
 
 ## 0.1.0-preview.5 (2026-12-01)
 

@@ -313,6 +313,58 @@ public sealed class ServerAllocationTests
     }
 
     /// <summary>
+    /// Proves that a QoS 0 <c>TrySend</c> on a socket that takes every write at once allocates nothing in an optimized
+    /// build with <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> set either: the server's total is one
+    /// counter, changed in place, and is back to 0 when the writes have ended.
+    /// </summary>
+    [Fact]
+    public void TrySend_QoS0WithTheServersTotalLimit_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) =
+            Connect(connect: null, static options => options.MaxTotalOutgoingBytes = 4 << 20);
+        MemoryLink link = connection.Link;
+        SendEach(server, s_hi, MqttQoS.AtMostOnce);
+        link.TakeWritten();
+        byte[] expected = Repeat(ClientPackets.PublishQoS0, Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        SendEach(server, s_hi, MqttQoS.AtMostOnce);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        link.TakeWritten().ShouldBe(expected);
+        harness.Server.OutgoingBudget.ShouldNotBeNull().Total.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a <c>TrySend</c> that waits behind a held write allocates nothing in an optimized build with
+    /// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> set either, once the queue exists: every waiting
+    /// delivery is counted in the server's total in place, and taken out of it when written.
+    /// </summary>
+    [Fact]
+    public void TrySend_BehindAHeldWriteWithTheServersTotalLimit_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) =
+            Connect(connect: null, static options => options.MaxTotalOutgoingBytes = 4 << 20);
+        MemoryLink link = connection.Link;
+        byte[] expected = Repeat(ClientPackets.PublishQoS0, (DeliveriesPerHold + 1) * (Iterations / DeliveriesPerHold));
+        SendBehindHeldWrites(connection, server);
+        link.TakeWritten();
+
+        // Act
+        long allocated = SendBehindHeldWrites(connection, server);
+
+        // Assert
+        AssertNothingAllocated(allocated);
+        link.TakeWritten().ShouldBe(expected);
+        harness.Server.OutgoingBudget.ShouldNotBeNull().Total.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that an answer that waits behind a held write allocates nothing in an optimized build once the control
     /// buffer has been rented: a QoS 1 PUBLISH is read, handed to the host, and its PUBACK appended behind the PUBACKs
     /// that wait. Each hold of 200 publishes is started and released outside the measurement, since the link gives the
@@ -1176,12 +1228,16 @@ public sealed class ServerAllocationTests
     /// <param name="connect">
     /// The CONNECT, or <see langword="null"/> for the harness's own.
     /// </param>
+    /// <param name="configure">
+    /// Changes the default options, or <see langword="null"/> to keep them.
+    /// </param>
     /// <returns>
     /// The harness, the connection, and the server's side of it.
     /// </returns>
-    private static (ServerHarness Harness, TestConnection Connection, MqttWireConnection Server) Connect(byte[]? connect)
+    private static (ServerHarness Harness, TestConnection Connection, MqttWireConnection Server) Connect(byte[]? connect,
+        Action<MqttWireServerOptions>? configure = null)
     {
-        ServerHarness harness = ServerHarness.Create(pool: ArrayPool<byte>.Shared);
+        ServerHarness harness = ServerHarness.Create(configure, pool: ArrayPool<byte>.Shared);
         harness.Handler.RecordsCalls = false;
         TestConnection connection = harness.Connect(connect: connect);
         return (harness, connection, connection.Connection.ShouldNotBeNull());

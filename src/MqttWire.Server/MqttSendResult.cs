@@ -27,8 +27,9 @@ public enum MqttSendResult
     /// <summary>
     /// The connection was just evicted because it could not keep up: one more message would have passed
     /// <see cref="MqttWireServerOptions.MaxOutgoingMessages"/>, or its topic and payload would have taken what waits
-    /// past <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>. The message was not taken, and the connection is
-    /// being closed with 0x97 (quota exceeded).
+    /// past <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>; or the message would have taken what waits for all
+    /// clients past <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> and this connection held the most. The
+    /// message was not taken, and the connection is being closed with 0x97 (quota exceeded).
     /// </summary>
     Evicted,
 

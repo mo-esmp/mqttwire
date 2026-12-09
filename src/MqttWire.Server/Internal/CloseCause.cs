@@ -2,10 +2,11 @@
 
 /// <summary>
 /// Why a connection ended, as the server records it for its log (design 6.12): every member of
-/// <see cref="MqttCloseReason"/> with the same value, and four ends the public enum does not name. Three of them end
-/// a connection that was never admitted, so no <see cref="IMqttWireHandler.OnClosed"/> reports them; the fourth is
-/// reported as <see cref="MqttCloseReason.ConnectionLost"/>. It is narrowed to <see cref="MqttCloseReason"/> only
-/// where <see cref="IMqttWireHandler.OnClosed"/> is called.
+/// <see cref="MqttCloseReason"/> with the same value, and six ends the public enum does not name. Four of them end
+/// a connection that was never admitted, so no <see cref="IMqttWireHandler.OnClosed"/> reports them; a fault of the
+/// send path is reported as <see cref="MqttCloseReason.ConnectionLost"/>, and an eviction for the server's total as
+/// <see cref="MqttCloseReason.OutgoingLimitPassed"/>. It is narrowed to <see cref="MqttCloseReason"/> only where
+/// <see cref="IMqttWireHandler.OnClosed"/> is called.
 /// </summary>
 internal enum CloseCause : byte
 {
@@ -106,4 +107,17 @@ internal enum CloseCause : byte
     /// <see cref="MqttCloseReason.ConnectionLost"/>.
     /// </summary>
     SendPathFaulted,
+
+    /// <summary>
+    /// The server held <see cref="MqttWireServerOptions.MaxConnections"/> connections and the CONNECT would have
+    /// replaced none; the connection was never admitted.
+    /// </summary>
+    ConnectionLimitReached,
+
+    /// <summary>
+    /// The bytes held on the way out for all connections reached
+    /// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> and this connection held the most; reported to the
+    /// host as <see cref="MqttCloseReason.OutgoingLimitPassed"/>.
+    /// </summary>
+    ServerOutgoingLimitPassed,
 }

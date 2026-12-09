@@ -157,14 +157,17 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// The bytes counted against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: the topic and the payload of
     /// each waiting delivery and of the delivery being written, and the bytes of the waiting control packets. Guarded
-    /// by <see cref="_sendLock"/>.
+    /// by <see cref="_sendLock"/>. While the connection is not closing, the server's
+    /// <see cref="MqttWireServer.OutgoingBudget"/>, when it has one, changes in the same hold with what waits, all of
+    /// it but <see cref="_writingBytes"/>; read without the lock by the server's relief (<see cref="QueuedBytesNow"/>).
     /// </summary>
     private int _outgoingBytes;
 
     /// <summary>
     /// The bytes counted for the delivery being written, its topic and its payload, which leave
-    /// <see cref="_outgoingBytes"/> when its last piece has been written; 0 when no delivery is being written.
-    /// Guarded by <see cref="_sendLock"/>.
+    /// <see cref="_outgoingBytes"/> when its last piece has been written; 0 when no delivery is being written. Not in
+    /// the server's <see cref="MqttWireServer.OutgoingBudget"/>, which counts what waits. Guarded by
+    /// <see cref="_sendLock"/>; read without it by <see cref="QueuedBytesNow"/>.
     /// </summary>
     private int _writingBytes;
 
@@ -264,6 +267,60 @@ public sealed partial class MqttWireConnection
     /// Gets the state now; it may change at any moment after it is read.
     /// </summary>
     internal ConnectionState StateNow => _state;
+
+    /// <summary>
+    /// Gets the bytes that wait now, the part of <see cref="_outgoingBytes"/> that the server's
+    /// <see cref="MqttWireServer.OutgoingBudget"/> counts: all but the delivery being written. Read without the send
+    /// path's lock, from two fields that another thread may be changing, so it is a hint: a moment late, or mixing two
+    /// moments, which may count the delivery being written or make it 0 or less. For the server's relief, which looks
+    /// for the connection that has the most waiting (<see cref="MqttWireServer.TryMakeRoom"/>), checks again under
+    /// the lock before it evicts (<see cref="TryEvictForServerTotal"/>), and reads <see cref="GetQueuedBytes"/> when
+    /// these figures say that nothing waits anywhere.
+    /// </summary>
+    internal int QueuedBytesNow => Volatile.Read(ref _outgoingBytes) - Volatile.Read(ref _writingBytes);
+
+    /// <summary>
+    /// Gets the bytes that wait now, as <see cref="QueuedBytesNow"/> does but exactly: read in a hold of the send
+    /// path's lock, which waits for a change of the two counts in progress on another thread to end. For the walk of
+    /// the server's relief that follows one that found nothing waiting anywhere (<see cref="MqttWireServer.TryMakeRoom"/>);
+    /// called outside the lock.
+    /// </summary>
+    /// <returns>
+    /// The bytes waiting; 0 for a connection that is not open, which counts nothing in the server's total.
+    /// </returns>
+    internal int GetQueuedBytes()
+    {
+        lock (_sendLock)
+        {
+            return _state == ConnectionState.Active ? _outgoingBytes - _writingBytes : 0;
+        }
+    }
+
+    /// <summary>
+    /// Tells whether a message or an answer that the server's total had no room for would still have to wait, so
+    /// that the server's relief still has to make room for it (<see cref="MqttWireServer.TryMakeRoom"/>): the
+    /// connection is open and its send path is taken, or, for a delivery, deliveries wait already or the window is
+    /// full. Takes the send path's lock; called outside it, by the relief, before each eviction.
+    /// </summary>
+    /// <param name="deliveryQoS">
+    /// The QoS of the delivery, or <see langword="null"/> for an answer of the read path.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when it would still wait; <see langword="false"/> when it could be written at once now,
+    /// without room, or when the connection is no longer open and it would not be taken at all.
+    /// </returns>
+    internal bool StillNeedsRoom(MqttQoS? deliveryQoS)
+    {
+        lock (_sendLock)
+        {
+            if (_state != ConnectionState.Active)
+            {
+                return false;
+            }
+
+            return deliveryQoS is not { } qos ? _writing : _writing || _waiting is not null || !HasWindowRoom(qos);
+        }
+    }
 
     /// <summary>
     /// Gets a value indicating whether the token of the host's <see cref="IMqttWireHandler.OnConnectAsync"/> was

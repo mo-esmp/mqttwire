@@ -742,8 +742,8 @@ public sealed class ServerBufferTests
     /// <summary>
     /// Proves that the control buffer of the packets that wait behind a held write is returned once when the
     /// connection is aborted: a PINGRESP and a PUBACK wait behind a held delivery; the host's close aborts the link and
-    /// returns nothing; when the held write then fails, the Closing step returns the delivery's buffer and the control
-    /// buffer, each once, and nothing is written.
+    /// returns the control buffer at once, without waiting for the held write; when that write then fails, the
+    /// delivery's buffer is returned, once, and nothing is written.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -774,7 +774,7 @@ public sealed class ServerBufferTests
         waiting.WaitingControlPackets.ShouldBe(2);
         outWhileWaiting.ShouldBe(2);
         aborted.ShouldBeTrue();
-        outAfterTheAbort.ShouldBe(2);
+        outAfterTheAbort.ShouldBe(1);
         connection.TakeWritten().ShouldBeEmpty();
         server.GetCounts().ShouldBe(ServerHarness.Idle);
         harness.ClosedCalls().ShouldBe(["OnClosed c1 ClosedByHost"]);
