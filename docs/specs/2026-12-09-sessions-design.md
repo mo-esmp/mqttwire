@@ -113,7 +113,7 @@ sees only the handle:
 - `OnSubscribe`, `OnUnsubscribe` and `OnPublish` of a later link are called with the handle.
 - `TrySend` on the handle goes to the current link, as a send on a connection without a session
   does; while the client is away it parks the message (section 4.5). A send on a connection
-  without a session reads one null field more than before, and nothing else changes on its path.
+  without a session reads one null field more than before; what it costs is in section 12.
 - `Close` on the handle ends the session: it closes the current link with `ClosedByHost`, or,
   while the client is away, ends the session at once, with `OnClosed` queued to the thread pool,
   since it never runs inside the host's own `Close`.
@@ -408,4 +408,13 @@ MQTTnet's server leaves off by default) and against MqttWire's.
 - The idle-memory benchmark measures an idle connection with and without a session; without one
   it stays within the target of floor + 1 KB, and the unit tests' bound of 768 bytes holds.
 - The codec's and the server's delivery benchmarks are measured before and after, on .NET 10 and
-  .NET 11, to show that a connection without a session pays nothing measurable.
+  .NET 11, to show what a connection without a session pays.
+
+The results are in [the report](../bench/2026-12-sessions.md). Idle, a connection costs 658 to
+694 bytes above the floor without a session and 736 to 783 with one: the target is met with
+and without. The codec, the delivery encoding and the client measured as before. A message
+that waits behind a held write, on a connection without a session, costs 1.5 to 2.1 ns more on
+.NET 10 and 0 to 1.1 ns more on .NET 11, and allocates nothing, as before. The decision under
+the lock therefore takes no out parameter for the redirect of 4.3, where a message sent while
+the link ends goes to the session: a session's link that is no longer Active answers with an
+internal value that is not a member of `MqttSendResult` and never reaches the host.
