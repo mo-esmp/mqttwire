@@ -160,12 +160,14 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
     `MqttWireConnection.IsConnected` says whether the client is connected now.
   - A client that comes back with Clean Start 0 gets Session Present 1, then a PUBREL for each
     delivery past its PUBREC, then the unacknowledged deliveries again with DUP 1 and their
-    packet identifiers, within its new Receive Maximum, then what waited, in order. The new
-    connection has `SessionPresent` true in `OnAdmit`, with the session's connection as
+    packet identifiers, within its new Receive Maximum, then what waited, in order. What is too
+    large for a smaller Maximum Packet Size it comes back with is dropped (MQTT 5, 3.1.2.25). The
+    new connection has `SessionPresent` true in `OnAdmit`, with the session's connection as
     `replaces`, and gets `OnClosed(SessionResumed)` once the session is its own.
   - A session ends, with one `OnClosed` for the host's connection: `SessionExpired` once its
     interval passes, `TakenOver` for Clean Start 1, `OutgoingLimitPassed` for a waiting message
-    past `MaxOutgoingMessages` or `MaxOutgoingBytes` (`TrySend` answers `Evicted`),
+    past `MaxOutgoingMessages` or `MaxOutgoingBytes` (`TrySend` answers `Evicted`), or for a
+    link that ends holding more than they allow, its deliveries in flight counted,
     `MessageTooLargeToSend` for one too large for the client (`TooLarge`), `ClosedByHost`,
     `ServerStopping`, or a DISCONNECT with Session Expiry Interval 0.
   - An away session counts in `MaxConnections`; what it holds is outside

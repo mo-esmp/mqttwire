@@ -209,6 +209,11 @@ public sealed partial class MqttWireConnection
         Debug.Assert(session.Gate.IsHeldByCurrentThread && session.IsAway, "The caller holds an away session's lock.");
         _server.Registry.RemoveAwayLocked(session);
         session.TakeParked(out WaitingDeliveries? waiting, out int waitingBytes, out ExchangeRecords? records);
+        if (_clientMaxPacketSize < session.ClientMaxPacketSize)
+        {
+            waitingBytes -= DropTooLargeForLink(ref waiting, ref records);
+        }
+
         lock (_sendLock)
         {
             _waiting = waiting;
@@ -226,6 +231,86 @@ public sealed partial class MqttWireConnection
         _server.OutgoingBudget?.ChargeOver(waitingBytes);
         ServerLog.SessionResumed(_server.Logger, ClientId, records?.ResendCount ?? 0);
     }
+
+    /// <summary>
+    /// Drops what a session parked that is too large for this link, whose client asked for a smaller Maximum Packet
+    /// Size than the link before it: a waiting delivery, or a delivery in flight that still has its message. MQTT
+    /// has the server discard such a packet without sending it, as if it had been sent (MQTT 5, 3.1.2.25), so the
+    /// host is not told; a delivery in flight is forgotten, and its packet identifier is free again. A queue or
+    /// records left empty go back to the server's pools. Called by <see cref="AttachLocked"/> before the link takes
+    /// them.
+    /// </summary>
+    /// <param name="waiting">
+    /// The waiting deliveries, or <see langword="null"/>; <see langword="null"/> when none is left.
+    /// </param>
+    /// <param name="records">
+    /// The records, or <see langword="null"/>; <see langword="null"/> when none is left.
+    /// </param>
+    /// <returns>
+    /// The bytes of the waiting deliveries dropped.
+    /// </returns>
+    private int DropTooLargeForLink(ref WaitingDeliveries? waiting, ref ExchangeRecords? records)
+    {
+        int dropped = 0;
+        if (waiting is not null)
+        {
+            // Each delivery is taken off the front and put back behind the others, unless it is dropped: the order
+            // stays the host's.
+            for (int left = waiting.Count; left > 0; left--)
+            {
+                PendingDelivery delivery = waiting.Peek();
+                waiting.Dequeue();
+                if (IsTooLargeForLink(delivery))
+                {
+                    dropped += delivery.Charge;
+                }
+                else
+                {
+                    waiting.Enqueue(delivery);
+                }
+            }
+        }
+
+        if (records is not null)
+        {
+            for (int i = records.DeliveryCount - 1; i >= 0; i--)
+            {
+                ref readonly PendingDelivery message = ref records.MessageAt(i);
+                if (!message.Topic.IsDefault && IsTooLargeForLink(message))
+                {
+                    records.RemoveDeliveryAt(i);
+                }
+            }
+        }
+
+        WaitingDeliveries? emptiedWaiting = waiting is { Count: 0 } ? waiting : null;
+        ExchangeRecords? emptiedRecords = records is { IsEmpty: true } ? records : null;
+        if (emptiedWaiting is not null)
+        {
+            waiting = null;
+        }
+
+        if (emptiedRecords is not null)
+        {
+            records = null;
+        }
+
+        ReleaseHeld(emptiedWaiting, emptiedRecords);
+        return dropped;
+    }
+
+    /// <summary>
+    /// Tells whether a parked message is too large for this link's client (<see cref="IsTooLargeToSend"/>).
+    /// </summary>
+    /// <param name="delivery">
+    /// The message.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when it is too large to send on this link.
+    /// </returns>
+    private bool IsTooLargeForLink(in PendingDelivery delivery) => IsTooLargeToSend(delivery.Topic.Utf8.Length,
+        delivery.Payload.Length, delivery.QoS, _server.Options.MaxOutgoingBytes, _clientMaxPacketSize,
+        hasMessageExpiry: delivery.ExpiresAtSecond != 0, delivery.Properties.Length);
 
     /// <summary>
     /// Waits, in the connect phase of a resumption, until the session's previous link has parked the session, and
@@ -355,7 +440,7 @@ public sealed partial class MqttWireConnection
                 }
                 else
                 {
-                    result = ParkLocked(session, delivery, out bound);
+                    result = ParkLocked(session, link, delivery, out bound);
                     if (result == MqttSendResult.Taken)
                     {
                         return result;
@@ -397,6 +482,10 @@ public sealed partial class MqttWireConnection
     /// <param name="session">
     /// The session.
     /// </param>
+    /// <param name="link">
+    /// The session's link while it ends, whose waiting deliveries and records the session takes when its run ends
+    /// and which count in the bounds with what is parked; <see langword="null"/> while the client is away.
+    /// </param>
     /// <param name="delivery">
     /// The message.
     /// </param>
@@ -410,10 +499,12 @@ public sealed partial class MqttWireConnection
     /// <see cref="MqttWireServerOptions.MaxOutgoingMessages"/> or <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>,
     /// or the pool threw; nothing changed then.
     /// </returns>
-    private MqttSendResult ParkLocked(ServerSession session, in PendingDelivery delivery, out CloseCause bound)
+    private static MqttSendResult ParkLocked(ServerSession session, MqttWireConnection? link,
+        in PendingDelivery delivery, out CloseCause bound)
     {
         Debug.Assert(session.Gate.IsHeldByCurrentThread, "The caller holds the session's lock.");
-        MqttWireServerOptions options = _server.Options;
+        MqttWireConnection handle = session.Handle;
+        MqttWireServerOptions options = handle._server.Options;
         if (IsTooLargeToSend(delivery.Topic.Utf8.Length, delivery.Payload.Length, delivery.QoS,
                 options.MaxOutgoingBytes, session.ClientMaxPacketSize, hasMessageExpiry: delivery.ExpiresAtSecond != 0,
                 delivery.Properties.Length))
@@ -424,8 +515,10 @@ public sealed partial class MqttWireConnection
 
         bound = CloseCause.OutgoingLimitPassed;
         int charge = delivery.Charge;
-        if ((session.Waiting?.Count ?? 0) >= options.MaxOutgoingMessages
-            || (long)session.ParkedBytes + charge > options.MaxOutgoingBytes)
+        int count = session.Waiting?.Count ?? 0;
+        long bytes = (long)session.ParkedBytes + charge;
+        link?.CountHeld(ref count, ref bytes);
+        if (count >= options.MaxOutgoingMessages || bytes > options.MaxOutgoingBytes)
         {
             return MqttSendResult.Evicted;
         }
@@ -434,13 +527,13 @@ public sealed partial class MqttWireConnection
         {
             try
             {
-                session.Waiting = _server.Pools.Waiting.Get();
+                session.Waiting = handle._server.Pools.Waiting.Get();
             }
             catch (Exception exception)
             {
                 // A fault inside MqttWire: the session ends as a connection would, reported as a lost connection.
                 bound = CloseCause.SendPathFaulted;
-                ServerLog.SendPathFaulted(_server.Logger, ClientId, exception);
+                ServerLog.SendPathFaulted(handle._server.Logger, handle.ClientId, exception);
                 return MqttSendResult.Evicted;
             }
         }
@@ -448,6 +541,31 @@ public sealed partial class MqttWireConnection
         session.Waiting.Enqueue(delivery);
         session.WaitingBytes += charge;
         return MqttSendResult.Taken;
+    }
+
+    /// <summary>
+    /// Adds what this link, which ends and keeps its session, still holds and will park in the session when its run
+    /// ends: the deliveries waiting on it, and the messages of its deliveries in flight. Called under the session's
+    /// lock; takes the send path's lock.
+    /// </summary>
+    /// <param name="count">
+    /// The count of waiting deliveries, to which this link's are added.
+    /// </param>
+    /// <param name="bytes">
+    /// The bytes, to which this link's waiting deliveries and kept messages are added.
+    /// </param>
+    private void CountHeld(ref int count, ref long bytes)
+    {
+        lock (_sendLock)
+        {
+            if (_waiting is { } waiting)
+            {
+                count += waiting.Count;
+                bytes += SumCharges(waiting);
+            }
+
+            bytes += _records?.HeldBytes ?? 0;
+        }
     }
 
     /// <summary>
@@ -591,8 +709,7 @@ public sealed partial class MqttWireConnection
 
                 if (ReferenceEquals(session.Current, this))
                 {
-                    kept = session.PendingEnd is null && session.ExpiryInterval != 0 && !registry.IsStopping
-                           && KeepsSession(CloseCause);
+                    kept = KeepsSessionAtRunEnd(session, waiting, records, ref cause);
                     if (kept)
                     {
                         ParkSessionLocked(session, ref waiting, ref records, now, out parkedWaiting);
@@ -624,6 +741,75 @@ public sealed partial class MqttWireConnection
         }
 
         registry.Release(this);
+    }
+
+    /// <summary>
+    /// Decides, at the end of this link's run, whether its session is parked: it has an interval over 0 and is not to
+    /// end, the server is not stopping, the link ends for a reason that keeps a session, and what would be parked is
+    /// within the bounds of a connection (<see cref="FitsSessionBounds"/>). Called under the registry's lock and the
+    /// session's.
+    /// </summary>
+    /// <param name="session">
+    /// The session, of which this link is the current one.
+    /// </param>
+    /// <param name="waiting">
+    /// The link's waiting deliveries, or <see langword="null"/>.
+    /// </param>
+    /// <param name="records">
+    /// The link's records, or <see langword="null"/>.
+    /// </param>
+    /// <param name="cause">
+    /// Why the session ends when it is not parked; set to <see cref="CloseCause.OutgoingLimitPassed"/> when what would
+    /// be parked passes a bound, as a send past one would end the session (the design of sessions, 4.5).
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the session is parked; <see langword="false"/> when it ends with
+    /// <paramref name="cause"/>.
+    /// </returns>
+    private bool KeepsSessionAtRunEnd(ServerSession session, WaitingDeliveries? waiting, ExchangeRecords? records,
+        ref CloseCause cause)
+    {
+        if (session.PendingEnd is not null || session.ExpiryInterval == 0 || _server.Registry.IsStopping
+            || !KeepsSession(CloseCause))
+        {
+            return false;
+        }
+
+        if (FitsSessionBounds(session, waiting, records))
+        {
+            return true;
+        }
+
+        cause = CloseCause.OutgoingLimitPassed;
+        return false;
+    }
+
+    /// <summary>
+    /// Tells whether what an ending link would park in its session is within the bounds of a connection: the
+    /// deliveries waiting on the link and those the host sent while it ended, no more than
+    /// <see cref="MqttWireServerOptions.MaxOutgoingMessages"/>; their bytes with the messages of the deliveries in
+    /// flight, no more than <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>. On a connected link the client's
+    /// window bounds the messages in flight instead, so they can pass the bound only once the link ends.
+    /// </summary>
+    /// <param name="session">
+    /// The session, of which this link is the current one.
+    /// </param>
+    /// <param name="waiting">
+    /// The link's waiting deliveries, or <see langword="null"/>.
+    /// </param>
+    /// <param name="records">
+    /// The link's records, or <see langword="null"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the session can be parked; <see langword="false"/> when it is to end with
+    /// <see cref="CloseCause.OutgoingLimitPassed"/>.
+    /// </returns>
+    private bool FitsSessionBounds(ServerSession session, WaitingDeliveries? waiting, ExchangeRecords? records)
+    {
+        MqttWireServerOptions options = _server.Options;
+        int count = (waiting?.Count ?? 0) + (session.Waiting?.Count ?? 0);
+        long bytes = (long)SumCharges(waiting) + session.WaitingBytes + (records?.HeldBytes ?? 0);
+        return count <= options.MaxOutgoingMessages && bytes <= options.MaxOutgoingBytes;
     }
 
     /// <summary>

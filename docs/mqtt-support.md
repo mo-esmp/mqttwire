@@ -205,7 +205,9 @@ caller could be told how the exchange ended, so a refusal in a PUBACK or PUBREC 
 - **Resumption.** A client that comes back with Clean Start 0 gets CONNACK Session Present 1,
   then a PUBREL for each delivery past its PUBREC, then each delivery that had no acknowledgement
   again, with DUP 1 and its packet identifier, within the client's new Receive Maximum, then the
-  messages parked while it was away, in order. The new connection's `SessionPresent` is true in
+  messages parked while it was away, in order. A client that comes back with a smaller Maximum
+  Packet Size is not sent the parked messages and deliveries in flight that are too large for it:
+  they are dropped, as MQTT 5 3.1.2.25 asks, and the host is not told. The new connection's `SessionPresent` is true in
   `OnAdmit`; `OnClosed(SessionResumed)` is called for it once it carries the session. A client
   that comes back while its old link is still open has that link closed with `0x8E`, and resumes
   once it has ended.
@@ -213,7 +215,8 @@ caller could be told how the exchange ended, so a refusal in a PUBACK or PUBREC 
   (`TakenOver`); its interval passing while the client is away (`SessionExpired`, up to one
   sweep late); the host's `Close` (`ClosedByHost`); a parked message that would pass
   `MaxOutgoingMessages` or `MaxOutgoingBytes`, which count the deliveries in flight it keeps
-  while the client is away (`OutgoingLimitPassed`; `TrySend` answers `Evicted`), or that is too
+  while the client is away (`OutgoingLimitPassed`; `TrySend` answers `Evicted`), and a link that
+  ends holding more than they allow, its deliveries in flight counted (`OutgoingLimitPassed`), or that is too
   large for the client's last Maximum Packet Size (`MessageTooLargeToSend`; `TooLarge`); a
   DISCONNECT with Session Expiry Interval 0 (`ClientDisconnected`); every other end of a link
   that is the host's or the server's; and the server's stop (`ServerStopping`).

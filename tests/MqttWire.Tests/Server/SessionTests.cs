@@ -1,5 +1,6 @@
 ﻿using MqttWire.Codec;
 using MqttWire.Server;
+using MqttWire.Server.Internal;
 using MqttWire.Tests.Codec;
 
 namespace MqttWire.Tests.Server;
@@ -620,6 +621,140 @@ public sealed class SessionTests
     }
 
     /// <summary>
+    /// Proves that what waits on a link that ends leaves the server's total when the link begins to close, and counts
+    /// in it once more when a link resumes the session, until it has been written: the total ends at 0, not at what
+    /// was parked.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Resume_WhatWaitedWhenTheLinkEnded_CountsOnceInTheServersTotal()
+    {
+        // Arrange
+        ServerHarness harness = CreateHarness(static options => options.MaxTotalOutgoingBytes = 1_048_576);
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        first.Link.HoldWrites();
+        handle.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        handle.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        handle.TrySend(ServerHarness.Topic, "m3"u8.ToArray(), MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        long whileWaiting = budget.Total;
+
+        // Act
+        first.CompleteHeldWrites(new IOException("The link failed."));
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+        long whileAway = budget.Total;
+        TestConnection second = harness.Accept();
+        second.Deliver(ConnectFor(cleanStart: false));
+        _ = second.TakeWritten();
+        await second.WhenSendPathIdleAsync();
+
+        // Assert
+        whileWaiting.ShouldBeGreaterThan(0);
+        whileAway.ShouldBe(0);
+        budget.Total.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the messages a session keeps for its deliveries in flight count in
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> when the link ends: a session that would park more ends
+    /// with <see cref="MqttCloseReason.OutgoingLimitPassed"/> instead of being kept.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectionLost_InFlightMessagesPastMaxOutgoingBytes_EndsTheSession()
+    {
+        // Arrange
+        ServerHarness harness = CreateHarness(static options => options.MaxOutgoingBytes = 10_000);
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        for (int i = 0; i < 3; i++)
+        {
+            handle.TrySend(ServerHarness.Topic, new byte[4_000], MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        }
+
+        Task<MqttCloseReason> closed = WhenClosed(harness, handle);
+
+        // Act
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+
+        // Assert
+        (await closed.Within("OnClosed of the session past its bound")).ShouldBe(MqttCloseReason.OutgoingLimitPassed);
+        harness.Server.Registry.AwayCount.ShouldBe(0);
+        harness.Server.TryGetConnection("c1", out _).ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Proves that a message sent while the session's link ends counts what the link still holds in the bounds: past
+    /// <see cref="MqttWireServerOptions.MaxOutgoingMessages"/> with the link's waiting deliveries it is refused, and
+    /// the session ends with the link.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_WhileTheLinkEndsHoldingMaxOutgoingMessages_EndsTheSession()
+    {
+        // Arrange
+        ServerHarness harness = CreateHarness(static options => options.MaxOutgoingMessages = 1);
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        first.Link.HoldWrites();
+        handle.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        handle.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        first.Deliver(ServerPackets.Disconnect(MqttReasonCode.Success));
+        Task<MqttCloseReason> closed = WhenClosed(harness, handle);
+
+        // Act
+        MqttSendResult result = handle.TrySend(ServerHarness.Topic, "m3"u8.ToArray(), MqttQoS.AtLeastOnce);
+        first.CompleteHeldWrites();
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Evicted);
+        (await closed.Within("OnClosed of the session past its bound")).ShouldBe(MqttCloseReason.OutgoingLimitPassed);
+        harness.Server.Registry.AwayCount.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a client that resumes with a smaller Maximum Packet Size than the link before it is not sent what
+    /// is now too large for it (MQTT 5, 3.1.2.25): a delivery in flight and a parked message that are too large are
+    /// dropped, and a parked message that fits is sent.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Connect_SmallerMaximumPacketSize_DropsWhatIsTooLargeForIt()
+    {
+        // Arrange
+        ServerHarness harness = CreateHarness();
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        handle.TrySend(ServerHarness.Topic, new byte[5_000], MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+        handle.TrySend(ServerHarness.Topic, new byte[5_000], MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        handle.TrySend(ServerHarness.Topic, "s"u8.ToArray(), MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+
+        // Act
+        TestConnection second = harness.Accept();
+        second.Deliver(ConnectFor(cleanStart: false, maxPacketSize: 4_096));
+        byte[] written = second.TakeWritten();
+
+        // Assert
+        written.ShouldBe([.. s_connAckSessionPresent, .. ServerPackets.Delivery(MqttQoS.AtLeastOnce, 2, "s"u8)]);
+        handle.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Creates a harness whose server keeps sessions for up to an hour.
     /// </summary>
     /// <param name="configure">
@@ -644,13 +779,25 @@ public sealed class SessionTests
     /// <param name="expiry">
     /// The Session Expiry Interval, in seconds.
     /// </param>
+    /// <param name="maxPacketSize">
+    /// The Maximum Packet Size the client asks for, or 0 for none.
+    /// </param>
     /// <returns>
     /// The packet.
     /// </returns>
-    private static byte[] ConnectFor(bool cleanStart, uint expiry = 60) =>
-        ServerPackets.BuildConnect(flags: cleanStart ? (byte)0x02 : (byte)0x00,
-            properties: [0x11, (byte)(expiry >> 24), (byte)(expiry >> 16), (byte)(expiry >> 8), (byte)expiry],
+    private static byte[] ConnectFor(bool cleanStart, uint expiry = 60, uint maxPacketSize = 0)
+    {
+        byte[] properties = maxPacketSize == 0
+            ? [0x11, (byte)(expiry >> 24), (byte)(expiry >> 16), (byte)(expiry >> 8), (byte)expiry]
+            :
+            [
+                0x11, (byte)(expiry >> 24), (byte)(expiry >> 16), (byte)(expiry >> 8), (byte)expiry,
+                0x27, (byte)(maxPacketSize >> 24), (byte)(maxPacketSize >> 16), (byte)(maxPacketSize >> 8),
+                (byte)maxPacketSize,
+            ];
+        return ServerPackets.BuildConnect(flags: cleanStart ? (byte)0x02 : (byte)0x00, properties: properties,
             payload: ServerPackets.Field("c1"u8));
+    }
 
     /// <summary>
     /// Connects client <c>c1</c> with a session and takes its CONNACK, which says Session Present 0.

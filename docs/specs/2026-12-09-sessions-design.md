@@ -153,6 +153,13 @@ clean.
    the rest are sent again as acknowledgements free places.
 3. The messages that waited, in the order the host sent them, as usual.
 
+A client that comes back with a smaller Maximum Packet Size than the link before it is not sent
+what has become too large for it: before the new link takes them, each waiting message and each
+delivery in flight that still has its message is checked against the new size, and those too
+large are dropped, as MQTT has the server discard a packet too large for the client "as if it
+had completed sending" it (MQTT 5, 3.1.2.25). The host is not told, since the client asked for the
+smaller size; a delivery in flight that is dropped frees its packet identifier.
+
 The client's own QoS 2 publishes that wait for PUBREL are remembered across the gap, so a
 PUBLISH it sends again is answered PUBREC without reaching the host a second time.
 
@@ -214,6 +221,13 @@ A session keeps, for each delivery in flight at QoS 1, and at QoS 2 until its PU
 client is away these bytes count against `MaxOutgoingBytes` with the queue's; on a connected link
 the client's window bounds them, as it bounds what is in flight today. A connection without a
 session keeps none of it.
+
+The bounds hold at the moment the session is parked too. When a link's run ends, what it would park
+(its waiting deliveries, what the host sent while it ended, and the messages in flight) is checked
+against `MaxOutgoingMessages` and `MaxOutgoingBytes`; past either, the session ends with
+`OutgoingLimitPassed` instead of being kept. A message the host sends while the link ends counts
+what the link still holds with what is parked, so it is refused, and the session ends with the
+link, rather than taken and found past the bound only when the link parks.
 
 All QoS are parked while the client is away, QoS 0 too: the host chose the QoS, and a session
 that drops QoS 0 would deliver a stream out of order once the QoS 1 messages around it came.
