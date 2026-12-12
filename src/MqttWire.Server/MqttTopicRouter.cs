@@ -18,9 +18,18 @@ namespace MqttWire.Server;
 /// </summary>
 /// <remarks>
 /// <para>
-/// It matches exact topics only. A filter with the wildcard <c>+</c> or <c>#</c>, and a shared subscription
-/// (<c>$share/...</c>), is not added; the host refuses it in the SUBACK. It keeps no subscription of a connection
-/// that has ended.
+/// It matches exact topics only. A filter with the wildcard <c>+</c> or <c>#</c> is not added; the host refuses it
+/// in the SUBACK. It keeps no subscription of a connection that has ended.
+/// </para>
+/// <para>
+/// It keeps shared subscriptions, <c>$share/{ShareName}/{topic}</c>, when
+/// <see cref="MqttTopicRouterOptions.SharedSubscriptions"/> is on, and refuses them as it refuses a wildcard when it
+/// is off, the default. The connections that subscribe to one such filter are a group, and each message published to
+/// the topic goes to one member of each of its groups, picked by
+/// <see cref="MqttTopicRouterOptions.SharedSubscriptionPolicy"/>, besides every plain subscriber of the topic (MQTT 5,
+/// 4.8.2). A member that cannot take the message is passed over for the next; a message no member takes is counted
+/// in <see cref="SharedMessagesDropped"/>. A member keeps a message it took: it is not handed to another member when
+/// that member leaves.
 /// </para>
 /// <para>
 /// It keeps one retained message for a topic, in memory, when the host calls <see cref="Retain(in MqttPublish)"/>,
@@ -46,10 +55,13 @@ namespace MqttWire.Server;
 /// </para>
 /// <para>
 /// A publish that runs while a subscription changes may or may not see the change: a connection can get a message
-/// that was published just as it unsubscribed, and can miss one published just as it subscribed. No connection
-/// gets one publish twice, also when it unsubscribes and subscribes again while that publish is being sent. The one
-/// exception is a retained message that is stored just as a connection subscribes: that connection can get it
-/// twice, once from the store, with the retain flag 1, and once as the publish.
+/// that was published just as it unsubscribed, and can miss one published just as it subscribed. No subscription
+/// gets one publish twice, also when it is removed and made again while that publish is being sent. A connection
+/// that holds several subscriptions the publish matches, its plain subscription of the topic and its membership of
+/// one group or more of it, gets one copy for each, as MQTT has it; a router without shared subscriptions holds at
+/// most one per connection and topic, so there no connection gets one publish twice. The one exception is a retained
+/// message that is stored just as a connection subscribes: that connection can get it twice, once from the store,
+/// with the retain flag 1, and once as the publish.
 /// </para>
 /// <para>
 /// A connection that has no subscription costs the router nothing. The router keeps a subscribed connection alive
@@ -101,15 +113,16 @@ public sealed partial class MqttTopicRouter
     /// Creates a router with no subscription and no retained message.
     /// </summary>
     /// <param name="options">
-    /// The limits of the retained messages. They are read here, once: changing the object afterwards changes
-    /// nothing.
+    /// The limits of the retained messages, and the shared subscriptions. They are read here, once: changing the
+    /// object afterwards changes nothing.
     /// </param>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="options"/> is <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <see cref="MqttTopicRouterOptions.MaxRetainedMessages"/> or
-    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/> is negative.
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/> is negative, or
+    /// <see cref="MqttTopicRouterOptions.SharedSubscriptionPolicy"/> is not a member of its enumeration.
     /// </exception>
     public MqttTopicRouter(MqttTopicRouterOptions options)
         : this(options, TimeProvider.System)
@@ -130,12 +143,41 @@ public sealed partial class MqttTopicRouter
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <see cref="MqttTopicRouterOptions.MaxRetainedMessages"/> or
-    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/> is negative.
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/> is negative, or
+    /// <see cref="MqttTopicRouterOptions.SharedSubscriptionPolicy"/> is not a member of its enumeration.
     /// </exception>
     internal MqttTopicRouter(MqttTopicRouterOptions options, TimeProvider time)
+        : this(options, time, Random.Shared)
+    {
+    }
+
+    /// <summary>
+    /// Creates a router whose retained messages expire by a clock of the caller's, and whose groups of shared
+    /// subscribers draw from a generator of the caller's, for the tests.
+    /// </summary>
+    /// <param name="options">
+    /// The options, read here, once.
+    /// </param>
+    /// <param name="time">
+    /// The clock a retained message's lifetime is counted on.
+    /// </param>
+    /// <param name="random">
+    /// What <see cref="MqttSharedSubscriptionPolicy.Random"/> draws from. Called from every thread that publishes, so
+    /// a generator other than <see cref="Random.Shared"/> is for tests that publish from one.
+    /// </param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="options"/>, <paramref name="time"/> or <paramref name="random"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedMessages"/> or
+    /// <see cref="MqttTopicRouterOptions.MaxRetainedBytes"/> is negative, or
+    /// <see cref="MqttTopicRouterOptions.SharedSubscriptionPolicy"/> is not a member of its enumeration.
+    /// </exception>
+    internal MqttTopicRouter(MqttTopicRouterOptions options, TimeProvider time, Random random)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(time);
+        ArgumentNullException.ThrowIfNull(random);
         if (options.MaxRetainedMessages < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(options), options.MaxRetainedMessages,
@@ -148,6 +190,13 @@ public sealed partial class MqttTopicRouter
                 "The most bytes a router's retained messages hold is 0 or more.");
         }
 
+        if (options.SharedSubscriptionPolicy is not (MqttSharedSubscriptionPolicy.RoundRobin
+            or MqttSharedSubscriptionPolicy.LeastQueued or MqttSharedSubscriptionPolicy.Random))
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), options.SharedSubscriptionPolicy,
+                "The policy of a router's shared subscriptions is one of MqttSharedSubscriptionPolicy's members.");
+        }
+
         _maxRetainedMessages = options.MaxRetainedMessages;
         _maxRetainedBytes = options.MaxRetainedBytes;
         _time = time;
@@ -155,6 +204,11 @@ public sealed partial class MqttTopicRouter
         _routesByUtf8 = _routes.GetAlternateLookup<ReadOnlySpan<byte>>();
         _retained = new(Utf8TopicComparer.Instance);
         _retainedByUtf8 = _retained.GetAlternateLookup<ReadOnlySpan<byte>>();
+        _sharedSubscriptions = options.SharedSubscriptions;
+        _policy = options.SharedSubscriptionPolicy;
+        _random = random;
+        _groups = new(Utf8TopicComparer.Instance);
+        _groupsByUtf8 = _groups.GetAlternateLookup<ReadOnlySpan<byte>>();
     }
 
     /// <summary>
@@ -191,12 +245,14 @@ public sealed partial class MqttTopicRouter
     /// publisher included when it is one.
     /// </param>
     /// <returns>
-    /// The number of connections that took the message (<see cref="MqttSendResult.Taken"/>), which means accepted,
-    /// not delivered; 0 when nobody is subscribed. A subscriber that could not take it is skipped and the others
-    /// still get it: one that has ended is not counted, and one for which the message is too large or that has
-    /// fallen too far behind is closed by
-    /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, as that method describes.
-    /// No subscriber waits for another: the call returns without waiting for the network.
+    /// The number of deliveries that were taken (<see cref="MqttSendResult.Taken"/>), which means accepted, not
+    /// delivered: one for each plain subscriber that took the message, and one for each group of shared subscribers
+    /// one of whose members took it. Without shared subscriptions that is the number of connections that took it.
+    /// 0 when nobody is subscribed. A subscriber that could not take it is skipped and the others still get it: one
+    /// that has ended is not counted, and one for which the message is too large or that has fallen too far behind is
+    /// closed by <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/>, as that method
+    /// describes; in a group the next member is tried instead. No subscriber waits for another: the call returns
+    /// without waiting for the network.
     /// </returns>
     public int Publish(in MqttPublish publish, MqttWireConnection? except = null) =>
         Forward(publish, except, publisher: null);
@@ -221,7 +277,7 @@ public sealed partial class MqttTopicRouter
     /// A connection that does not get the message although it is subscribed, or <see langword="null"/>.
     /// </param>
     /// <returns>
-    /// The number of connections that took the message; see
+    /// The number of deliveries that were taken; see
     /// <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>.
     /// </returns>
     /// <exception cref="ArgumentException">
@@ -259,7 +315,7 @@ public sealed partial class MqttTopicRouter
     /// A connection that does not get the message although it is subscribed, or <see langword="null"/>.
     /// </param>
     /// <returns>
-    /// The number of connections that took the message; see
+    /// The number of deliveries that were taken; see
     /// <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>. 0 for a lifetime of zero or less.
     /// </returns>
     /// <exception cref="ArgumentException">
@@ -308,7 +364,7 @@ public sealed partial class MqttTopicRouter
     /// for all recipients, and a subscriber that asked for Retain As Published gets the retain flag the publish has.
     /// </param>
     /// <returns>
-    /// The number of connections that took the message; see
+    /// The number of deliveries that were taken; see
     /// <see cref="Publish(in MqttPublish, MqttWireConnection?)"/>.
     /// </returns>
     /// <exception cref="ArgumentNullException">
@@ -334,7 +390,7 @@ public sealed partial class MqttTopicRouter
     /// The connection that published it, for No Local; or <see langword="null"/> when No Local is not looked at.
     /// </param>
     /// <returns>
-    /// The number of connections that took the message; 0 for a topic without a subscriber, and for a publish
+    /// The number of deliveries that were taken; 0 for a topic without a subscriber, and for a publish
     /// whose Message Expiry Interval is 0, which has expired already.
     /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -407,11 +463,12 @@ public sealed partial class MqttTopicRouter
     /// The topic as UTF-8 bytes.
     /// </param>
     /// <returns>
-    /// The number of subscribed connections now; 0 for a topic nobody is subscribed to. A connection that ended is
-    /// counted until <see cref="Remove"/> is called for it.
+    /// The number of connections subscribed to the topic itself now; 0 for a topic nobody is subscribed to. The
+    /// members of its shared subscriptions are not counted: a group is not a subscriber of the topic. A connection
+    /// that ended is counted until <see cref="Remove"/> is called for it.
     /// </returns>
     public int CountSubscribers(ReadOnlySpan<byte> utf8Topic) =>
-        _routesByUtf8.TryGetValue(utf8Topic, out TopicRoute? route) ? route.Live : 0;
+        _routesByUtf8.TryGetValue(utf8Topic, out TopicRoute? route) ? route.CountSubscribers : 0;
 
     /// <summary>
     /// Hands one message to the members of a route, with no lock held.
@@ -456,7 +513,7 @@ public sealed partial class MqttTopicRouter
     /// <see langword="null"/> when No Local is not looked at.
     /// </param>
     /// <returns>
-    /// The number of members that took the message.
+    /// The number of deliveries that were taken: of the plain subscribers, and of the groups, one each.
     /// </returns>
     private int Send(TopicRoute route, ReadOnlySpan<byte> source, in PropertyBlock sourceProperties,
         ReadOnlyMemory<byte> payload, MqttMessageProperties properties, bool copy, MqttQoS qos, bool retain,
@@ -468,19 +525,21 @@ public sealed partial class MqttTopicRouter
 
         // The members as they are now. One that joins meanwhile takes a slot behind these or a slot of a newer
         // array, and is not sent this message, also when it is a connection that left a slot of these a moment
-        // ago: nobody gets one publish twice. One that leaves meanwhile has its slot cleared, here or in a newer
-        // array; either way every slot read here is a whole member or none.
+        // ago, or a group made again after its last member left: no subscription gets one publish twice. One that
+        // leaves meanwhile has its slot cleared, here or in a newer array; either way every slot read here is a
+        // whole member or none.
         foreach (ref RouteMember member in route.Members)
         {
-            MqttWireConnection? connection = Volatile.Read(ref member.Connection);
-            if (connection is null || ReferenceEquals(connection, except))
+            object? target = Volatile.Read(ref member.Target);
+            if (target is null)
             {
                 continue;
             }
 
-            // One byte, read once: the QoS and the two options are those of one subscribe.
+            // One byte, read once: the QoS and the two options are those of one subscribe. A group's is 0.
             byte options = member.Options;
-            if ((options & SubscribeCodec.NoLocalFlag) != 0 && IsSameClient(connection, publisher))
+            MqttWireConnection? connection = target as MqttWireConnection;
+            if (IsLeftOut(target, connection, options, copy, except, publisher))
             {
                 continue;
             }
@@ -498,10 +557,12 @@ public sealed partial class MqttTopicRouter
                 copy = false;
             }
 
-            MqttQoS granted = (MqttQoS)(options & SubscribeCodec.QosMask);
-            bool asPublished = retain && (options & SubscribeCodec.RetainAsPublishedFlag) != 0;
-            MqttSendResult result = connection.SendRouted(topic, payload, qos < granted ? qos : granted, asPublished,
-                lifetime, properties);
+            // A slot that holds no connection holds a group of the topic's shared subscribers, which a router
+            // without them never has: one member of it is sent the message.
+            MqttSendResult result = connection is not null
+                ? Deliver(connection, options, topic, payload, properties, qos, retain, lifetime)
+                : SendToOne((ShareGroup)target, topic, payload, properties, qos, retain, lifetime, except);
+
             if (result == MqttSendResult.Taken)
             {
                 taken++;
@@ -514,6 +575,82 @@ public sealed partial class MqttTopicRouter
         }
 
         return taken;
+    }
+
+    /// <summary>
+    /// Tells whether a publish leaves out a slot of its topic: a subscriber that is the connection left out, or that
+    /// asked for No Local and is the publisher's client; or, while the payload is still to be copied, a group whose
+    /// one member is the connection left out, which has nobody to send to and so is not worth the copy. A group that
+    /// has another member is not left out here, whether or not that member can take the message.
+    /// </summary>
+    /// <param name="target">
+    /// What the slot holds: a connection or a group.
+    /// </param>
+    /// <param name="connection">
+    /// <paramref name="target"/> as a connection, or <see langword="null"/> for a group.
+    /// </param>
+    /// <param name="options">
+    /// The subscription's options; 0 for a group.
+    /// </param>
+    /// <param name="copy">
+    /// Whether the payload is still to be copied.
+    /// </param>
+    /// <param name="except">
+    /// The connection left out, or <see langword="null"/>.
+    /// </param>
+    /// <param name="publisher">
+    /// The connection that published, or <see langword="null"/> when No Local is not looked at.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the slot is skipped.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsLeftOut(object target, MqttWireConnection? connection, byte options, bool copy,
+        MqttWireConnection? except, MqttWireConnection? publisher) =>
+        connection is not null
+            ? ReferenceEquals(connection, except)
+                || ((options & SubscribeCodec.NoLocalFlag) != 0 && IsSameClient(connection, publisher))
+            : copy && except is not null && !((ShareGroup)target).HasMemberBesides(except);
+
+    /// <summary>
+    /// Hands a message to one subscriber, at the lower of the message's QoS and the QoS the subscription was granted,
+    /// with the retain flag of the publish when the subscription asked for Retain As Published and 0 otherwise.
+    /// </summary>
+    /// <param name="connection">
+    /// The subscriber.
+    /// </param>
+    /// <param name="options">
+    /// What the subscription keeps of its options (<see cref="MqttSubscribeOptions.SubscriptionBits"/>).
+    /// </param>
+    /// <param name="topic">
+    /// The topic to send with, the route's own.
+    /// </param>
+    /// <param name="payload">
+    /// The payload, which nobody changes.
+    /// </param>
+    /// <param name="properties">
+    /// The properties, which nobody changes.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS of the message.
+    /// </param>
+    /// <param name="retain">
+    /// The retain flag of the publish.
+    /// </param>
+    /// <param name="lifetime">
+    /// The message's lifetime, started once for every recipient of the publish.
+    /// </param>
+    /// <returns>
+    /// What <see cref="MqttWireConnection.SendRouted"/> answered.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static MqttSendResult Deliver(MqttWireConnection connection, byte options, MqttTopic topic,
+        ReadOnlyMemory<byte> payload, MqttMessageProperties properties, MqttQoS qos, bool retain,
+        in FanOutLifetime lifetime)
+    {
+        MqttQoS granted = (MqttQoS)(options & SubscribeCodec.QosMask);
+        bool asPublished = retain && (options & SubscribeCodec.RetainAsPublishedFlag) != 0;
+        return connection.SendRouted(topic, payload, qos < granted ? qos : granted, asPublished, lifetime, properties);
     }
 
     /// <summary>

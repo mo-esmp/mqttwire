@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- MQTTnet is the second client of the MQTT.js interop's mixed tests; it never reaches a package. -->
+    <PackageReference Include="MQTTnet" />
+  </ItemGroup>
+
+</Project>

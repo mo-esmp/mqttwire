@@ -47,6 +47,20 @@ public sealed class TopicRouterCostTests
     private const int MaxOverheadPerRetainedMessage = 256;
 
     /// <summary>
+    /// The most a connection's membership of a group many connections share may cost, in bytes: the connection's
+    /// place in the table and its own list of one, and its slot among the group's members. The group itself, made
+    /// once, is shared by all of them.
+    /// </summary>
+    private const int MaxBytesPerMember = 256;
+
+    /// <summary>
+    /// The most a connection's membership of a group of its own, on a topic all the groups share, may cost, in bytes:
+    /// the membership as above, and the group's place in the table of groups, its object, its whole filter's encoded
+    /// name of 22 bytes, its array of one member, and its slot among the topic's subscribers.
+    /// </summary>
+    private const int MaxBytesPerOwnGroup = 512;
+
+    /// <summary>
     /// Proves that 2,000 connected connections that subscribed to nothing leave the router empty, and that a
     /// subscription of each to one shared topic then costs at most 256 bytes.
     /// </summary>
@@ -91,6 +105,54 @@ public sealed class TopicRouterCostTests
 
         // Assert
         smallest.ShouldBeLessThanOrEqualTo(MaxBytesPerOwnTopic, $"The figures: {string.Join(", ", figures)}");
+        smallest.ShouldBeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// Proves that a membership of each of 2,000 connections in one group of shared subscribers costs at most 256
+    /// bytes, as a plain subscription to a topic they share does.
+    /// </summary>
+    [Fact]
+    public void Subscribe_TwoThousandConnectionsToOneGroup_CostAtMost256BytesEach()
+    {
+        // Arrange
+        List<long> figures = [];
+        long smallest = long.MaxValue;
+
+        // Act
+        for (int attempt = 0; attempt < MaxAttempts && smallest > MaxBytesPerMember; attempt++)
+        {
+            long perMember = MeasureBytesPerSubscription(static _ => "$share/g/group/1", sharedSubscriptions: true);
+            figures.Add(perMember);
+            smallest = Math.Min(smallest, perMember);
+        }
+
+        // Assert
+        smallest.ShouldBeLessThanOrEqualTo(MaxBytesPerMember, $"The figures: {string.Join(", ", figures)}");
+        smallest.ShouldBeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// Proves that a membership of each of 2,000 connections in a group of its own, all on one topic, costs at most
+    /// 512 bytes, the group included.
+    /// </summary>
+    [Fact]
+    public void Subscribe_TwoThousandConnectionsEachToAGroupOfItsOwn_CostAtMost512BytesEach()
+    {
+        // Arrange
+        List<long> figures = [];
+        long smallest = long.MaxValue;
+
+        // Act
+        for (int attempt = 0; attempt < MaxAttempts && smallest > MaxBytesPerOwnGroup; attempt++)
+        {
+            long perGroup = MeasureBytesPerSubscription(static i => $"$share/g{i:D6}/group/1", sharedSubscriptions: true);
+            figures.Add(perGroup);
+            smallest = Math.Min(smallest, perGroup);
+        }
+
+        // Assert
+        smallest.ShouldBeLessThanOrEqualTo(MaxBytesPerOwnGroup, $"The figures: {string.Join(", ", figures)}");
         smallest.ShouldBeGreaterThan(0);
     }
 
@@ -163,16 +225,19 @@ public sealed class TopicRouterCostTests
     /// again.
     /// </summary>
     /// <param name="topicOf">
-    /// Gives the topic the connection with an index subscribes to.
+    /// Gives the topic, or the shared filter, the connection with an index subscribes to.
+    /// </param>
+    /// <param name="sharedSubscriptions">
+    /// Whether the router keeps shared subscriptions.
     /// </param>
     /// <returns>
     /// The bytes the heap grew by for each subscription.
     /// </returns>
-    private static long MeasureBytesPerSubscription(Func<int, string> topicOf)
+    private static long MeasureBytesPerSubscription(Func<int, string> topicOf, bool sharedSubscriptions = false)
     {
         ServerHarness harness = ServerHarness.Create();
         harness.Handler.RecordsCalls = false;
-        MqttTopicRouter router = new();
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { SharedSubscriptions = sharedSubscriptions });
         MqttWireConnection[] connections = new MqttWireConnection[Count];
         string[] topics = new string[Count];
         for (int i = 0; i < Count; i++)
@@ -202,7 +267,10 @@ public sealed class TopicRouterCostTests
     }
 
     /// <summary>
-    /// Reads the live bytes of the managed heap after full, blocking collections.
+    /// Reads the live bytes of the managed heap after full, blocking, compacting collections, as the last of them
+    /// found them: the heap's size less its free space. <see cref="GC.GetTotalMemory(bool)"/> counts some of that
+    /// free space as allocated, by an amount that differs between runtimes and machines, which made the figures of
+    /// .NET 10 on macOS too high to read.
     /// </summary>
     /// <returns>
     /// The bytes that are live.
@@ -215,6 +283,7 @@ public sealed class TopicRouterCostTests
             GC.WaitForPendingFinalizers();
         }
 
-        return GC.GetTotalMemory(forceFullCollection: true);
+        GCMemoryInfo info = GC.GetGCMemoryInfo();
+        return info.HeapSizeBytes - info.FragmentedBytes;
     }
 }

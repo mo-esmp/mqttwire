@@ -280,6 +280,33 @@ public sealed partial class MqttWireConnection
     internal int QueuedBytesNow => Volatile.Read(ref _outgoingBytes) - Volatile.Read(ref _writingBytes);
 
     /// <summary>
+    /// Reads, with no lock, the bytes held for this connection's client now, waiting and being written, on the link
+    /// that is the client's now: this connection, or for a session's handle the session's current link, read once, as
+    /// <see cref="IsConnected"/> reads it. For the least queued pick of a group of shared subscribers
+    /// (<see cref="MqttSharedSubscriptionPolicy.LeastQueued"/>). The figure is a hint: a moment late, or mixing two
+    /// moments; a link that ends while it is read gives a stale figure, never another link's.
+    /// </summary>
+    /// <param name="bytes">
+    /// The bytes held; 0 when the result is <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the client has no link that is open now: a session whose client is away, or a
+    /// connection that is closing or has ended.
+    /// </returns>
+    internal bool TryGetHeldBytes(out int bytes)
+    {
+        MqttWireConnection? link = _session is { } session ? session.Current : this;
+        if (link is null || link._state != ConnectionState.Active)
+        {
+            bytes = 0;
+            return false;
+        }
+
+        bytes = Volatile.Read(ref link._outgoingBytes);
+        return true;
+    }
+
+    /// <summary>
     /// Gets the bytes that wait now, as <see cref="QueuedBytesNow"/> does but exactly: read in a hold of the send
     /// path's lock, which waits for a change of the two counts in progress on another thread to end. For the walk of
     /// the server's relief that follows one that found nothing waiting anywhere (<see cref="MqttWireServer.TryMakeRoom"/>);

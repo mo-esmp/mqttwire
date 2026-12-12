@@ -375,7 +375,14 @@ public sealed partial class MqttWireConnection
         catch (Exception exception)
         {
             // A fault inside MqttWire, not the host's bug: the message was handed nowhere, and the encoding gave back
-            // what it had rented. The host is told the connection is not open, which is now true.
+            // what it had rented. The host is told the connection is not open, which is now true; and so that "not
+            // taken" means held nowhere, the delivery's record goes first: a session that the fault keeps would
+            // otherwise park it and send the message again when its client comes back.
+            if (packetIdentifier != 0)
+            {
+                DropUnsentRecord(packetIdentifier);
+            }
+
             FaultSendPath(exception, unsent: null);
             return MqttSendResult.NotOpen;
         }
@@ -383,6 +390,28 @@ public sealed partial class MqttWireConnection
         // From here the message is with the link: a fault after it ends the connection, and the message was taken.
         StartSending(piece, buffer, InlineWrites);
         return MqttSendResult.Taken;
+    }
+
+    /// <summary>
+    /// Takes back the exchange record of a delivery whose PUBLISH was never handed to the link, by the holder of the
+    /// send path that took it, before the fault ends the connection. Nothing was sent with the identifier, so no
+    /// acknowledgement can come for it, and while the path is held nothing sends it again; once the record is gone,
+    /// the session the fault keeps has nothing of the message to park. The records are still the connection's here:
+    /// the end of a run moves them to the session only once the send path is idle (<see cref="TryEndRun"/> waits
+    /// for it), and the holder gives the path up after this, in <see cref="FaultSendPath"/>.
+    /// </summary>
+    /// <param name="packetIdentifier">
+    /// The identifier the record took, not 0.
+    /// </param>
+    private void DropUnsentRecord(ushort packetIdentifier)
+    {
+        lock (_sendLock)
+        {
+            if (_records is { } records && records.TryFindDelivery(packetIdentifier, out int index))
+            {
+                records.RemoveDeliveryAt(index);
+            }
+        }
     }
 
     /// <summary>

@@ -84,14 +84,50 @@ internal static class Topics
             return IsValidPlainFilter(utf8);
         }
 
-        ReadOnlySpan<byte> rest = utf8[SharePrefix.Length..];
-        int end = rest.IndexOf(Separator);
-        if (end <= 0 || rest[..end].ContainsAny(SingleLevel, MultiLevel))
+        return TrySplitShared(utf8, out _, out ReadOnlySpan<byte> rest) && IsValidPlainFilter(rest);
+    }
+
+    /// <summary>
+    /// Splits a shared subscription filter, <c>$share/{ShareName}/{filter}</c>, into its share name and the filter
+    /// after it (MQTT 5, 4.8.2). The server's router uses it to keep the groups; the filter
+    /// after the name is not checked here.
+    /// </summary>
+    /// <param name="utf8">
+    /// The topic filter.
+    /// </param>
+    /// <param name="shareName">
+    /// The share name, at least one byte, without <c>+</c>, <c>#</c> or <c>/</c>; empty when the result is
+    /// <see langword="false"/>.
+    /// </param>
+    /// <param name="rest">
+    /// The filter after the share name and its <c>/</c>, at least one byte; empty when the result is
+    /// <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the filter starts with <c>$share/</c>, then a share name that is not empty and holds
+    /// neither <c>+</c> nor <c>#</c>, then <c>/</c> and at least one more byte. <see langword="false"/> for a filter
+    /// that is not a shared subscription, and for one that does not split so (MQTT-4.8.2-1, MQTT-4.8.2-2).
+    /// </returns>
+    public static bool TrySplitShared(ReadOnlySpan<byte> utf8, out ReadOnlySpan<byte> shareName,
+        out ReadOnlySpan<byte> rest)
+    {
+        shareName = default;
+        rest = default;
+        if (!IsShared(utf8))
         {
             return false;
         }
 
-        return IsValidPlainFilter(rest[(end + 1)..]);
+        ReadOnlySpan<byte> afterPrefix = utf8[SharePrefix.Length..];
+        int end = afterPrefix.IndexOf(Separator);
+        if (end <= 0 || end == afterPrefix.Length - 1 || afterPrefix[..end].ContainsAny(SingleLevel, MultiLevel))
+        {
+            return false;
+        }
+
+        shareName = afterPrefix[..end];
+        rest = afterPrefix[(end + 1)..];
+        return true;
     }
 
     /// <summary>

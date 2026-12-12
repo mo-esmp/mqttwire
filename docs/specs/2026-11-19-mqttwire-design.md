@@ -13,7 +13,9 @@ Amended by [the client writes its answers when it runs out of input](2026-11-24-
 [the properties of a PUBLISH](2026-12-03-publish-properties-design.md) (3, 6.2, 6.3, 6.4, 6.6,
 6.7, 6.8, 6.9, 6.11, 6.13, 6.14) and
 [sessions across a reconnect](2026-12-09-sessions-design.md) (3, 6.2, 6.3, 6.4, 6.6, 6.9, 6.12,
-6.13, 6.14).
+6.13, 6.14) and
+[shared subscriptions](2026-12-12-shared-subscriptions-design.md) (3, 6.6, 6.7, 6.10, 6.11,
+6.13).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.
@@ -64,7 +66,10 @@ Non-goals:
 - **Routing between clients** in the server. It keeps no subscription table, matches no
   wildcard and does no fan-out. A host does that on top (6.10), by itself or with the optional
   `MqttTopicRouter`, a table for exact topics that the host calls from its handler
-  ([its design](2026-12-01-topic-router-design.md)).
+  ([its design](2026-12-01-topic-router-design.md)). The router also keeps shared
+  subscriptions of exact topics, when the host turns them on
+  ([their design](2026-12-12-shared-subscriptions-design.md)); the server itself treats a
+  `$share/` filter as any other and passes it to the host.
 - **Sessions that survive a reconnect.** Nothing is stored for a client that is away, and
   nothing is sent a second time. QoS 1 and 2 are complete, standard exchanges inside one
   connection; they add no guarantee across reconnects.
@@ -74,8 +79,8 @@ Non-goals:
   gives a message. The optional `MqttTopicRouter` keeps
   them for a host that wants it ([their design](2026-12-01-retained-messages-design.md)), with
   their properties ([the properties' design](2026-12-03-publish-properties-design.md)).
-- Will messages, topic aliases, shared subscriptions, subscription identifiers, enhanced
-  authentication (AUTH), WebSocket compression.
+- Will messages, topic aliases, subscription identifiers, enhanced authentication (AUTH),
+  WebSocket compression.
 - A raw TCP endpoint, MQTT 3.x.
 - Own WebSocket framing. .NET's WebSocket is used; the design keeps the other way open (6.5).
 - .NET Standard 2.1 and Unity. Postponed by the owner until Unity 7.
@@ -855,7 +860,11 @@ instant.
   payload ever exists.
 - **A writer that throws inside MqttWire** (an encoding, the array pool, an object pool, the
   clock) gives the send path up: the connection ends as a lost connection, the fault is logged
-  as an error (6.12, event 20), what waited is dropped, and nothing is left taken. A link whose
+  as an error (6.12, event 20), what waited is dropped, and nothing is left taken. The delivery
+  whose encoding threw is answered `NotOpen`, and its QoS 1 or 2 exchange record is taken back
+  before the fault ends the connection, so that a session does not park it and send it on
+  resume: a message that was not taken is held nowhere
+  ([the shared subscriptions' design](2026-12-12-shared-subscriptions-design.md), 5). A link whose
   write throws is a failed write like any other: a lost connection (event 18), and the link is
   aborted.
 
@@ -1143,7 +1152,9 @@ capability that is not announced counts as supported, so a server may refuse a s
 identifier or a QoS 2 publish only after announcing that. "Maximum packet size" and "retain
 available" are deliberately not announced: what a host does with a large or a retained publish
 is the host's answer, in the acknowledgement. Wildcard and shared subscription availability are
-not announced either: whether a filter is granted is the host's answer in SUBACK.
+not announced either: whether a filter is granted is the host's answer in SUBACK. A host that
+routes with the router and turns its shared subscriptions on grants them; one that offers none
+refuses them with `0x9E` ([the shared subscriptions' design](2026-12-12-shared-subscriptions-design.md), 8).
 
 **CONNACK, read by the client**
 
@@ -1328,6 +1339,19 @@ publish the store has no room for; a rule of its own on who gets a message back 
 wants them, which the router does not match
 ([the retained messages' design](2026-12-01-retained-messages-design.md)).
 
+**Shared subscriptions** are the router's too, when the host turns them on with
+`MqttTopicRouterOptions.SharedSubscriptions` ([their design](2026-12-12-shared-subscriptions-design.md)).
+A connection that subscribes to `$share/{ShareName}/{topic}`, of an exact topic, joins that
+group, and each message to the topic goes to one member of each group, picked round-robin (the
+default), by the fewest bytes held for its client, or at random, while the plain subscribers of
+the topic get theirs. A member that cannot take a message is passed over for the next; a
+message no member takes is counted in `SharedMessagesDropped`. A connection subscribed to a
+topic plainly and through groups gets one copy for each subscription (MQTT 4.8.2). A message a
+member took stays with it: it is not sent to another member, also when the member's session
+ends before it acknowledged a QoS 1 message, which departs from a SHOULD of MQTT. The host's
+code stays the one above: `Subscribe`, `Unsubscribe` and `Remove` take a shared filter as they
+take a topic.
+
 A host that keeps a table of its own has one rule to follow, which the router follows for it.
 `TrySend` can close a connection (an eviction, a message too large). That connection's
 `OnClosed` never runs inside the call (6.2); it runs on another thread, where it waits for any
@@ -1347,6 +1371,10 @@ its lock and sends after releasing it.
   other properties of a PUBLISH, is built since
   ([the properties' design](2026-12-03-publish-properties-design.md)). Stored history for clients that come back is a
   matter for the application above MqttWire.
+- **Shared subscriptions.** Built since, in the router, for exact topics and opt-in
+  ([their design](2026-12-12-shared-subscriptions-design.md)). Still open: sending a QoS 1
+  message that a member took to another member when the member's session ends before it was
+  acknowledged, which needs the server to hand a session's unacknowledged messages to the host.
 - **Own WebSocket framing**, behind the link of 6.5, if the floor of 6.14 turns out to be most
   of the cost.
 - **.NET Standard 2.1 / Unity** for the client. The client uses nothing that could not be
@@ -1503,6 +1531,12 @@ followed by event 21, which `OnClosed` receives as a lost connection).
    client can rely on, and no longer than its lifetime; No Local and Retain As Published; and
    both against MQTTnet and MQTT.js. They are in
    [their design](2026-12-01-retained-messages-design.md), section 9.
+   **Shared subscriptions:** the filters the router keeps, its groups as members come and go,
+   one member per message by each policy, the overlap of a plain subscription and groups, the
+   members' sessions, a refused send that holds nothing, the stress of a group whose members
+   change during publishes, the allocation and memory budgets, and a group of MQTTnet clients
+   and one of an MQTT.js and an MQTTnet client. They are in
+   [their design](2026-12-12-shared-subscriptions-design.md), section 12.
    **The properties of a PUBLISH:** the five properties and the lifetime reach the host and the
    client's handler; `TrySend`, the router and the client write them; they count against the
    limits; and all of it against MQTTnet and MQTT.js. They are in

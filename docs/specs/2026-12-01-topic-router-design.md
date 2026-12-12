@@ -25,6 +25,11 @@ issue #38, amends section 5: the router sends a publish on with what is left of 
 its other properties, unaltered, and does not send on a live publish whose lifetime is 0; a
 retained message keeps its properties. The text below is as it was approved.
 
+Amended since: [shared subscriptions](2026-12-12-shared-subscriptions-design.md), for issue
+#44, amends section 2 (shared subscriptions are kept when the host turns them on), section 5
+(a group is one slot of its topic, and no subscription, rather than no connection, gets one
+publish twice) and section 7, item 8. The text below is as it was approved.
+
 ## 1. Intent
 
 MqttWire does no routing between clients (design 3). A host that wants clients to talk to each

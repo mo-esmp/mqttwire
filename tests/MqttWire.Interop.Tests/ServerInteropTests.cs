@@ -462,6 +462,67 @@ public sealed class ServerInteropTests
     }
 
     /// <summary>
+    /// Proves that the members of a group of shared subscribers, MQTTnet clients, share the messages of a topic: of
+    /// twenty messages each member gets ten, in turn, every message reaches exactly one member, and a plain
+    /// subscriber of the topic gets all twenty. The marker published last is the next message the group gets, so no
+    /// message was sent to the group twice before it.
+    /// </summary>
+    [Fact]
+    public async Task Publish_ToAGroupOfMqttNetClients_EachMessageReachesOneMemberAndThePlainSubscriber()
+    {
+        // Arrange: the QoS field of the group's inbox carries the client id of the member that got the message.
+        const int messages = 20;
+        await using ServerHost host = await ServerHost.StartAsync();
+        Inbox<string> group = new();
+        Inbox<MqttQualityOfServiceLevel> plain = new();
+        foreach (string member in (string[])["net-member-1", "net-member-2"])
+        {
+            IMqttClient client = await host.ConnectMqttNetClientAsync(member, args =>
+            {
+                group.Add(new Received<string>(args.ApplicationMessage.Topic,
+                    Encoding.UTF8.GetString(args.ApplicationMessage.Payload), member));
+                return Task.CompletedTask;
+            });
+            MqttClientSubscribeResult subscribed = await client.SubscribeAsync(new MqttTopicFilterBuilder()
+                .WithTopic("$share/workers/t/1").WithAtLeastOnceQoS().Build()).WaitAsync(s_failSafe);
+            subscribed.Items.Single().ResultCode.ShouldBe(MqttClientSubscribeResultCode.GrantedQoS1);
+        }
+
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args => AddAsync(plain, args));
+        await subscriber.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("t/1").WithAtLeastOnceQoS().Build())
+            .WaitAsync(s_failSafe);
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+
+        // Act
+        for (int i = 0; i < messages; i++)
+        {
+            await publisher.PublishAsync(Message("t/1", $"m{i}", MqttQualityOfServiceLevel.AtLeastOnce))
+                .WaitAsync(s_failSafe);
+        }
+
+        List<Received<string>> toGroup = [];
+        List<string> toPlain = [];
+        for (int i = 0; i < messages; i++)
+        {
+            toGroup.Add(await group.NextAsync());
+            toPlain.Add((await plain.NextAsync()).Payload);
+        }
+
+        await publisher.PublishAsync(Message("t/1", "marker", MqttQualityOfServiceLevel.AtLeastOnce))
+            .WaitAsync(s_failSafe);
+        Received<string> next = await group.NextAsync();
+
+        // Assert
+        string[] expected = [.. Enumerable.Range(0, messages).Select(static i => $"m{i}")];
+        toGroup.Select(static message => message.Payload).Order(StringComparer.Ordinal)
+            .ShouldBe(expected.Order(StringComparer.Ordinal));
+        toGroup.Count(static message => message.QoS == "net-member-1").ShouldBe(messages / 2);
+        toGroup.Count(static message => message.QoS == "net-member-2").ShouldBe(messages / 2);
+        toPlain.ShouldBe(expected);
+        next.Payload.ShouldBe("marker");
+    }
+
+    /// <summary>
     /// Builds a message with a text payload.
     /// </summary>
     /// <param name="topic">

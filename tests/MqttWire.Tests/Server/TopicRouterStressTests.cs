@@ -201,6 +201,127 @@ public sealed class TopicRouterStressTests
     }
 
     /// <summary>
+    /// Proves that a publish with no lock to a group of shared subscribers reaches exactly one member with each
+    /// message while two threads keep making connections members of the group and taking them out: two members stay
+    /// throughout, so every message has a member to take it; across all members each message is written once, each
+    /// member gets each publisher's messages in order, nothing is counted as dropped, and when the threads have
+    /// stopped the group holds exactly the members each of them left.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Publish_ToAGroupWhileMembersChange_ReachesOneMemberWithEachMessage()
+    {
+        // Arrange: limits that no member of this test passes, however far the publishers get ahead of a drain.
+        const int total = Publishers * MessagesPerPublisher;
+        const string group = "$share/g/a/b";
+        ServerHarness harness = ServerHarness.Create(static options =>
+        {
+            options.MaxOutgoingMessages = total;
+            options.MaxOutgoingBytes = total * (3 + PayloadLength);
+        });
+        harness.Handler.RecordsCalls = false;
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { SharedSubscriptions = true });
+        List<TestConnection> links = [];
+        for (int i = 0; i < 2; i++)
+        {
+            links.Add(harness.Connect($"stable{i}"));
+            router.Subscribe(links[i].Connection.ShouldNotBeNull(), group, MqttQoS.AtMostOnce).ShouldBeTrue();
+        }
+
+        TestConnection[][] churnedLinks = Open(harness, "churn", Churners, ConnectionsPerChurner);
+        links.AddRange(churnedLinks.SelectMany(static thread => thread));
+        bool[][] membersAtTheEnd = new bool[Churners][];
+        ConcurrentQueue<Exception> failures = [];
+        int ready = 0;
+        int publishersDone = 0;
+        int taken = 0;
+        List<Thread> threads = [];
+        for (int p = 0; p < Publishers; p++)
+        {
+            int publisher = p;
+            threads.Add(new Thread(() => Guard(failures, () =>
+            {
+                try
+                {
+                    Gate.Wait(ref ready, Publishers + Churners);
+                    for (int sequence = 0; sequence < MessagesPerPublisher; sequence++)
+                    {
+                        byte[] payload = new byte[PayloadLength];
+                        BinaryPrimitives.WriteInt32BigEndian(payload, publisher);
+                        BinaryPrimitives.WriteInt32BigEndian(payload.AsSpan(4), sequence);
+                        Interlocked.Add(ref taken, router.Publish(ServerHarness.Topic, payload, MqttQoS.AtMostOnce));
+                    }
+                }
+                finally
+                {
+                    Interlocked.Increment(ref publishersDone);
+                }
+            })));
+        }
+
+        for (int c = 0; c < Churners; c++)
+        {
+            int churner = c;
+            MqttWireConnection[] connections =
+                [.. churnedLinks[churner].Select(static link => link.Connection.ShouldNotBeNull())];
+            threads.Add(new Thread(() => Guard(failures, () =>
+            {
+                Gate.Wait(ref ready, Publishers + Churners);
+                membersAtTheEnd[churner] = ChurnGroup(router, connections, group, seed: churner, ref publishersDone);
+            })));
+        }
+
+        // Act
+        foreach (Thread thread in threads)
+        {
+            thread.Start();
+        }
+
+        foreach (Thread thread in threads)
+        {
+            thread.JoinWithin("A thread of the stress test");
+        }
+
+        // Assert: every message once across the members, and each member's share of a publisher's in order.
+        failures.ShouldBeEmpty();
+        taken.ShouldBe(total);
+        router.SharedMessagesDropped.ShouldBe(0);
+        int[,] copies = new int[Publishers, MessagesPerPublisher];
+        foreach (TestConnection link in links)
+        {
+            await link.WhenSendPathIdleAsync();
+            List<int>[] sequences = ReadSequences(link.TakeWritten());
+            for (int p = 0; p < Publishers; p++)
+            {
+                for (int i = 0; i < sequences[p].Count; i++)
+                {
+                    copies[p, sequences[p][i]]++;
+                    if (i > 0)
+                    {
+                        sequences[p][i].ShouldBeGreaterThan(sequences[p][i - 1], $"publisher {p}");
+                    }
+                }
+            }
+        }
+
+        copies.Cast<int>().ShouldAllBe(static count => count == 1);
+        int membersLeft = 2 + membersAtTheEnd.Sum(static thread => thread.Count(static member => member));
+        int removed = 0;
+        foreach (TestConnection link in links)
+        {
+            removed += router.Remove(link.Connection.ShouldNotBeNull());
+        }
+
+        removed.ShouldBe(membersLeft);
+        router.GroupCount.ShouldBe(0);
+        router.TopicCount.ShouldBe(0);
+        router.ConnectionCount.ShouldBe(0);
+        harness.AssertBounds();
+    }
+
+    /// <summary>
     /// Proves that one properties value can be sent by several threads at once with no lock: every publisher sends
     /// its numbered messages with the same <see cref="MqttMessageProperties"/>, and every subscriber is written each
     /// message once, in each publisher's order, with the properties' bytes unaltered.
@@ -691,6 +812,56 @@ public sealed class TopicRouterStressTests
         }
 
         return subscribed;
+    }
+
+    /// <summary>
+    /// Makes one thread's connections members of a group and takes them out again, in a random order, until the
+    /// publishers are done: joining (also again), leaving, and removing the connection.
+    /// </summary>
+    /// <param name="router">
+    /// The router.
+    /// </param>
+    /// <param name="connections">
+    /// The connections of this thread; no other thread changes their memberships.
+    /// </param>
+    /// <param name="group">
+    /// The group's shared filter.
+    /// </param>
+    /// <param name="seed">
+    /// The seed of this thread's order.
+    /// </param>
+    /// <param name="publishersDone">
+    /// The number of publishers that have published everything.
+    /// </param>
+    /// <returns>
+    /// For each connection, whether this thread left it a member of the group.
+    /// </returns>
+    private static bool[] ChurnGroup(MqttTopicRouter router, MqttWireConnection[] connections, string group, int seed,
+        ref int publishersDone)
+    {
+        Random random = new(seed);
+        bool[] members = new bool[connections.Length];
+        while (Volatile.Read(ref publishersDone) < Publishers)
+        {
+            int i = random.Next(connections.Length);
+            switch (random.Next(8))
+            {
+                case < 4:
+                    router.Subscribe(connections[i], group, MqttQoS.AtMostOnce).ShouldBeTrue();
+                    members[i] = true;
+                    break;
+                case < 7:
+                    router.Unsubscribe(connections[i], group).ShouldBe(members[i]);
+                    members[i] = false;
+                    break;
+                default:
+                    router.Remove(connections[i]);
+                    members[i] = false;
+                    break;
+            }
+        }
+
+        return members;
     }
 
     /// <summary>

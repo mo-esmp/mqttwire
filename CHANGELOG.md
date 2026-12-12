@@ -192,6 +192,35 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
 - **Changed: a DISCONNECT that asks for a session after a CONNECT that asked for none is a
   protocol error** (#43, MQTT-3.14.2-2): the server answers DISCONNECT `0x82`, and `OnClosed`
   says `ProtocolError` where it said `ClientDisconnected`.
+- **`MqttTopicRouter` keeps shared subscriptions** (#44), off by default: with
+  `MqttTopicRouterOptions.SharedSubscriptions` on, `Subscribe` keeps
+  `$share/{ShareName}/{topic}` of an exact topic, and the connection joins that group.
+  - Each message to the topic goes to one member of each group, at the lower of its QoS and that
+    member's grant, with that member's Retain As Published, while the plain subscribers of the
+    topic get theirs. The new `MqttTopicRouterOptions.SharedSubscriptionPolicy` picks the
+    member: `MqttSharedSubscriptionPolicy.RoundRobin`, the default, `LeastQueued`, the member
+    holding the fewest bytes for its client, or `Random`.
+  - A member that cannot take the message (ended, evicted, too large) is passed over for the
+    next, and members whose client is away are tried after the connected ones. A message no
+    member takes is sent to nobody and counted in the new `MqttTopicRouter.SharedMessagesDropped`.
+  - A message a member took stays with it. A QoS 1 message the member had not acknowledged when
+    its session ends is not sent to another member, which MQTT says a server SHOULD do.
+  - No retained message is sent for a shared subscription (MQTT 5, 3.8.4), and a shared filter
+    with No Local, a wildcard or a nested `$share/` is not kept. `Unsubscribe` and `Remove` take
+    a shared filter as they take a topic. `IsSubscribed` and `CountSubscribers` see plain
+    subscriptions only.
+  - Changed, with the option on: a connection subscribed to a topic plainly and through groups
+    gets one copy for each subscription (MQTT 4.8.2), and `Publish` returns the number of
+    deliveries taken. With it off, nothing changes: a `$share/` filter is refused, as before.
+  - A member costs the router what a plain subscription does, and a publish to a group what
+    one to a single subscriber does. The publish walk now tells a group from a connection,
+    which costs about 1 ns per subscriber, with the option on or off
+  ([the design](docs/specs/2026-12-12-shared-subscriptions-design.md),
+  [the measurement](docs/bench/2026-12-shared-subscriptions.md)).
+- **Fixed: a message whose encoding throws is not sent on resume** (#44): `TrySend` answers
+  `NotOpen` when the encoding of a PUBLISH throws and the connection ends, but a connection with
+  a session kept the exchange record of a QoS 1 or 2 message and sent it again when its client
+  came back. A message that was not taken is now held nowhere.
 
 ## 0.1.0-preview.5 (2026-12-01)
 

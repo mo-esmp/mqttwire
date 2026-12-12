@@ -1,14 +1,16 @@
 // MQTT.js against MqttWire's server (design 6.13 item 7): an independent MQTT 5 client checks the
 // server at QoS 0, 1 and 2 in both directions, retained messages with the subscription options that
 // govern them, the properties of a publish and a request with its answer, No Local, a resumed
-// session, and the ends a client sees: a refusal, a takeover, a publish over the limit and the host
-// stopping. The server is tests/MqttWire.TestHost, started as a process of its own by host.mjs.
+// session, a group of shared subscribers with MQTT.js and MQTTnet members, and the ends a client
+// sees: a refusal, a takeover, a publish over the limit and the host stopping. The server is
+// tests/MqttWire.TestHost, started as a process of its own by host.mjs, which also starts the
+// MQTTnet client, tests/MqttWire.MqttNetWorker.
 
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { after, before, test } from "node:test";
 import mqtt from "mqtt";
-import { startHost } from "./host.mjs";
+import { startHost, startMqttNetWorker } from "./host.mjs";
 
 /** How long one test may take, in milliseconds: starting a host is the slowest step. */
 const timeout = 60_000;
@@ -413,6 +415,48 @@ test("two hundred QoS 2 publishes in a row all arrive once", { timeout }, async 
   const payloads = (await received).map((message) => message.payload.toString());
   const expected = Array.from({ length: count }, (_, i) => `m${i}`);
   assert.deepEqual(payloads, [...expected, "end"]);
+});
+
+test("a group of MQTT.js and MQTTnet members shares the messages, and a plain subscriber gets them all", { timeout }, async (t) => {
+  // Arrange: one member is MQTT.js, the other an MQTTnet client in a process of its own.
+  const topic = "t/js/shared";
+  const filter = `$share/mixed/${topic}`;
+  const count = 10;
+  const { client: member } = await connect(host.url);
+  const granted = await member.subscribeAsync(filter, { qos: 1 });
+  const worker = await startMqttNetWorker(host.url, { clientId: "net-worker-1", filter, qos: 1 });
+  t.after(() => worker.stop());
+  const { client: plain } = await connect(host.url);
+  await plain.subscribeAsync(topic, { qos: 1 });
+  const { client: publisher } = await connect(host.url);
+  const toMember = [];
+  member.on("message", (_, payload) => toMember.push(payload.toString()));
+  const toPlain = messages(plain, count);
+  const toGroup = new Promise((resolve) => {
+    const check = () => {
+      if (toMember.length + worker.received.length >= count) {
+        resolve();
+      }
+    };
+    member.on("message", check);
+    worker.onMessage(check);
+    check();
+  });
+
+  // Act: each publish is acknowledged, so the server has sent it on before the next.
+  for (let i = 0; i < count; i++) {
+    await publisher.publishAsync(topic, `m${i}`, { qos: 1 });
+  }
+
+  await toGroup;
+
+  // Assert: every message once across the group, half to each member in turn, all to the plain one.
+  const expected = Array.from({ length: count }, (_, i) => `m${i}`);
+  assert.equal(granted[0].qos, 1);
+  assert.deepEqual([...toMember, ...worker.received].sort(), [...expected].sort());
+  assert.equal(toMember.length, count / 2);
+  assert.equal(worker.received.length, count / 2);
+  assert.deepEqual((await toPlain).map((message) => message.payload.toString()), expected);
 });
 
 test("a resumed session keeps its subscription and sends what was published while it was away", { timeout }, async (t) => {
