@@ -505,6 +505,293 @@ public sealed class PublishCodecTests
     }
 
     /// <summary>
+    /// Proves that a PUBLISH written with a Subscription Identifier carries it as a variable byte integer of one to
+    /// four bytes behind the identifier 0x0B; that the size is what is written and the header is the packet less
+    /// its payload; that the decoder reads the value back from a server and refuses the packet from a client; and
+    /// that MQTTnet reads the same value.
+    /// </summary>
+    /// <param name="identifier">
+    /// The Subscription Identifier, at each edge of the integer's four lengths.
+    /// </param>
+    /// <param name="expected">
+    /// The whole packet, for the topic "a/b" and the payload "hi" at QoS 0, from MQTT 5, 3.3.2.3.8.
+    /// </param>
+    [Theory]
+    [InlineData(1u, "30 0A 00 03 61 2F 62 02 0B 01 68 69")]
+    [InlineData(127u, "30 0A 00 03 61 2F 62 02 0B 7F 68 69")]
+    [InlineData(128u, "30 0B 00 03 61 2F 62 03 0B 80 01 68 69")]
+    [InlineData(16_383u, "30 0B 00 03 61 2F 62 03 0B FF 7F 68 69")]
+    [InlineData(16_384u, "30 0C 00 03 61 2F 62 04 0B 80 80 01 68 69")]
+    [InlineData(2_097_151u, "30 0C 00 03 61 2F 62 04 0B FF FF 7F 68 69")]
+    [InlineData(2_097_152u, "30 0D 00 03 61 2F 62 05 0B 80 80 80 01 68 69")]
+    [InlineData(268_435_455u, "30 0D 00 03 61 2F 62 05 0B FF FF FF 7F 68 69")]
+    public void WriteWithSubscriptionIdentifier_EachLengthOfTheInteger_WritesItAsTheOneProperty(uint identifier,
+        string expected)
+    {
+        // Arrange
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] payload = "hi"u8.ToArray();
+        PublishFields fields = new() { Topic = topic };
+        byte[] whole = new byte[PublishCodec.GetSizeWithSubscriptionIdentifier(fields, identifier, default, payload.Length)];
+        byte[] header = new byte[whole.Length - payload.Length];
+        List<uint> read = [];
+
+        // Act
+        int written = PublishCodec.WriteWithSubscriptionIdentifier(whole, fields, identifier, default, payload);
+        int headerWritten = PublishCodec.WriteHeaderWithSubscriptionIdentifier(header, fields, identifier, default,
+            payload.Length);
+        MqttReasonCode fromServer = PublishCodec.TryDecode(whole, PacketSource.Server, out PublishPacket decoded);
+        foreach (uint value in decoded.Properties.SubscriptionIdentifiers)
+        {
+            read.Add(value);
+        }
+
+        MqttReasonCode fromClient = PublishCodec.TryDecode(whole, PacketSource.Client, out _);
+        MqttPublishPacket mqttNet = (MqttPublishPacket)MqttNetFormatter.Decode(whole);
+
+        // Assert
+        whole.ShouldBe(Hex.Parse(expected));
+        written.ShouldBe(whole.Length);
+        headerWritten.ShouldBe(header.Length);
+        header.ShouldBe(whole[..^payload.Length]);
+        fromServer.ShouldBe(MqttReasonCode.Success);
+        read.ShouldBe([identifier]);
+        decoded.Payload.ToArray().ShouldBe(payload);
+        fromClient.ShouldBe(MqttReasonCode.ProtocolError);
+        mqttNet.SubscriptionIdentifiers.ShouldBe([identifier]);
+        mqttNet.Payload.ToArray().ShouldBe(payload);
+    }
+
+    /// <summary>
+    /// Proves that the Subscription Identifier of a PUBLISH lies behind the Message Expiry Interval and before the
+    /// other properties, with and without each; that the remaining length a server measures, with the identifier's
+    /// bytes counted among the properties, is the one written; and that the decoder hands the other properties on
+    /// without the identifier.
+    /// </summary>
+    /// <param name="properties">
+    /// The wire bytes of the other properties; empty for none.
+    /// </param>
+    /// <param name="withLifetime">
+    /// Whether the packet carries a Message Expiry Interval of 60 seconds.
+    /// </param>
+    /// <param name="expected">
+    /// The whole packet, for the topic "a/b", the payload "hi" and the Subscription Identifier 7 at QoS 0.
+    /// </param>
+    [Theory]
+    [InlineData("", true, "30 0F 00 03 61 2F 62 07 02 00 00 00 3C 0B 07 68 69")]
+    [InlineData("01 01", false, "30 0C 00 03 61 2F 62 04 0B 07 01 01 68 69")]
+    [InlineData("01 01", true, "30 11 00 03 61 2F 62 09 02 00 00 00 3C 0B 07 01 01 68 69")]
+    [InlineData("26 00 01 6B 00 01 76", false, "30 11 00 03 61 2F 62 09 0B 07 26 00 01 6B 00 01 76 68 69")]
+    [InlineData(
+        "01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 26 00 01 6B 00 01 76",
+        true,
+        "30 2A 00 03 61 2F 62 22 02 00 00 00 3C 0B 07 01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 26 00 01 6B 00 01 76 68 69")]
+    public void WriteWithSubscriptionIdentifier_WithALifetimeAndProperties_WritesItBetweenThem(string properties,
+        bool withLifetime, string expected)
+    {
+        // Arrange
+        const uint Identifier = 7;
+        const int IdentifierSize = 2;
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] payload = "hi"u8.ToArray();
+        byte[] propertyBytes = Hex.Parse(properties);
+        PublishFields fields = new() { Topic = topic, MessageExpiryInterval = withLifetime ? 60u : null };
+        byte[] whole = new byte[PublishCodec.GetSizeWithSubscriptionIdentifier(fields, Identifier, propertyBytes, payload.Length)];
+        byte[] header = new byte[whole.Length - payload.Length];
+        byte[] forwarded = new byte[propertyBytes.Length];
+        List<uint> read = [];
+
+        // Act
+        int written = PublishCodec.WriteWithSubscriptionIdentifier(whole, fields, Identifier, propertyBytes, payload);
+        int headerWritten = PublishCodec.WriteHeaderWithSubscriptionIdentifier(header, fields, Identifier,
+            propertyBytes, payload.Length);
+        long measured = PublishCodec.MeasureRemainingLength(topic.Length, MqttQoS.AtMostOnce, payload.Length,
+            withLifetime, IdentifierSize + propertyBytes.Length);
+        MqttReasonCode result = PublishCodec.TryDecode(whole, PacketSource.Server, out PublishPacket decoded);
+        int copied = decoded.Properties.CopyForwardedTo(forwarded);
+        bool hasLifetime = decoded.Properties.TryGetInteger(PropertyId.MessageExpiryInterval, out uint seconds);
+        foreach (uint value in decoded.Properties.SubscriptionIdentifiers)
+        {
+            read.Add(value);
+        }
+
+        // Assert
+        whole.ShouldBe(Hex.Parse(expected));
+        written.ShouldBe(whole.Length);
+        headerWritten.ShouldBe(header.Length);
+        header.ShouldBe(whole[..^payload.Length]);
+        measured.ShouldBe(whole.Length - 2);
+        result.ShouldBe(MqttReasonCode.Success);
+        copied.ShouldBe(propertyBytes.Length);
+        forwarded.ShouldBe(propertyBytes);
+        hasLifetime.ShouldBe(withLifetime);
+        seconds.ShouldBe(withLifetime ? 60u : 0u);
+        read.ShouldBe([Identifier]);
+        decoded.Payload.ToArray().ShouldBe(payload);
+    }
+
+    /// <summary>
+    /// Proves that the property length of a PUBLISH counts its Subscription Identifier, two to five bytes, as it
+    /// crosses 127 and 16,383, with and without a Message Expiry Interval; that the size counts it; and that the
+    /// packet decodes to the same identifier and properties.
+    /// </summary>
+    /// <param name="identifier">
+    /// The Subscription Identifier: 1 takes two bytes as a property, 268,435,455 takes five.
+    /// </param>
+    /// <param name="propertiesLength">
+    /// The length of the other properties: one Correlation Data of that size.
+    /// </param>
+    /// <param name="withLifetime">
+    /// Whether the packet carries a Message Expiry Interval, five bytes more of property length.
+    /// </param>
+    /// <param name="propertyLength">
+    /// The expected property length, as the variable byte integer of MQTT 5, 1.5.5.
+    /// </param>
+    [Theory]
+    [InlineData(1u, 125, false, "7F")]
+    [InlineData(1u, 126, false, "80 01")]
+    [InlineData(1u, 120, true, "7F")]
+    [InlineData(1u, 121, true, "80 01")]
+    [InlineData(268_435_455u, 122, false, "7F")]
+    [InlineData(268_435_455u, 123, false, "80 01")]
+    [InlineData(1u, 16_381, false, "FF 7F")]
+    [InlineData(1u, 16_382, false, "80 80 01")]
+    [InlineData(268_435_455u, 16_373, true, "FF 7F")]
+    [InlineData(268_435_455u, 16_374, true, "80 80 01")]
+    public void WriteWithSubscriptionIdentifier_PropertyLengthAcrossTheBoundaries_CountsTheIdentifier(
+        uint identifier, int propertiesLength, bool withLifetime, string propertyLength)
+    {
+        // Arrange
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] payload = "hi"u8.ToArray();
+        int dataLength = propertiesLength - 3;
+        byte[] propertyBytes = new byte[propertiesLength];
+        propertyBytes[0] = 0x09;
+        propertyBytes[1] = (byte)(dataLength >> 8);
+        propertyBytes[2] = (byte)dataLength;
+        propertyBytes.AsSpan(3).Fill(0x5A);
+        byte[] lengthBytes = Hex.Parse(propertyLength);
+        int identifierSize = identifier == 1 ? 2 : 5;
+        PublishFields fields = new() { Topic = topic, MessageExpiryInterval = withLifetime ? 1u : null };
+        int remainingLength = 5 + lengthBytes.Length + (withLifetime ? 5 : 0) + identifierSize + propertiesLength
+            + payload.Length;
+        int fixedHeader = PacketHeader.GetLength(remainingLength);
+        byte[] packet = new byte[PublishCodec.GetSizeWithSubscriptionIdentifier(fields, identifier, propertyBytes, payload.Length)];
+        byte[] header = new byte[packet.Length - payload.Length];
+        List<uint> read = [];
+
+        // Act
+        int written = PublishCodec.WriteWithSubscriptionIdentifier(packet, fields, identifier, propertyBytes, payload);
+        int headerWritten = PublishCodec.WriteHeaderWithSubscriptionIdentifier(header, fields, identifier,
+            propertyBytes, payload.Length);
+        long measured = PublishCodec.MeasureRemainingLength(topic.Length, MqttQoS.AtMostOnce, payload.Length,
+            withLifetime, identifierSize + propertiesLength);
+        MqttReasonCode result = PublishCodec.TryDecode(packet, PacketSource.Server, out PublishPacket decoded);
+        bool found = decoded.Properties.TryGetBytes(PropertyId.CorrelationData, out ReadOnlySpan<byte> data);
+        foreach (uint value in decoded.Properties.SubscriptionIdentifiers)
+        {
+            read.Add(value);
+        }
+
+        // Assert
+        measured.ShouldBe(remainingLength);
+        packet.Length.ShouldBe(fixedHeader + remainingLength);
+        written.ShouldBe(packet.Length);
+        headerWritten.ShouldBe(header.Length);
+        header.ShouldBe(packet[..^payload.Length]);
+        packet.AsSpan(fixedHeader + 5, lengthBytes.Length).ToArray().ShouldBe(lengthBytes);
+        packet.AsSpan(packet.Length - payload.Length - propertiesLength, propertiesLength).ToArray()
+            .ShouldBe(propertyBytes);
+        result.ShouldBe(MqttReasonCode.Success);
+        found.ShouldBeTrue();
+        data.ToArray().ShouldBe(propertyBytes[3..]);
+        read.ShouldBe([identifier]);
+        decoded.Payload.ToArray().ShouldBe(payload);
+    }
+
+    /// <summary>
+    /// Proves that the fixed header of a PUBLISH with a Subscription Identifier grows from two to three bytes as
+    /// its remaining length passes 127 and from three to four as it passes 16,383, with the identifier counted,
+    /// and that the packet still decodes to its payload.
+    /// </summary>
+    /// <param name="payloadLength">
+    /// The payload size; with "a/b" at QoS 0 and the identifier 1 the remaining length is the payload plus 8.
+    /// </param>
+    /// <param name="remainingLength">
+    /// The expected remaining length, as the variable byte integer of MQTT 5, 1.5.5.
+    /// </param>
+    [Theory]
+    [InlineData(119, "7F")]
+    [InlineData(120, "80 01")]
+    [InlineData(16_375, "FF 7F")]
+    [InlineData(16_376, "80 80 01")]
+    public void WriteWithSubscriptionIdentifier_RemainingLengthAcrossTheBoundaries_CountsTheIdentifier(
+        int payloadLength, string remainingLength)
+    {
+        // Arrange
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] payload = new byte[payloadLength];
+        payload.AsSpan().Fill(0x5A);
+        byte[] lengthBytes = Hex.Parse(remainingLength);
+        PublishFields fields = new() { Topic = topic };
+        byte[] packet = new byte[PublishCodec.GetSizeWithSubscriptionIdentifier(fields, 1, default, payloadLength)];
+        byte[] header = new byte[packet.Length - payloadLength];
+
+        // Act
+        int written = PublishCodec.WriteWithSubscriptionIdentifier(packet, fields, 1, default, payload);
+        int headerWritten = PublishCodec.WriteHeaderWithSubscriptionIdentifier(header, fields, 1, default,
+            payloadLength);
+        MqttReasonCode result = PublishCodec.TryDecode(packet, PacketSource.Server, out PublishPacket decoded);
+
+        // Assert
+        packet.Length.ShouldBe(1 + lengthBytes.Length + 8 + payloadLength);
+        written.ShouldBe(packet.Length);
+        headerWritten.ShouldBe(header.Length);
+        packet.AsSpan(1, lengthBytes.Length).ToArray().ShouldBe(lengthBytes);
+        header.ShouldBe(packet[..^payloadLength]);
+        result.ShouldBe(MqttReasonCode.Success);
+        decoded.Payload.ToArray().ShouldBe(payload);
+    }
+
+    /// <summary>
+    /// Proves that a Subscription Identifier of 0 or above 268,435,455 throws from the size and from both writers
+    /// of a PUBLISH with an identifier, and that a destination one byte short throws too; nothing is written.
+    /// </summary>
+    /// <param name="identifier">
+    /// The Subscription Identifier.
+    /// </param>
+    /// <param name="shortBy">
+    /// How many bytes the destinations lack.
+    /// </param>
+    [Theory]
+    [InlineData(0u, 0)]
+    [InlineData(268_435_456u, 0)]
+    [InlineData(uint.MaxValue, 0)]
+    [InlineData(128u, 1)]
+    public void WriteWithSubscriptionIdentifier_IdentifierOutOfRangeOrDestinationTooSmall_ThrowsWithoutWriting(
+        uint identifier, int shortBy)
+    {
+        // Arrange: "a/b", the identifier 128 and "hi" take 13 bytes, 11 of them before the payload.
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] whole = new byte[13 - shortBy];
+        byte[] header = new byte[11 - shortBy];
+
+        // Act & Assert
+        if (shortBy == 0)
+        {
+            Should.Throw<ArgumentException>(() => PublishCodec.GetSizeWithSubscriptionIdentifier(
+                new PublishFields { Topic = topic }, identifier, default, 2));
+        }
+
+        Should.Throw<ArgumentException>(() => PublishCodec.WriteWithSubscriptionIdentifier(
+            whole, new PublishFields { Topic = topic }, identifier, default, "hi"u8));
+        Should.Throw<ArgumentException>(() => PublishCodec.WriteHeaderWithSubscriptionIdentifier(
+            header, new PublishFields { Topic = topic }, identifier, default, 2));
+        whole.ShouldAllBe(b => b == 0);
+        header.ShouldAllBe(b => b == 0);
+    }
+
+    /// <summary>
     /// Proves the smallest and largest packet identifiers survive an encode and decode.
     /// </summary>
     /// <param name="id">
@@ -1085,6 +1372,48 @@ public sealed class PublishCodecTests
         decoded.CorrelationData.ShouldBe(new byte[] { 1, 2 });
         decoded.UserProperties.Select(property => (property.Name, property.ReadValueAsString()))
             .ShouldBe([("k", "v"), ("k", "w"), ("n", string.Empty)]);
+        decoded.Payload.ToArray().ShouldBe("hi"u8.ToArray());
+    }
+
+    /// <summary>
+    /// Proves that a PUBLISH this codec encodes at QoS 1 with a Message Expiry Interval, the largest Subscription
+    /// Identifier and every other property decodes in MQTTnet to the same values, the identifier among them.
+    /// </summary>
+    [Fact]
+    public void WriteWithSubscriptionIdentifier_WithEveryProperty_MqttNetDecodesTheSameValues()
+    {
+        // Arrange: Payload Format Indicator 1, Content Type "text", Response Topic "r/1", Correlation Data 01 02,
+        // and the user properties k=v and k=w.
+        byte[] topic = "a/b"u8.ToArray();
+        byte[] properties = Hex.Parse(
+            "01 01 03 00 04 74 65 78 74 08 00 03 72 2F 31 09 00 02 01 02 26 00 01 6B 00 01 76 26 00 01 6B 00 01 77");
+        PublishFields fields = new()
+        {
+            Topic = topic,
+            QoS = MqttQoS.AtLeastOnce,
+            Retain = true,
+            PacketIdentifier = 3,
+            MessageExpiryInterval = 90,
+        };
+        byte[] destination = new byte[PublishCodec.GetSizeWithSubscriptionIdentifier(fields, 268_435_455, properties, 2)];
+        PublishCodec.WriteWithSubscriptionIdentifier(destination, fields, 268_435_455, properties, "hi"u8);
+
+        // Act
+        MqttPublishPacket decoded = (MqttPublishPacket)MqttNetFormatter.Decode(destination);
+
+        // Assert
+        decoded.Topic.ShouldBe("a/b");
+        decoded.QualityOfServiceLevel.ShouldBe(MqttQualityOfServiceLevel.AtLeastOnce);
+        decoded.Retain.ShouldBeTrue();
+        decoded.PacketIdentifier.ShouldBe((ushort)3);
+        decoded.MessageExpiryInterval.ShouldBe(90u);
+        decoded.SubscriptionIdentifiers.ShouldBe([268_435_455u]);
+        decoded.PayloadFormatIndicator.ShouldBe(MqttPayloadFormatIndicator.CharacterData);
+        decoded.ContentType.ShouldBe("text");
+        decoded.ResponseTopic.ShouldBe("r/1");
+        decoded.CorrelationData.ShouldBe(new byte[] { 1, 2 });
+        decoded.UserProperties.Select(property => (property.Name, property.ReadValueAsString()))
+            .ShouldBe([("k", "v"), ("k", "w")]);
         decoded.Payload.ToArray().ShouldBe("hi"u8.ToArray());
     }
 

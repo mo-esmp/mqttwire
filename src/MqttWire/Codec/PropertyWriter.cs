@@ -23,6 +23,17 @@ internal static class PropertyWriter
     public const int UInt32Size = 5;
 
     /// <summary>
+    /// Gets the size of a variable byte integer property: the identifier and the one to four bytes of the value.
+    /// </summary>
+    /// <param name="value">
+    /// The value, from 0 to <see cref="VariableByteInteger.MaxValue"/>; the caller has checked it.
+    /// </param>
+    /// <returns>
+    /// The size in bytes, from 2 to 5.
+    /// </returns>
+    public static int VariableByteIntegerSize(int value) => 1 + VariableByteInteger.GetLength(value);
+
+    /// <summary>
     /// Gets the size of a string property: the identifier, the length prefix and the UTF-8 bytes.
     /// </summary>
     /// <param name="value">
@@ -132,6 +143,28 @@ internal static class PropertyWriter
     {
         writer.WriteByte((byte)id);
         writer.WriteUInt32(value);
+    }
+
+    /// <summary>
+    /// Writes a variable byte integer property, the value in its shortest form.
+    /// </summary>
+    /// <param name="writer">
+    /// The writer to append to.
+    /// </param>
+    /// <param name="id">
+    /// The property identifier.
+    /// </param>
+    /// <param name="value">
+    /// The value, from 0 to <see cref="VariableByteInteger.MaxValue"/>; the limits the standard puts on it are
+    /// not checked.
+    /// </param>
+    /// <exception cref="ArgumentException">
+    /// The value is out of range, or the destination is too small; the identifier may then have been written.
+    /// </exception>
+    public static void WriteVariableByteInteger(ref MqttWriter writer, PropertyId id, int value)
+    {
+        writer.WriteByte((byte)id);
+        writer.WriteVariableByteInteger(value);
     }
 
     /// <summary>

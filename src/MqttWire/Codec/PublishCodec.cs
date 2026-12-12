@@ -408,6 +408,202 @@ internal static class PublishCodec
     }
 
     /// <summary>
+    /// Gets the size of a whole PUBLISH packet that carries a Subscription Identifier
+    /// (<see cref="WriteWithSubscriptionIdentifier"/>). The topic must be well-formed UTF-8, which is not checked
+    /// (see <see cref="PublishFields.Topic"/>).
+    /// </summary>
+    /// <param name="fields">
+    /// The fields to encode; their <see cref="PublishFields.Properties"/> must be empty.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier, from 1 to 268,435,455.
+    /// </param>
+    /// <param name="properties">
+    /// The wire bytes of the other properties, as <see cref="PublishFields.Properties"/> describes them; empty for
+    /// none.
+    /// </param>
+    /// <param name="payloadLength">
+    /// The payload size.
+    /// </param>
+    /// <returns>
+    /// The size in bytes. The size of everything before the payload is this less
+    /// <paramref name="payloadLength"/>.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// The fields, the subscription identifier or the lengths cannot be encoded: see
+    /// <see cref="WriteWithSubscriptionIdentifier"/>.
+    /// </exception>
+    public static int GetSizeWithSubscriptionIdentifier(in PublishFields fields, uint subscriptionIdentifier,
+        ReadOnlySpan<byte> properties, int payloadLength)
+    {
+        int propertiesLength = MeasureIdentifierAndProperties(fields, subscriptionIdentifier, properties);
+        int remainingLength = GetRemainingLength(fields, propertiesLength, payloadLength, out _);
+        return PacketHeader.GetLength(remainingLength) + remainingLength;
+    }
+
+    /// <summary>
+    /// Writes a whole PUBLISH packet that carries a Subscription Identifier (MQTT 5, 3.3.2.3.8), for a server's
+    /// delivery to the subscription the identifier belongs to. The properties written are the Message Expiry
+    /// Interval, when the fields carry one, then the Subscription Identifier, then
+    /// <paramref name="properties"/>. The identifier is one recipient's where the other properties are the
+    /// message's, which is why it is not among them. The topic must be well-formed UTF-8, which is not checked (see
+    /// <see cref="PublishFields.Topic"/>).
+    /// </summary>
+    /// <param name="destination">
+    /// Where to write; it must hold at least <see cref="GetSizeWithSubscriptionIdentifier"/> bytes.
+    /// </param>
+    /// <param name="fields">
+    /// The fields to encode; their <see cref="PublishFields.Properties"/> must be empty.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier, from 1 to 268,435,455.
+    /// </param>
+    /// <param name="properties">
+    /// The wire bytes of the other properties, as <see cref="PublishFields.Properties"/> describes them; empty for
+    /// none.
+    /// </param>
+    /// <param name="payload">
+    /// The application message.
+    /// </param>
+    /// <returns>
+    /// The number of bytes written, equal to <see cref="GetSizeWithSubscriptionIdentifier"/>.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// A caller bug, as for <see cref="WriteHeader"/>, or a subscription identifier of 0 or above 268,435,455;
+    /// nothing is written.
+    /// </exception>
+    public static int WriteWithSubscriptionIdentifier(Span<byte> destination, in PublishFields fields,
+        uint subscriptionIdentifier, ReadOnlySpan<byte> properties, ReadOnlySpan<byte> payload)
+    {
+        int propertiesLength = MeasureIdentifierAndProperties(fields, subscriptionIdentifier, properties);
+        int remainingLength = GetRemainingLength(fields, propertiesLength, payload.Length, out _);
+        int length = PacketHeader.GetLength(remainingLength) + remainingLength;
+        if (destination.Length < length)
+        {
+            CodecThrow.DestinationTooSmall(nameof(destination));
+        }
+
+        int offset = WriteHeaderCore(destination, fields, remainingLength, propertiesLength);
+        offset += WriteIdentifierAndProperties(destination[offset..], subscriptionIdentifier, properties);
+        payload.CopyTo(destination[offset..]);
+        return length;
+    }
+
+    /// <summary>
+    /// Writes everything before the payload of a PUBLISH that carries a Subscription Identifier, as
+    /// <see cref="WriteHeader"/> does for one without: the remaining length counts
+    /// <paramref name="payloadLength"/> bytes that this call does not write. The properties are those of
+    /// <see cref="WriteWithSubscriptionIdentifier"/>, in the same order.
+    /// </summary>
+    /// <param name="destination">
+    /// Where to write; it must hold at least <see cref="GetSizeWithSubscriptionIdentifier"/> less
+    /// <paramref name="payloadLength"/> bytes.
+    /// </param>
+    /// <param name="fields">
+    /// The fields to encode; their <see cref="PublishFields.Properties"/> must be empty.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier, from 1 to 268,435,455.
+    /// </param>
+    /// <param name="properties">
+    /// The wire bytes of the other properties, as <see cref="PublishFields.Properties"/> describes them; empty for
+    /// none.
+    /// </param>
+    /// <param name="payloadLength">
+    /// The size of the payload the caller will write after the header.
+    /// </param>
+    /// <returns>
+    /// The number of bytes written.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// A caller bug, as for <see cref="WriteHeader"/>, or a subscription identifier of 0 or above 268,435,455;
+    /// nothing is written.
+    /// </exception>
+    public static int WriteHeaderWithSubscriptionIdentifier(Span<byte> destination, in PublishFields fields,
+        uint subscriptionIdentifier, ReadOnlySpan<byte> properties, int payloadLength)
+    {
+        int propertiesLength = MeasureIdentifierAndProperties(fields, subscriptionIdentifier, properties);
+        int remainingLength = GetRemainingLength(fields, propertiesLength, payloadLength,
+            out int variableHeaderLength);
+        if (destination.Length < PacketHeader.GetLength(remainingLength) + variableHeaderLength)
+        {
+            CodecThrow.DestinationTooSmall(nameof(destination));
+        }
+
+        int offset = WriteHeaderCore(destination, fields, remainingLength, propertiesLength);
+        return offset + WriteIdentifierAndProperties(destination[offset..], subscriptionIdentifier, properties);
+    }
+
+    /// <summary>
+    /// Checks a Subscription Identifier and measures it with the properties that follow it: what a PUBLISH with an
+    /// identifier counts as its properties after the Message Expiry Interval.
+    /// </summary>
+    /// <param name="fields">
+    /// The fields of the packet, whose own properties must be empty: the header is written with room for the
+    /// identifier and <paramref name="properties"/>, which <see cref="WriteIdentifierAndProperties"/> fills.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier, from 1 to 268,435,455.
+    /// </param>
+    /// <param name="properties">
+    /// The wire bytes of the other properties; empty for none.
+    /// </param>
+    /// <returns>
+    /// The size in bytes: two to five for the identifier, and the properties.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// The subscription identifier is 0 or above 268,435,455, or the properties alone are longer than a packet.
+    /// </exception>
+    private static int MeasureIdentifierAndProperties(in PublishFields fields, uint subscriptionIdentifier,
+        ReadOnlySpan<byte> properties)
+    {
+        Debug.Assert(fields.Properties.IsEmpty, "The fields carry properties as well as the ones given beside them.");
+        Debug.Assert(
+            !PropertyBlock.FromValidated(properties).HoldsNotForwarded,
+            "The properties hold a Message Expiry Interval, a Subscription Identifier or a Topic Alias.");
+        if (subscriptionIdentifier is 0 or > VariableByteInteger.MaxValue)
+        {
+            CodecThrow.Invalid("The subscription identifier is not from 1 to 268,435,455.", nameof(subscriptionIdentifier));
+        }
+
+        // Kept under the largest remaining length, so that the sum below cannot pass an int.
+        if (properties.Length > VariableByteInteger.MaxValue)
+        {
+            CodecThrow.Invalid("The packet is longer than the largest remaining length.", nameof(properties));
+        }
+
+        return PropertyWriter.VariableByteIntegerSize((int)subscriptionIdentifier) + properties.Length;
+    }
+
+    /// <summary>
+    /// Writes a Subscription Identifier and the properties that follow it into the room the header left for them.
+    /// </summary>
+    /// <param name="destination">
+    /// The room, which begins where <see cref="WriteHeaderCore"/> stopped and is already known to be large enough.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier, which <see cref="MeasureIdentifierAndProperties"/> checked.
+    /// </param>
+    /// <param name="properties">
+    /// The wire bytes of the other properties; empty for none.
+    /// </param>
+    /// <returns>
+    /// The number of bytes written, as <see cref="MeasureIdentifierAndProperties"/> measured them.
+    /// </returns>
+    private static int WriteIdentifierAndProperties(Span<byte> destination, uint subscriptionIdentifier,
+        ReadOnlySpan<byte> properties)
+    {
+        MqttWriter writer = new(destination);
+        PropertyWriter.WriteVariableByteInteger(ref writer, PropertyId.SubscriptionIdentifier, (int)subscriptionIdentifier);
+        if (!properties.IsEmpty)
+        {
+            writer.WriteBytes(properties);
+        }
+
+        return writer.Written;
+    }
+
+    /// <summary>
     /// Writes the header of already validated fields into a destination already known to be large enough.
     /// </summary>
     /// <param name="destination">

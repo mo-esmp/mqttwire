@@ -220,6 +220,92 @@ public sealed class SubscribeCodecTests
     }
 
     /// <summary>
+    /// Proves that a SUBSCRIBE written with a Subscription Identifier carries it as its one property, a variable
+    /// byte integer of one to four bytes; that the size is what is written; and that this decoder and MQTTnet's
+    /// read the same value back.
+    /// </summary>
+    /// <param name="identifier">
+    /// The Subscription Identifier, at each edge of the integer's four lengths.
+    /// </param>
+    /// <param name="expected">
+    /// The whole packet for the filter "a/+" at QoS 1 with the packet identifier 1, from MQTT 5, 3.8.2.1.2.
+    /// </param>
+    [Theory]
+    [InlineData(1u, "82 0B 00 01 02 0B 01 00 03 61 2F 2B 01")]
+    [InlineData(127u, "82 0B 00 01 02 0B 7F 00 03 61 2F 2B 01")]
+    [InlineData(128u, "82 0C 00 01 03 0B 80 01 00 03 61 2F 2B 01")]
+    [InlineData(16_383u, "82 0C 00 01 03 0B FF 7F 00 03 61 2F 2B 01")]
+    [InlineData(16_384u, "82 0D 00 01 04 0B 80 80 01 00 03 61 2F 2B 01")]
+    [InlineData(2_097_151u, "82 0D 00 01 04 0B FF FF 7F 00 03 61 2F 2B 01")]
+    [InlineData(2_097_152u, "82 0E 00 01 05 0B 80 80 80 01 00 03 61 2F 2B 01")]
+    [InlineData(268_435_455u, "82 0E 00 01 05 0B FF FF FF 7F 00 03 61 2F 2B 01")]
+    public void Write_WithSubscriptionIdentifier_WritesItAsTheOneProperty(uint identifier, string expected)
+    {
+        // Arrange
+        byte[] destination = new byte[SubscribeCodec.GetSize("a/+"u8, identifier)];
+
+        // Act
+        int written = SubscribeCodec.Write(destination, 1, "a/+"u8, MqttQoS.AtLeastOnce, identifier);
+        MqttReasonCode result = SubscribeCodec.TryDecode(destination, out SubscribePacket subscribe);
+        bool found = subscribe.Properties.TryGetInteger(PropertyId.SubscriptionIdentifier, out uint decoded);
+        MqttSubscribePacket mqttNet = (MqttSubscribePacket)MqttNetFormatter.Decode(destination);
+
+        // Assert
+        destination.ShouldBe(Hex.Parse(expected));
+        written.ShouldBe(destination.Length);
+        result.ShouldBe(MqttReasonCode.Success);
+        subscribe.Count.ShouldBe(1);
+        found.ShouldBeTrue();
+        decoded.ShouldBe(identifier);
+        mqttNet.SubscriptionIdentifier.ShouldBe(identifier);
+        mqttNet.TopicFilters[0].Topic.ShouldBe("a/+");
+        mqttNet.TopicFilters[0].QualityOfServiceLevel.ShouldBe(MqttQualityOfServiceLevel.AtLeastOnce);
+    }
+
+    /// <summary>
+    /// Proves that a SUBSCRIBE written with the Subscription Identifier 0, which stands for none, is byte for byte
+    /// the SUBSCRIBE written without the parameter: a property length of 0 and no property.
+    /// </summary>
+    [Fact]
+    public void Write_WithSubscriptionIdentifierZero_WritesNoProperty()
+    {
+        // Arrange
+        byte[] packet = KnownPackets.Subscribe;
+        byte[] destination = new byte[packet.Length];
+
+        // Act
+        int size = SubscribeCodec.GetSize("a/+"u8, subscriptionIdentifier: 0);
+        int written = SubscribeCodec.Write(destination, 1, "a/+"u8, MqttQoS.AtLeastOnce, subscriptionIdentifier: 0);
+
+        // Assert
+        size.ShouldBe(packet.Length);
+        written.ShouldBe(packet.Length);
+        destination.ShouldBe(packet);
+    }
+
+    /// <summary>
+    /// Proves that a Subscription Identifier above 268,435,455, which no variable byte integer holds, throws from
+    /// the size and from the writer, and that a destination one byte short of a packet with an identifier throws
+    /// too; nothing is written in either case.
+    /// </summary>
+    [Fact]
+    public void Write_SubscriptionIdentifierItCannotCarry_ThrowsWithoutWriting()
+    {
+        // Arrange
+        byte[] destination = new byte[32];
+        byte[] oneShort = new byte[SubscribeCodec.GetSize("a/+"u8, 128) - 1];
+
+        // Act & Assert
+        Should.Throw<ArgumentException>(() => SubscribeCodec.GetSize("a/+"u8, 268_435_456));
+        Should.Throw<ArgumentException>(() => SubscribeCodec.GetSize("a/+"u8, uint.MaxValue));
+        Should.Throw<ArgumentException>(
+            () => SubscribeCodec.Write(destination, 1, "a/+"u8, MqttQoS.AtMostOnce, 268_435_456));
+        Should.Throw<ArgumentException>(() => SubscribeCodec.Write(oneShort, 1, "a/+"u8, MqttQoS.AtMostOnce, 128));
+        destination.ShouldAllBe(b => b == 0);
+        oneShort.ShouldAllBe(b => b == 0);
+    }
+
+    /// <summary>
     /// Proves a SUBACK without reason codes is a protocol error.
     /// </summary>
     [Fact]
