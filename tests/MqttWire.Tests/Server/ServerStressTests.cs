@@ -393,7 +393,7 @@ public sealed class ServerStressTests
             int number = sender;
             senders[sender] = new Thread(() =>
             {
-                Gate.Wait(ref ready, Senders + 1);
+                Gate.Wait(ref ready, Senders + 2);
                 int mine = 0;
                 for (int sequence = 0; sequence < MessagesPerSender; sequence++)
                 {
@@ -459,7 +459,7 @@ public sealed class ServerStressTests
 
         Thread toggler = new(() =>
         {
-            Gate.Wait(ref ready, Senders + 1);
+            Gate.Wait(ref ready, Senders + 2);
             for (int turn = 0; Volatile.Read(ref sendersDone) < Senders; turn++)
             {
                 // Held for a varying while, then released: the writes held meanwhile complete on this thread. A
@@ -490,12 +490,15 @@ public sealed class ServerStressTests
         int sweeps = 0;
         Thread sweeper = new(() =>
         {
-            while (Volatile.Read(ref sendersDone) < Senders)
+            // Starts with the senders, and sweeps at least once: on a busy machine they may all be done before this
+            // thread looks at them, which must not leave the run without a sweep.
+            Gate.Wait(ref ready, Senders + 2);
+            do
             {
                 harness.Server.Sweep();
                 watch.Look();
                 Interlocked.Increment(ref sweeps);
-            }
+            } while (Volatile.Read(ref sendersDone) < Senders);
         });
 
         foreach (Thread sender in senders)
