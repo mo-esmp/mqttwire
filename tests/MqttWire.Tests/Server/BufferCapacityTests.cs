@@ -198,6 +198,43 @@ public sealed class BufferCapacityTests
     }
 
     /// <summary>
+    /// Proves the bound of the header of a delivery with a Subscription Identifier: the longest topic, 65,526 bytes,
+    /// with an empty payload and an identifier of five bytes is charged 65,531 bytes; its header is asked for at
+    /// 65,538 bytes, the charge and 7 bytes of framing (the fixed header 4, the topic's length 2, the property
+    /// length 1), within <see cref="ServerLimits.MaxPublishFramingBytes"/>; and since that is over the 65,536 bytes
+    /// the header of a PUBLISH without properties fits, the array that holds it is 131,072 bytes, the next power of
+    /// two.
+    /// </summary>
+    [Fact]
+    public void TrySend_LongestTopicWithAFiveByteSubscriptionIdentifier_HeaderIsHeldInTheNextPowerOfTwo()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        byte[] topic = ServerPackets.Letters('t', ServerLimits.MaxTopicBytes);
+        connection.Link.HoldWrites();
+
+        // Act
+        MqttSendResult result = server.TrySend(MqttTopic.Create(topic), ReadOnlyMemory<byte>.Empty,
+            MqttQoS.AtMostOnce, retain: false, expiresIn: null, properties: default,
+            subscriptionIdentifier: 268_435_455);
+        long charged = server.GetCounts().OutgoingBytes;
+        connection.CompleteHeldWrites();
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        charged.ShouldBe(ServerLimits.MaxTopicBytes + 5);
+        connection.TakeWritten().ShouldBe(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, topic, packetIdentifier: 0,
+            [0x0B, 0xFF, 0xFF, 0xFF, 0x7F], payload: []));
+        harness.Pool.LargestRent.ShouldBe(65_538);
+        harness.Pool.LargestRent.ShouldBeLessThanOrEqualTo((int)charged + ServerLimits.MaxPublishFramingBytes);
+        harness.Pool.LargestArray.ShouldBe(131_072);
+        harness.Pool.Outstanding.ShouldBe(0);
+        harness.AssertBounds();
+    }
+
+    /// <summary>
     /// Proves the row of the waiting control packets: sixteen SUBACKs of 4,006 bytes behind a held write, 64,096
     /// bytes, are held in one control buffer whose array has grown, by doubling, to 65,536 bytes and no further; no
     /// array the server was handed is longer.

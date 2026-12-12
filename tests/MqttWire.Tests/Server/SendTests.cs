@@ -612,6 +612,326 @@ public sealed class SendTests
     }
 
     /// <summary>
+    /// Proves that a message sent with a Subscription Identifier is written with it behind its Message Expiry
+    /// Interval, when it has a lifetime, and before its properties, at each QoS, with its retain flag and at each
+    /// length of the identifier's integer (MQTT 5, 3.3.2.3.8).
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS to send at.
+    /// </param>
+    /// <param name="seconds">
+    /// The lifetime in seconds, or 0 for none.
+    /// </param>
+    /// <param name="identifier">
+    /// The Subscription Identifier.
+    /// </param>
+    /// <param name="expected">
+    /// The packet the client is written, up to the properties: its fixed header, the topic, the packet identifier,
+    /// the property length, the Message Expiry Interval when there is one, and the Subscription Identifier.
+    /// </param>
+    [Theory]
+    [InlineData(MqttQoS.AtMostOnce, 0, 7u, "31 25 00 03 61 2F 62 1D 0B 07")]
+    [InlineData(MqttQoS.AtMostOnce, 60, 128u, "31 2B 00 03 61 2F 62 23 02 00 00 00 3C 0B 80 01")]
+    [InlineData(MqttQoS.AtLeastOnce, 0, 16_384u, "33 29 00 03 61 2F 62 00 01 1F 0B 80 80 01")]
+    [InlineData(MqttQoS.ExactlyOnce, 60, 268_435_455u, "35 2F 00 03 61 2F 62 00 01 25 02 00 00 00 3C 0B FF FF FF 7F")]
+    public void TrySend_WithASubscriptionIdentifier_WritesItBehindTheLifetimeAndBeforeTheProperties(MqttQoS qos,
+        int seconds, uint identifier, string expected)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        TimeSpan? expiresIn = seconds == 0 ? null : TimeSpan.FromSeconds(seconds);
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), qos, retain: true, expiresIn,
+            ServerPackets.EveryProperty, identifier);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe([.. Hex.Parse(expected), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with a Subscription Identifier and nothing else is written with it as its one
+    /// property.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithASubscriptionIdentifierAndNoOtherProperty_WritesItAlone()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce,
+            retain: false, expiresIn: null, properties: default, subscriptionIdentifier: 7);
+
+        // Assert
+        result.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(Hex.Parse("30 0A 00 03 61 2F 62 02 0B 07 68 69"));
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the overload that takes a Subscription Identifier, given 0, writes the bytes the overloads
+    /// without one write, both at once and after waiting behind a write the link holds, with properties and
+    /// without.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithSubscriptionIdentifierZero_WritesWhatTheOverloadsWithoutItWrite()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+            properties: default, subscriptionIdentifier: 0).ShouldBe(MqttSendResult.Taken);
+        byte[] atOnce = connection.TakeWritten();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce);
+        server.TrySend(ServerHarness.Topic, "m3"u8.ToArray(), MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+            properties: default, subscriptionIdentifier: 0).ShouldBe(MqttSendResult.Taken);
+        server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+            ServerPackets.EveryProperty, subscriptionIdentifier: 0).ShouldBe(MqttSendResult.Taken);
+        long whileHeld = server.GetCounts().OutgoingBytes;
+        connection.CompleteHeldWrites();
+
+        // Assert
+        atOnce.ShouldBe(ServerPackets.Delivery("m1"u8));
+        whileHeld.ShouldBe((3 + 2) + (3 + 2) + (3 + 2 + 27));
+        connection.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.Delivery("m2"u8),
+            .. ServerPackets.Delivery("m3"u8),
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, ServerPackets.EveryPropertyBytes, "hi"u8),
+        ]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a Subscription Identifier above 268,435,455, the most MQTT carries, is the caller's bug: the call
+    /// throws, nothing is written or held, and the connection stays open.
+    /// </summary>
+    /// <param name="identifier">
+    /// The Subscription Identifier.
+    /// </param>
+    [Theory]
+    [InlineData(268_435_456u)]
+    [InlineData(uint.MaxValue)]
+    public void TrySend_SubscriptionIdentifierAboveTheMaximum_ThrowsAndWritesNothing(uint identifier)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // Act
+        ArgumentOutOfRangeException thrown = Should.Throw<ArgumentOutOfRangeException>(() =>
+            server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtLeastOnce, retain: false,
+                expiresIn: null, properties: default, identifier));
+        MqttSendResult after = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce,
+            retain: false, expiresIn: null, properties: default, subscriptionIdentifier: 268_435_455);
+
+        // Assert
+        thrown.ParamName.ShouldBe("subscriptionIdentifier");
+        after.ShouldBe(MqttSendResult.Taken);
+        connection.TakeWritten().ShouldBe(Hex.Parse("30 0D 00 03 61 2F 62 05 0B FF FF FF 7F 68 69"));
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the bytes of a message's Subscription Identifier are charged against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> with its topic, payload and properties while it waits,
+    /// that the waiting message is written with the identifier, and that the count is 0 again once its write has
+    /// ended.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithASubscriptionIdentifierBehindAHeldWrite_IsChargedUntilTheWriteEnds()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce);
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce,
+            retain: false, expiresIn: null, ServerPackets.EveryProperty, subscriptionIdentifier: 128);
+        ConnectionCounts whileHeld = server.GetCounts();
+        connection.CompleteHeldWrites();
+
+        // Assert: the topic is 3 bytes, the properties 27 and the identifier 128 with its property byte 3.
+        result.ShouldBe(MqttSendResult.Taken);
+        whileHeld.OutgoingBytes.ShouldBe((3 + 2) + (3 + 2 + 27 + 3));
+        connection.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.Delivery("m1"u8),
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0,
+                [0x0B, 0x80, 0x01, .. ServerPackets.EveryPropertyBytes], "hi"u8),
+        ]);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message with a Subscription Identifier whose lifetime passes while it waits behind a held write
+    /// is dropped when the write ends, and that the bytes of its identifier are counted no more after it.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithASubscriptionIdentifierWhoseLifetimePassesBehindAHeldWrite_IsDroppedAndChargedNoMore()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+        server.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), MqttQoS.AtMostOnce);
+        server.TrySend(ServerHarness.Topic, "m2"u8.ToArray(), MqttQoS.AtMostOnce, retain: false,
+            TimeSpan.FromSeconds(5), properties: default, subscriptionIdentifier: 268_435_455);
+        long whileHeld = server.GetCounts().OutgoingBytes;
+
+        // Act
+        harness.Time.Advance(TimeSpan.FromSeconds(5));
+        connection.CompleteHeldWrites();
+
+        // Assert
+        whileHeld.ShouldBe((3 + 2) + (3 + 2 + 5));
+        connection.TakeWritten().ShouldBe(ServerPackets.Delivery("m1"u8));
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the bytes of a message's Subscription Identifier count when it is judged against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: with a limit of 65,536, the topic "a/b", the 2 bytes of
+    /// the identifier 7 and 65,531 bytes of payload are sent, and one more byte of payload gets "too large" and
+    /// closes the connection with DISCONNECT 0x95, though the same message without the identifier fits.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_SubscriptionIdentifierTakesTheMessageOverMaxOutgoingBytes_ReturnsTooLargeAndClosesWith0x95()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.MaxOutgoingBytes = 65_536);
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        byte[] fits = new byte[65_536 - 3 - 2];
+        byte[] oneMore = new byte[fits.Length + 1];
+
+        // Act
+        MqttSendResult atTheLimit = server.TrySend(ServerHarness.Topic, fits, MqttQoS.AtMostOnce, retain: false,
+            expiresIn: null, properties: default, subscriptionIdentifier: 7);
+        byte[] writtenAtTheLimit = connection.TakeWritten();
+        MqttSendResult withoutIt = server.TrySend(ServerHarness.Topic, oneMore, MqttQoS.AtMostOnce);
+        _ = connection.TakeWritten();
+        MqttSendResult over = server.TrySend(ServerHarness.Topic, oneMore, MqttQoS.AtMostOnce, retain: false,
+            expiresIn: null, properties: default, subscriptionIdentifier: 7);
+        byte[] written = connection.TakeWritten();
+        connection.Link.EndFromPeer();
+        await connection.RunEnded();
+
+        // Assert
+        atTheLimit.ShouldBe(MqttSendResult.Taken);
+        writtenAtTheLimit.ShouldBe(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x07], fits));
+        withoutIt.ShouldBe(MqttSendResult.Taken);
+        over.ShouldBe(MqttSendResult.TooLarge);
+        written.ShouldBe(ServerPackets.Disconnect(MqttReasonCode.PacketTooLarge));
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 MessageTooLargeToSend"]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the bytes of a message's Subscription Identifier count when it is judged against the Maximum
+    /// Packet Size the client announced: a packet of exactly 4,096 bytes with the identifier is delivered, and one
+    /// byte more of payload gets "too large" and closes the connection with DISCONNECT 0x95, though the same message
+    /// without the identifier fits.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_SubscriptionIdentifierTakesThePacketOverTheClientsMaximumPacketSize_ReturnsTooLargeAndClosesWith0x95()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect(connect: ServerPackets.ConnectMaxPacketSize4096);
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+
+        // A fixed header of 3 bytes, the topic's 5, the property length's 1, the identifier's 2 and 4,085 of payload.
+        byte[] fits = ServerPackets.Letters('x', 4_085);
+        byte[] oneMore = ServerPackets.Letters('x', 4_086);
+
+        // Act
+        MqttSendResult atTheLimit = server.TrySend(ServerHarness.Topic, fits, MqttQoS.AtMostOnce, retain: false,
+            expiresIn: null, properties: default, subscriptionIdentifier: 7);
+        byte[] writtenAtTheLimit = connection.TakeWritten();
+        MqttSendResult withoutIt = server.TrySend(ServerHarness.Topic, oneMore, MqttQoS.AtMostOnce);
+        _ = connection.TakeWritten();
+        MqttSendResult over = server.TrySend(ServerHarness.Topic, oneMore, MqttQoS.AtMostOnce, retain: false,
+            expiresIn: null, properties: default, subscriptionIdentifier: 7);
+        byte[] written = connection.TakeWritten();
+        connection.Link.EndFromPeer();
+        await connection.RunEnded();
+
+        // Assert
+        atTheLimit.ShouldBe(MqttSendResult.Taken);
+        writtenAtTheLimit.Length.ShouldBe(4_096);
+        writtenAtTheLimit.ShouldBe(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x07], fits));
+        withoutIt.ShouldBe(MqttSendResult.Taken);
+        over.ShouldBe(MqttSendResult.TooLarge);
+        written.ShouldBe(ServerPackets.Disconnect(MqttReasonCode.PacketTooLarge));
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 MessageTooLargeToSend"]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message with a Subscription Identifier and a payload over 16 KiB is written as its header, the
+    /// identifier and the properties in it, from a rented buffer, and then its payload straight from the host's
+    /// memory.
+    /// </summary>
+    [Fact]
+    public void TrySend_LargePayloadWithASubscriptionIdentifier_IsWrittenInPiecesBehindIt()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        byte[] payload = new byte[20_000];
+        new Random(45).NextBytes(payload);
+        List<ReadOnlyMemory<byte>> writes = [];
+        connection.Link.Writing = writes.Add;
+
+        // Act
+        MqttSendResult result = server.TrySend(ServerHarness.Topic, payload, MqttQoS.AtMostOnce, retain: false,
+            TimeSpan.FromSeconds(60), ServerPackets.EveryProperty, subscriptionIdentifier: 7);
+
+        // Assert: Remaining Length 20,040 in three bytes, the topic, the property length 34, the lifetime, the
+        // identifier and the properties.
+        result.ShouldBe(MqttSendResult.Taken);
+        writes.Count.ShouldBe(2);
+        writes[0].ToArray().ShouldBe(
+        [
+            .. Hex.Parse("30 C8 9C 01 00 03 61 2F 62 22 02 00 00 00 3C 0B 07"),
+            .. ServerPackets.EveryPropertyBytes,
+        ]);
+        MemoryMarshal.TryGetArray(writes[1], out ArraySegment<byte> piece).ShouldBeTrue();
+        piece.Array.ShouldBeSameAs(payload);
+        (piece.Offset, piece.Count).ShouldBe((0, 20_000));
+        harness.Pool.Outstanding.ShouldBe(0);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
     /// Proves that <c>TrySend</c> returns at once while a write is held by the link, that what it took waits, and
     /// that it is written in the order of the calls once the link takes the write.
     /// </summary>

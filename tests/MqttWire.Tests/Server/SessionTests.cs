@@ -847,6 +847,99 @@ public sealed class SessionTests
     }
 
     /// <summary>
+    /// Proves that a delivery of a session is sent again with the Subscription Identifier it was first sent with
+    /// (MQTT 5, 3.8.4), whatever the host sends with since: a QoS 2 delivery past its PUBREC is its PUBREL alone, a
+    /// QoS 2 delivery before its PUBREC and a QoS 1 delivery are sent with DUP 1, their first packet identifier and
+    /// the identifier 127 they were given, and a message parked afterwards, for the subscription as it now is, is
+    /// sent with 128.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Connect_ResumptionOfDeliveriesWithSubscriptionIdentifiers_SendsEachAgainWithItsFirst()
+    {
+        // Arrange
+        ServerHarness harness = CreateHarness();
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        Send(handle, "a"u8, MqttQoS.ExactlyOnce, 127);
+        Send(handle, "b"u8, MqttQoS.ExactlyOnce, 127);
+        Send(handle, "c"u8, MqttQoS.AtLeastOnce, 127);
+        byte[] firstSent = first.TakeWritten();
+        first.Deliver(ServerPackets.PubRec(1));
+        _ = first.TakeWritten();
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+        Send(handle, "d"u8, MqttQoS.AtLeastOnce, 128);
+
+        // Act
+        TestConnection second = harness.Accept();
+        second.Deliver(ConnectFor(cleanStart: false));
+        byte[] written = second.TakeWritten();
+
+        // Assert
+        byte[] b = ServerPackets.BuildPublish(MqttQoS.ExactlyOnce, "a/b"u8, 2, [0x0B, 0x7F], "b"u8);
+        byte[] c = ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, 3, [0x0B, 0x7F], "c"u8);
+        firstSent.ShouldBe(
+            [.. ServerPackets.BuildPublish(MqttQoS.ExactlyOnce, "a/b"u8, 1, [0x0B, 0x7F], "a"u8), .. b, .. c]);
+        b[0] |= 0x08;
+        c[0] |= 0x08;
+        written.ShouldBe(
+        [
+            .. s_connAckSessionPresent,
+            .. ServerPackets.PubRel(1),
+            .. b,
+            .. c,
+            .. ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, 4, [0x0B, 0x80, 0x01], "d"u8),
+        ]);
+
+        static void Send(MqttWireConnection handle, ReadOnlySpan<byte> payload, MqttQoS qos, uint identifier) =>
+            handle.TrySend(ServerHarness.Topic, payload.ToArray(), qos, retain: false, expiresIn: null,
+                properties: default, identifier).ShouldBe(MqttSendResult.Taken);
+    }
+
+    /// <summary>
+    /// Proves that the Subscription Identifier counts when a kept message is judged against the Maximum Packet Size
+    /// of the link that resumes the session: of three parked QoS 1 messages, the one whose packet is 4,098 bytes
+    /// with its identifier is dropped, and the one of 4,096 bytes with its identifier and the one of 4,096 bytes
+    /// without an identifier are sent.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Connect_SmallerMaximumPacketSize_CountsTheSubscriptionIdentifierOfWhatWasParked()
+    {
+        // Arrange: a fixed header of 3 bytes, the topic's 5, the packet identifier's 2 and the property length's 1.
+        ServerHarness harness = CreateHarness();
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+        byte[] large = ServerPackets.Letters('x', 4_085);
+        byte[] small = ServerPackets.Letters('y', 4_083);
+        handle.TrySend(ServerHarness.Topic, large, MqttQoS.AtLeastOnce, retain: false, expiresIn: null,
+            properties: default, subscriptionIdentifier: 7).ShouldBe(MqttSendResult.Taken);
+        handle.TrySend(ServerHarness.Topic, small, MqttQoS.AtLeastOnce, retain: false, expiresIn: null,
+            properties: default, subscriptionIdentifier: 7).ShouldBe(MqttSendResult.Taken);
+        handle.TrySend(ServerHarness.Topic, large, MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+
+        // Act
+        TestConnection second = harness.Accept();
+        second.Deliver(ConnectFor(cleanStart: false, maxPacketSize: 4_096));
+        byte[] written = second.TakeWritten();
+
+        // Assert
+        byte[] withIdentifier = ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, 1, [0x0B, 0x07], small);
+        byte[] withoutIdentifier = ServerPackets.Delivery(MqttQoS.AtLeastOnce, 2, large);
+        withIdentifier.Length.ShouldBe(4_096);
+        withoutIdentifier.Length.ShouldBe(4_096);
+        written.ShouldBe([.. s_connAckSessionPresent, .. withIdentifier, .. withoutIdentifier]);
+        handle.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Proves that a session whose interval has passed is not resumed though the sweep has not reached it yet: the
     /// CONNECT with Clean Start 0 gets Session Present 0, and the host is told the old session expired.
     /// </summary>

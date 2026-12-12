@@ -112,6 +112,10 @@ public sealed partial class MqttWireConnection
     /// <param name="properties">
     /// The properties the PUBLISH carries; referenced until it has been written, as the payload is.
     /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier the PUBLISH carries, from 1 to 268,435,455, which the caller has checked; 0 for
+    /// none.
+    /// </param>
     /// <returns>
     /// <see cref="MqttSendResult.Taken"/> when the message was written or waits; otherwise why it was not taken. A
     /// message that was not taken is held nowhere. A fault inside MqttWire while the message is decided on or encoded
@@ -120,17 +124,18 @@ public sealed partial class MqttWireConnection
     /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private MqttSendResult TakeDelivery(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
-        uint expiresAtSecond, MqttMessageProperties properties)
+        uint expiresAtSecond, MqttMessageProperties properties, uint subscriptionIdentifier)
     {
         // A connection with a session sends through the session's current link, or parks while its client is away;
         // one without pays this one null check.
         if (_session is { } session)
         {
             return TakeSessionDelivery(session,
-                new PendingDelivery(topic, payload, qos, retain, expiresAtSecond, properties));
+                new PendingDelivery(topic, payload, qos, retain, expiresAtSecond, properties, subscriptionIdentifier));
         }
 
-        return TakeLinkDelivery(new PendingDelivery(topic, payload, qos, retain, expiresAtSecond, properties));
+        return TakeLinkDelivery(
+            new PendingDelivery(topic, payload, qos, retain, expiresAtSecond, properties, subscriptionIdentifier));
     }
 
     /// <summary>
@@ -150,7 +155,7 @@ public sealed partial class MqttWireConnection
         MqttWireServerOptions options = _server.Options;
         bool tooLarge = IsTooLargeToSend(delivery.Topic.Utf8.Length, delivery.Payload.Length, delivery.QoS,
             options.MaxOutgoingBytes, _clientMaxPacketSize, hasMessageExpiry: delivery.ExpiresAtSecond != 0,
-            delivery.Properties.Length);
+            delivery.PropertyBytes);
         long now = delivery.QoS == MqttQoS.AtMostOnce ? 0 : _server.Time.GetTimestamp();
         MqttSendResult result;
         bool write;
@@ -446,7 +451,9 @@ public sealed partial class MqttWireConnection
     /// Whether the message has a lifetime, so that its PUBLISH carries the five bytes of a Message Expiry Interval.
     /// </param>
     /// <param name="propertiesLength">
-    /// The length of the other properties its PUBLISH carries (<see cref="MqttMessageProperties.Length"/>).
+    /// The length of the other properties its PUBLISH carries: the host's (<see cref="MqttMessageProperties.Length"/>)
+    /// and, for a message that has one, its Subscription Identifier (<see cref="PendingDelivery.PropertyBytes"/>).
+    /// They count against <paramref name="maxOutgoingBytes"/> with the topic and the payload.
     /// </param>
     /// <returns>
     /// <see langword="true"/> when the message can never be sent to this client; <see langword="false"/> when its
@@ -474,7 +481,8 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// Gets what a delivery is charged against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> for as long as
     /// the connection holds it: the UTF-8 bytes of its topic, the bytes of its payload and those of its properties,
-    /// all of which a waiting delivery keeps alive. A topic shared by several deliveries is charged for each of them. The one number is
+    /// all of which a waiting delivery keeps alive, and the two to five bytes of its Subscription Identifier when it
+    /// has one. A topic shared by several deliveries is charged for each of them. The one number is
     /// added when the delivery is taken, to be written now or to wait, and taken away when its write has ended
     /// (its last piece, for a large payload); a delivery dropped by the end of the connection goes with the count,
     /// which the Closing step clears. Called only for a delivery that is not too large to send

@@ -650,7 +650,8 @@ public sealed partial class MqttTopicRouter
     {
         MqttQoS granted = (MqttQoS)(options & SubscribeCodec.QosMask);
         bool asPublished = retain && (options & SubscribeCodec.RetainAsPublishedFlag) != 0;
-        return connection.SendRouted(topic, payload, qos < granted ? qos : granted, asPublished, lifetime, properties);
+        return connection.SendRouted(topic, payload, qos < granted ? qos : granted, asPublished, lifetime, properties,
+            subscriptionIdentifier: 0);
     }
 
     /// <summary>

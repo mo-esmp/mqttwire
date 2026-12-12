@@ -310,7 +310,7 @@ public sealed partial class MqttWireConnection
     /// </returns>
     private bool IsTooLargeForLink(in PendingDelivery delivery) => IsTooLargeToSend(delivery.Topic.Utf8.Length,
         delivery.Payload.Length, delivery.QoS, _server.Options.MaxOutgoingBytes, _clientMaxPacketSize,
-        hasMessageExpiry: delivery.ExpiresAtSecond != 0, delivery.Properties.Length);
+        hasMessageExpiry: delivery.ExpiresAtSecond != 0, delivery.PropertyBytes);
 
     /// <summary>
     /// Waits, in the connect phase of a resumption, until the session's previous link has parked the session, and
@@ -507,7 +507,7 @@ public sealed partial class MqttWireConnection
         MqttWireServerOptions options = handle._server.Options;
         if (IsTooLargeToSend(delivery.Topic.Utf8.Length, delivery.Payload.Length, delivery.QoS,
                 options.MaxOutgoingBytes, session.ClientMaxPacketSize, hasMessageExpiry: delivery.ExpiresAtSecond != 0,
-                delivery.Properties.Length))
+                delivery.PropertyBytes))
         {
             bound = CloseCause.MessageTooLargeToSend;
             return MqttSendResult.TooLarge;

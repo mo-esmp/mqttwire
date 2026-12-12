@@ -1,4 +1,5 @@
 ﻿using System.Runtime.InteropServices;
+using MqttWire.Codec;
 
 namespace MqttWire.Server.Internal;
 
@@ -110,10 +111,27 @@ internal readonly record struct PendingDelivery
     public MqttMessageProperties Properties { get; }
 
     /// <summary>
-    /// Gets what the message is charged against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> for as long as
-    /// it is held: the UTF-8 bytes of its topic, the bytes of its payload and those of its properties, all of which a
-    /// held message keeps alive. Never more than the limit for a message that was taken, so it fits an
-    /// <see cref="int"/>.
+    /// Gets the bytes the PUBLISH carries for the message's properties and its Subscription Identifier: the
+    /// properties as they were encoded and, for a message that has an identifier, the two to five bytes of that
+    /// property. The lifetime's five bytes are not in it. It is what the message's size and its charge both count,
+    /// so that the two always agree; it never changes while the message is kept.
     /// </summary>
-    public int Charge => Topic.Utf8.Length + Payload.Length + Properties.Length;
+    public int PropertyBytes
+    {
+        get
+        {
+            uint identifier = SubscriptionIdentifier;
+            return identifier == 0
+                ? Properties.Length
+                : Properties.Length + PropertyWriter.VariableByteIntegerSize((int)identifier);
+        }
+    }
+
+    /// <summary>
+    /// Gets what the message is charged against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> for as long as
+    /// it is held: the UTF-8 bytes of its topic, the bytes of its payload and those of its properties and its
+    /// Subscription Identifier (<see cref="PropertyBytes"/>). Never more than the limit for a message that was
+    /// taken, so it fits an <see cref="int"/>.
+    /// </summary>
+    public int Charge => Topic.Utf8.Length + Payload.Length + PropertyBytes;
 }
