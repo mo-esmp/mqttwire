@@ -371,6 +371,109 @@ public sealed class ReconnectSessionTests
     }
 
     /// <summary>
+    /// Proves that a subscribe of the application's whose SUBACK the connection's end kept back counts among what
+    /// the server may keep, since the server may have made the subscription: the caller was told
+    /// <c>ConnectionLost</c> and the filter is not remembered, so the resumed connection unsubscribes it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AfterASubscribeLostItsAnswer_Unsubscribes()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        int writes = first.WriteCount;
+        ValueTask<MqttRequestResult> subscribe = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce);
+        await first.WhenWrittenAsync(writes + 1);
+        first.EndFromPeer();
+        MqttRequestResult lost = await subscribe.AsTask().Within("The subscribe");
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await second.WhenWrittenAsync(2);
+
+        // Assert
+        lost.Status.ShouldBe(MqttRequestStatus.ConnectionLost);
+        List<byte[]> packets = ReconnectHarness.Packets(second.TakeWritten());
+        packets.Count.ShouldBe(2);
+        packets[1].ShouldBe(ReconnectHarness.Unsubscribe(1, "a/+"));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a subscribe whose wait for the SUBACK was cancelled counts among what the server may keep too:
+    /// the SUBSCRIBE was sent and the filter is not remembered, so the resumed connection unsubscribes it, as a
+    /// connection without a session would have lost it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AfterASubscribeWasCancelled_Unsubscribes()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        int writes = first.WriteCount;
+        using CancellationTokenSource cancel = new();
+        ValueTask<MqttRequestResult> subscribe = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, cancel.Token);
+        await first.WhenWrittenAsync(writes + 1);
+        await cancel.CancelAsync();
+        Exception? thrown = await Record.ExceptionAsync(() => subscribe.AsTask().Within("The subscribe"));
+        first.EndFromPeer();
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await second.WhenWrittenAsync(2);
+
+        // Assert
+        thrown.ShouldBeAssignableTo<OperationCanceledException>();
+        List<byte[]> packets = ReconnectHarness.Packets(second.TakeWritten());
+        packets.Count.ShouldBe(2);
+        packets[1].ShouldBe(ReconnectHarness.Unsubscribe(1, "a/+"));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a subscribe the server answered no longer counts among what the server may keep without being
+    /// remembered: after a refusal the resumed connection unsubscribes nothing.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AfterASubscribeWasRefused_UnsubscribesNothing()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        int writes = first.WriteCount;
+        ValueTask<MqttRequestResult> subscribe = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce);
+        await first.WhenWrittenAsync(writes + 1);
+        first.Deliver(ReconnectHarness.SubAck(1, 0x87));
+        MqttRequestResult refused = await subscribe.AsTask().Within("The subscribe");
+        first.EndFromPeer();
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await harness.Log.WhenAsync("connected again");
+
+        // Assert
+        refused.IsSuccess.ShouldBeFalse();
+        refused.Status.ShouldBe(MqttRequestStatus.Completed);
+        ReconnectHarness.Packets(second.TakeWritten()).Count.ShouldBe(1);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
     /// Proves that what the server may keep with a session is every remembered filter and every filter whose
     /// unsubscribe had no answer, each once and in one list sized for them all, so that nothing grows or is copied
     /// twice under the client's lock.
@@ -389,7 +492,7 @@ public sealed class ReconnectSessionTests
 
         // Act
         List<string> filters = MqttWireReconnectingClient.SessionSnapshot(subscriptions, unsubscribed);
-        List<string> remembered = MqttWireReconnectingClient.SessionSnapshot(subscriptions, unsubscribed: null);
+        List<string> remembered = MqttWireReconnectingClient.SessionSnapshot(subscriptions, unanswered: null);
 
         // Assert
         filters.ShouldBe(["a/+", "b/+", "c/+", "d/+"]);

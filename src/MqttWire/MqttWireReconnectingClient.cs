@@ -130,16 +130,17 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     private bool _sessionHoldsSubscriptions;
 
     /// <summary>
-    /// For each filter unsubscribed on the current connection with a session, how many of its UNSUBSCRIBEs have had
-    /// no UNSUBACK: the server may still keep such a filter with the session should the connection end first. The
-    /// unsubscribes a resumed connection makes itself, of what the application dropped while away, count too.
+    /// For each filter with a SUBSCRIBE or an UNSUBSCRIBE of the application's on the current connection with a
+    /// session, how many of them the server has not answered: should the connection end first, the server may keep
+    /// such a filter with the session, a subscription it made without its SUBACK arriving or one it did not end.
+    /// The unsubscribes a resumed connection makes itself, of what the application dropped while away, count too.
     /// <see langword="null"/> until the first. Under <see cref="_gate"/>.
     /// </summary>
-    private Dictionary<string, int>? _unsubscribesInFlight;
+    private Dictionary<string, int>? _unanswered;
 
     /// <summary>
-    /// How many connections with a session have ended, under <see cref="_gate"/>: an unsubscribe is counted for the
-    /// connection it was made on, and its answer counts nothing down once that connection has ended.
+    /// How many connections with a session have ended, under <see cref="_gate"/>: a subscribe or an unsubscribe is
+    /// counted for the connection it was made on, and its answer counts nothing down once that connection has ended.
     /// </summary>
     private int _sessionConnectionsEnded;
 
@@ -359,7 +360,11 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// there is no queue. Only a granted subscription (<see cref="MqttRequestResult.IsSuccess"/>) is remembered; a
     /// refused one leaves what was remembered as it was. A grant is not remembered when
     /// <see cref="UnsubscribeAsync"/> was called for the same filter after this call began: the server processes the
-    /// UNSUBSCRIBE after this SUBSCRIBE, so the filter ends unsubscribed.
+    /// UNSUBSCRIBE after this SUBSCRIBE, so the filter ends unsubscribed. With a session
+    /// (<see cref="MqttWireReconnectOptions.SessionExpiryInterval"/>), a subscribe that ends with
+    /// <see cref="MqttRequestStatus.ConnectionLost"/>, or whose wait is cancelled, may have reached the server, which
+    /// then keeps the filter with the session: since it is not remembered, the next connection that resumes the
+    /// session unsubscribes it, unless another subscribe to it was granted meanwhile.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="topicFilter"/> is <see langword="null"/>.
@@ -393,7 +398,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             return NotConnected();
         }
 
-        int unsubscribes = BeginSubscribe(topicFilter);
+        int unsubscribes = BeginSubscribe(topicFilter, out int? counted);
         ValueTask<MqttRequestResult> request;
         try
         {
@@ -401,11 +406,12 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         }
         catch
         {
-            EndSubscribe(topicFilter, qos, unsubscribes, granted: false);
+            // Thrown at the call: nothing was sent.
+            EndSubscribe(topicFilter, qos, unsubscribes, granted: false, counted);
             throw;
         }
 
-        return RememberWhenGrantedAsync(request, topicFilter, qos, unsubscribes);
+        return RememberWhenGrantedAsync(request, topicFilter, qos, unsubscribes, counted);
     }
 
     /// <summary>
@@ -459,7 +465,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             if (client is not null && _session is not null)
             {
                 // Until the UNSUBACK comes, the server may still keep the filter with the session.
-                counted = CountUnsubscribeLocked(topicFilter);
+                counted = CountUnansweredLocked(topicFilter);
             }
         }
 
@@ -474,21 +480,51 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// Counts an UNSUBSCRIBE about to be sent on the current connection with a session among those not answered
-    /// (<see cref="_unsubscribesInFlight"/>); the caller holds <see cref="_gate"/>.
+    /// Counts a SUBSCRIBE or an UNSUBSCRIBE about to be sent on the current connection with a session among those
+    /// not answered (<see cref="_unanswered"/>); the caller holds <see cref="_gate"/>.
     /// </summary>
     /// <param name="topicFilter">
     /// The topic filter.
     /// </param>
     /// <returns>
     /// The connection it is counted for, as <see cref="_sessionConnectionsEnded"/> names it, for
-    /// <see cref="TrackUnsubscribeAsync"/>.
+    /// <see cref="CountDownUnansweredLocked"/>.
     /// </returns>
-    private int CountUnsubscribeLocked(string topicFilter)
+    private int CountUnansweredLocked(string topicFilter)
     {
-        Dictionary<string, int> inFlight = _unsubscribesInFlight ??= new Dictionary<string, int>(StringComparer.Ordinal);
-        inFlight[topicFilter] = inFlight.GetValueOrDefault(topicFilter) + 1;
+        Dictionary<string, int> unanswered = _unanswered ??= new Dictionary<string, int>(StringComparer.Ordinal);
+        unanswered[topicFilter] = unanswered.GetValueOrDefault(topicFilter) + 1;
         return _sessionConnectionsEnded;
+    }
+
+    /// <summary>
+    /// Counts down a SUBSCRIBE or an UNSUBSCRIBE that the server answered, or that was not sent, among those not
+    /// answered (<see cref="_unanswered"/>); the caller holds <see cref="_gate"/>. Once its connection has ended
+    /// nothing changes: the end took what was counted for it, and what is counted now is another connection's.
+    /// </summary>
+    /// <param name="topicFilter">
+    /// The topic filter.
+    /// </param>
+    /// <param name="connection">
+    /// The connection it was counted for, from <see cref="CountUnansweredLocked"/>.
+    /// </param>
+    private void CountDownUnansweredLocked(string topicFilter, int connection)
+    {
+        if (_sessionConnectionsEnded != connection
+            || _unanswered is not { } unanswered
+            || !unanswered.TryGetValue(topicFilter, out int count))
+        {
+            return;
+        }
+
+        if (count > 1)
+        {
+            unanswered[topicFilter] = count - 1;
+        }
+        else
+        {
+            _ = unanswered.Remove(topicFilter);
+        }
     }
 
     /// <summary>
@@ -503,7 +539,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// The topic filter.
     /// </param>
     /// <param name="connection">
-    /// The connection it was counted for, from <see cref="CountUnsubscribeLocked"/>.
+    /// The connection it was counted for, from <see cref="CountUnansweredLocked"/>.
     /// </param>
     /// <returns>
     /// The unsubscribe's outcome, unchanged.
@@ -522,20 +558,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
 
         lock (_gate)
         {
-            // The end of its connection took what was counted for it, and what is counted now is another's.
-            if (_sessionConnectionsEnded == connection
-                && _unsubscribesInFlight is { } inFlight
-                && inFlight.TryGetValue(topicFilter, out int count))
-            {
-                if (count > 1)
-                {
-                    inFlight[topicFilter] = count - 1;
-                }
-                else
-                {
-                    _ = inFlight.Remove(topicFilter);
-                }
-            }
+            CountDownUnansweredLocked(topicFilter, connection);
         }
 
         return result;
@@ -943,7 +966,10 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         => new(new MqttRequestResult(MqttRequestStatus.NotConnected, MqttReasonCode.UnspecifiedError));
 
     /// <summary>
-    /// Waits for a subscribe and remembers the filter when the server granted it.
+    /// Waits for a subscribe and remembers the filter when the server granted it. With a session, a subscribe whose
+    /// connection ended before its SUBACK (<see cref="MqttRequestStatus.ConnectionLost"/>), or whose wait was
+    /// cancelled, stays counted among those not answered: the server may have made the subscription, so the session
+    /// may keep a filter that is not remembered, and the resumed connection unsubscribes it.
     /// </summary>
     /// <param name="request">
     /// The subscribe on the current connection.
@@ -957,6 +983,10 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <param name="unsubscribes">
     /// The filter's unsubscribe count when the subscribe began, from <see cref="BeginSubscribe"/>.
     /// </param>
+    /// <param name="counted">
+    /// The connection the SUBSCRIBE is counted for as not answered, from <see cref="BeginSubscribe"/>; or
+    /// <see langword="null"/> without a session.
+    /// </param>
     /// <returns>
     /// The subscribe's outcome; it throws what the subscribe throws, and then nothing is remembered. A grant is
     /// not remembered when the filter was unsubscribed since the subscribe began.
@@ -965,32 +995,44 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         ValueTask<MqttRequestResult> request,
         string topicFilter,
         MqttQoS qos,
-        int unsubscribes)
+        int unsubscribes,
+        int? counted)
     {
         bool granted = false;
+
+        // Until the outcome says otherwise: a cancelled wait leaves the SUBSCRIBE with the server.
+        bool mayBeKept = true;
         try
         {
             MqttRequestResult result = await request.ConfigureAwait(false);
             granted = result.IsSuccess;
+
+            // Any other outcome is the server's answer, or says that nothing was sent.
+            mayBeKept = result.Status == MqttRequestStatus.ConnectionLost;
             return result;
         }
         finally
         {
-            EndSubscribe(topicFilter, qos, unsubscribes, granted);
+            EndSubscribe(topicFilter, qos, unsubscribes, granted, mayBeKept ? null : counted);
         }
     }
 
     /// <summary>
     /// Counts a subscribe to a filter as in flight, so that an unsubscribe of the filter before its SUBACK keeps it
-    /// from being remembered.
+    /// from being remembered; with a session, also as not answered, since the server may keep the filter with the
+    /// session should the connection end before the SUBACK.
     /// </summary>
     /// <param name="topicFilter">
     /// The topic filter.
     /// </param>
+    /// <param name="counted">
+    /// The connection the SUBSCRIBE is counted for as not answered, for <see cref="EndSubscribe"/>; or
+    /// <see langword="null"/> without a session.
+    /// </param>
     /// <returns>
     /// The filter's unsubscribe count now, for <see cref="EndSubscribe"/> to compare.
     /// </returns>
-    private int BeginSubscribe(string topicFilter)
+    private int BeginSubscribe(string topicFilter, out int? counted)
     {
         lock (_gate)
         {
@@ -1000,6 +1042,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
                 _subscribesInFlight.Add(topicFilter, inFlight);
             }
 
+            counted = _session is not null ? CountUnansweredLocked(topicFilter) : null;
             inFlight.Count++;
             return inFlight.Unsubscribes;
         }
@@ -1007,7 +1050,8 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
 
     /// <summary>
     /// Ends a subscribe counted by <see cref="BeginSubscribe"/>: remembers the filter when the server granted it
-    /// and it was not unsubscribed since, and drops the filter's entry when no other subscribe to it is in flight.
+    /// and it was not unsubscribed since, drops the filter's entry when no other subscribe to it is in flight, and
+    /// counts the SUBSCRIBE down among those not answered when it was answered or not sent.
     /// </summary>
     /// <param name="topicFilter">
     /// The topic filter.
@@ -1021,10 +1065,19 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <param name="granted">
     /// Whether the server granted the subscription.
     /// </param>
-    private void EndSubscribe(string topicFilter, MqttQoS qos, int unsubscribes, bool granted)
+    /// <param name="answered">
+    /// The connection the SUBSCRIBE was counted for as not answered, when the server answered it or it was not
+    /// sent; <see langword="null"/> to leave it counted, or without a session.
+    /// </param>
+    private void EndSubscribe(string topicFilter, MqttQoS qos, int unsubscribes, bool granted, int? answered)
     {
         lock (_gate)
         {
+            if (answered is int connection)
+            {
+                CountDownUnansweredLocked(topicFilter, connection);
+            }
+
             SubscribesInFlight inFlight = _subscribesInFlight[topicFilter];
             if (granted && inFlight.Unsubscribes == unsubscribes)
             {
@@ -1341,8 +1394,8 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             _current = null;
             if (_session is not null)
             {
-                _sessionFilters = SessionSnapshot(_subscriptions, _unsubscribesInFlight);
-                _unsubscribesInFlight?.Clear();
+                _sessionFilters = SessionSnapshot(_subscriptions, _unanswered);
+                _unanswered?.Clear();
                 _sessionConnectionsEnded++;
                 _sessionHoldsSubscriptions = true;
             }
@@ -1369,31 +1422,31 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// </returns>
     /// <summary>
     /// Notes the filters the server may keep with the session when a connection ends: every remembered filter, in
-    /// the order of the subscriptions, then those whose unsubscribe the server did not answer and that are not
-    /// remembered again. The caller holds <see cref="_gate"/>, so the list is made in one piece, sized for both.
+    /// the order of the subscriptions, then those with a subscribe or an unsubscribe the server did not answer
+    /// that are not remembered. The caller holds <see cref="_gate"/>, so the list is made in one piece, sized for both.
     /// </summary>
     /// <param name="subscriptions">
     /// The remembered subscriptions.
     /// </param>
-    /// <param name="unsubscribed">
-    /// The filters whose unsubscribe had no answer, each with the number of its unsubscribes; or
+    /// <param name="unanswered">
+    /// The filters with a subscribe or an unsubscribe that had no answer, each with their number; or
     /// <see langword="null"/>. It is left as it is.
     /// </param>
     /// <returns>
     /// The filters, each once.
     /// </returns>
     internal static List<string> SessionSnapshot(OrderedDictionary<string, MqttQoS> subscriptions,
-        Dictionary<string, int>? unsubscribed)
+        Dictionary<string, int>? unanswered)
     {
-        List<string> filters = new(subscriptions.Count + (unsubscribed?.Count ?? 0));
+        List<string> filters = new(subscriptions.Count + (unanswered?.Count ?? 0));
         filters.AddRange(subscriptions.Keys);
-        if (unsubscribed is null)
+        if (unanswered is null)
         {
             return filters;
         }
 
         // Both tables hold each filter once, so one that is not remembered is not in the list yet.
-        foreach (string filter in unsubscribed.Keys)
+        foreach (string filter in unanswered.Keys)
         {
             if (subscriptions.ContainsKey(filter))
             {
@@ -1645,7 +1698,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
                     // Until their UNSUBACKs come, the server may still keep these with the session.
                     foreach (string filter in forgotten)
                     {
-                        counted = CountUnsubscribeLocked(filter);
+                        counted = CountUnansweredLocked(filter);
                     }
                 }
             }

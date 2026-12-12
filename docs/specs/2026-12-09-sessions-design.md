@@ -353,7 +353,11 @@ and is counted, or finds its filter noted. With Session Present 0 it subscribes 
 (Session Present 0) whose re-subscribe the connection's end cut short does not hold every filter:
 when it is resumed, it is subscribed again, and what that re-subscribe was granted counts among
 what the server may keep; so does the filter whose SUBSCRIBE was sent and had no SUBACK when the
-connection ended, since the server may have made the subscription. `OnConnected` tells which through `MqttConnectedInfo.Ack.SessionPresent`.
+connection ended, since the server may have made the subscription. The same holds for a
+SUBSCRIBE of the application's: one whose connection ended before its SUBACK (`ConnectionLost`),
+or whose wait was cancelled, is counted like an unanswered UNSUBSCRIBE, and its filter, which is
+not remembered, is unsubscribed on the resumed connection. A resumed session thus holds what a
+new one would: the remembered filters, and no other. `OnConnected` tells which through `MqttConnectedInfo.Ack.SessionPresent`.
 
 ## 6. Bounds and costs on the client
 
