@@ -326,7 +326,13 @@ server kept its session.
 A client with no session keeps nothing and copies nothing, as today.
 
 Only the client that holds the session changes it: what a client keeps, releases or forgets after
-it has released the session, to a successor that may already have taken it, is ignored.
+it has released the session, to a successor that may already have taken it, is ignored. A
+`TryPublish` whose connection's end begins while the call runs, after the session kept its copy
+and before the send path took the packet, therefore ends in one of two ways, decided under the
+session's lock: while its client holds the session the copy is forgotten and the call reports
+`NotConnected`; once the client has released the session the copy is the session's, the next
+connection sends it, and the call reports the message taken. A publish reported as not sent is
+never sent later.
 
 ### 5.3 The reconnecting client
 
@@ -337,7 +343,9 @@ with Session Present 1 it does not subscribe again: the server kept the subscrip
 the application unsubscribed while the client was away is unsubscribed on the resumed connection
 before `OnConnected`, as one unsubscribed during a re-subscribe is today; so is one whose
 UNSUBSCRIBE was sent but had no UNSUBACK when the connection ended, since the server may still
-keep it. With Session Present 0 it subscribes again as today. A session the server started anew
+keep it. Every UNSUBSCRIBE of a connection is counted for that, each on its own: those the
+application makes, two of one filter included, and those the resumed connection makes itself.
+With Session Present 0 it subscribes again as today. A session the server started anew
 (Session Present 0) whose re-subscribe the connection's end cut short does not hold every filter:
 when it is resumed, it is subscribed again, and what that re-subscribe was granted counts among
 what the server may keep. `OnConnected` tells which through `MqttConnectedInfo.Ack.SessionPresent`.

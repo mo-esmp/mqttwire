@@ -185,8 +185,10 @@ public sealed partial class MqttWireClient
     /// <returns>
     /// <see langword="true"/> when the send path took the message, to write it now or in its turn; it does not say
     /// that the message was written, or that the server has it: a connection that ends drops what still waits to
-    /// be written. <see langword="false"/> when nothing was sent, and no packet identifier is used;
-    /// <paramref name="failure"/> says why.
+    /// be written. With a session (<see cref="MqttWireClientOptions.Session"/>), also when the connection ended
+    /// while the call ran and the session has the QoS 1 or 2 message, which its next connection sends.
+    /// <see langword="false"/> when nothing was sent, and no packet identifier is used; <paramref name="failure"/>
+    /// says why. A session does not send such a message later either.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="topic"/> is <see langword="null"/>.
@@ -686,10 +688,9 @@ public sealed partial class MqttWireClient
         Debug.Assert(length == size, "The publish was measured differently from how it was written.");
 
         // A session keeps a copy before the send path has it, so that the acknowledgement always finds it.
-        if (added is not null)
-        {
-            Session?.Keep(this, packetIdentifier, packet.AsSpan(0, length));
-        }
+        bool kept = added is not null
+            && Session is { } session
+            && session.Keep(this, packetIdentifier, packet.AsSpan(0, length));
 
         // The send path writes it now or queues it, in call order, and returns the buffer once the write has ended.
         // A failed write ends the connection, which completes the record with ConnectionLost.
@@ -701,13 +702,11 @@ public sealed partial class MqttWireClient
         }
 
         // The end began after the check above, so the send path refused the packet and gave its buffer back. Nobody
-        // will be told how this publish ends, so it must not pass for taken.
-        if (added is not null)
-        {
-            ForgetRefusedPublish(added, packetIdentifier);
-        }
-
-        return MqttRequestStatus.NotConnected;
+        // will be told how this publish ends, so it must not pass for taken; unless the session has it by now, and
+        // its next connection sends it.
+        return added is null || ForgetRefusedPublish(added, packetIdentifier, kept)
+            ? MqttRequestStatus.NotConnected
+            : MqttRequestStatus.Completed;
     }
 
     /// <summary>
@@ -836,9 +835,10 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Removes the record of a publish that the send path refused, so that a <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/> that reports
-    /// nothing sent holds no packet identifier and no place in the Receive Maximum. Its packet was never written, so
-    /// no acknowledgement is due.
+    /// Removes the record of a publish that the send path refused, and the copy a session kept of it, so that a
+    /// <see cref="TryPublish(string, ReadOnlySpan{byte}, MqttQoS, out MqttRequestStatus)"/> that reports nothing sent
+    /// holds no packet identifier and no place in the Receive Maximum, and is not sent by the session's next
+    /// connection either. Its packet was never written, so no acknowledgement is due.
     /// </summary>
     /// <param name="record">
     /// The record added for the publish. It may have left the table since: the end of the connection drains it.
@@ -846,7 +846,15 @@ public sealed partial class MqttWireClient
     /// <param name="packetIdentifier">
     /// The identifier the record was added under, read while it was certainly this publish's.
     /// </param>
-    private void ForgetRefusedPublish(OutgoingRecord record, ushort packetIdentifier)
+    /// <param name="kept">
+    /// Whether the session kept a copy of the publish.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when nothing is left of the publish; <see langword="false"/> when the connection has
+    /// ended and given the session up with the copy in it, which this client may not change any more: the publish
+    /// is the session's, and its next connection sends it.
+    /// </returns>
+    private bool ForgetRefusedPublish(OutgoingRecord record, ushort packetIdentifier, bool kept)
     {
         lock (_gate)
         {
@@ -857,8 +865,13 @@ public sealed partial class MqttWireClient
                 && ReferenceEquals(current, record))
             {
                 records.Remove(current);
-                Session?.Forget(this, packetIdentifier);
             }
+
+            // Also when the end of the connection has drained the record: the copy stays this publish's while this
+            // client holds the session, since a client serves one connection and adds no record after its end. The
+            // session decides under its own lock, so the copy is either forgotten here or its successor's.
+            // Not null: a copy is kept only by a session.
+            return !kept || Session!.Forget(this, packetIdentifier);
         }
     }
 
@@ -924,7 +937,7 @@ public sealed partial class MqttWireClient
             // Read before Remove recycles the record.
             completion = record.Completion;
             records.Remove(record);
-            Session?.Forget(this, ack.PacketIdentifier);
+            _ = Session?.Forget(this, ack.PacketIdentifier);
             resendsWait = _resends is not null;
         }
 

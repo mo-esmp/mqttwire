@@ -219,7 +219,11 @@ public sealed class MqttClientSession
     /// <param name="packet">
     /// The whole encoded packet.
     /// </param>
-    internal void Keep(MqttWireClient holder, ushort packetIdentifier, ReadOnlySpan<byte> packet)
+    /// <returns>
+    /// <see langword="true"/> when the copy is kept; <see langword="false"/> when the client no longer holds the
+    /// session, and nothing changed.
+    /// </returns>
+    internal bool Keep(MqttWireClient holder, ushort packetIdentifier, ReadOnlySpan<byte> packet)
     {
         byte[] copy = ArrayPool<byte>.Shared.Rent(packet.Length);
         packet.CopyTo(copy);
@@ -228,11 +232,12 @@ public sealed class MqttClientSession
             if (ReferenceEquals(_holder, holder))
             {
                 _publishes.Add(new KeptPublish(packetIdentifier, copy, packet.Length));
-                return;
+                return true;
             }
         }
 
         ArrayPool<byte>.Shared.Return(copy);
+        return false;
     }
 
     /// <summary>
@@ -268,19 +273,26 @@ public sealed class MqttClientSession
     /// <param name="packetIdentifier">
     /// The publish's packet identifier.
     /// </param>
-    internal void Forget(MqttWireClient holder, ushort packetIdentifier)
+    /// <returns>
+    /// <see langword="true"/> when the client holds the session, so that the publish is not kept now, whether it
+    /// was before or not; <see langword="false"/> when the client no longer holds it and nothing changed: what the
+    /// client kept is its successor's to send again.
+    /// </returns>
+    internal bool Forget(MqttWireClient holder, ushort packetIdentifier)
     {
         lock (_gate)
         {
             if (!ReferenceEquals(_holder, holder))
             {
-                return;
+                return false;
             }
 
             if (!RemovePublishLocked(packetIdentifier))
             {
                 _ = _released.Remove(packetIdentifier);
             }
+
+            return true;
         }
     }
 

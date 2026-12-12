@@ -500,7 +500,7 @@ if (message.CorrelationData.SequenceEqual(requestId))
   it. `PublishAsync` has copied the payload before it returns.
 - `TryPublish` is for a caller that does not care about the acknowledgement. It returns `true`
   when the message was taken, and `false` with the reason (one of the statuses above that mean
-  "not sent") when it was not; the payload is copied before it returns, and the messages of both
+  "not sent") when it was not, in which case a session does not send it later either; the payload is copied before it returns, and the messages of both
   methods go out in the order of the calls. A QoS 1 or 2 message is acknowledged as usual, but
   nobody is told how the exchange ended, so a server's refusal is not reported. In the steady
   state it allocates nothing at any QoS: what a connection allocates once, such as the record of

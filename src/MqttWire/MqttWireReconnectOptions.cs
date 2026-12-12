@@ -1,4 +1,4 @@
-﻿namespace MqttWire;
+namespace MqttWire;
 
 /// <summary>
 /// The options of an <see cref="MqttWireReconnectingClient"/>. They are checked when the client is created.

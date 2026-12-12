@@ -350,6 +350,9 @@ public sealed class ClientSessionTests
         refused.Status.ShouldBe(MqttRequestStatus.SendQueueFull);
         second.Client.PendingPublishBytes.ShouldBe(0);
         session.KeptCount.ShouldBe(32);
+
+        // Also while the rest went out: each copy is made once the buffer of the write that ended is back.
+        pool.PeakBytesOutstanding.ShouldBeLessThanOrEqualTo(ClientLimits.MaxPendingPublishBytes + 16_384);
         await LoseConnectionAsync(second);
         pool.Outstanding.ShouldBe(0);
     }
@@ -401,14 +404,79 @@ public sealed class ClientSessionTests
         session.TryAcquire(finished).ShouldBeTrue();
         session.Release(finished);
         session.TryAcquire(successor).ShouldBeTrue();
-        session.Keep(successor, 1, s_publishQoS1Dup);
+        session.Keep(successor, 1, s_publishQoS1Dup).ShouldBeTrue();
 
         // Act
-        session.Keep(finished, 2, s_publishQoS1Dup);
-        session.Forget(finished, 1);
+        bool kept = session.Keep(finished, 2, s_publishQoS1Dup);
+        bool forgotten = session.Forget(finished, 1);
 
         // Assert
+        kept.ShouldBeFalse();
+        forgotten.ShouldBeFalse();
         session.KeptCount.ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that a <c>TryPublish</c> the send path refused, because the connection's end began while the call ran,
+    /// is either forgotten by the session and reported as not sent, while its client still holds the session, or,
+    /// once the connection has ended and given the session up with the publish in it, reported as taken: the
+    /// session never sends a publish its caller was told was not sent.
+    /// </summary>
+    /// <param name="endsFirst">
+    /// Whether the connection ends, and gives the session up, before the refused publish is cleaned up.
+    /// </param>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TryPublish_RefusedAsTheEndBegins_IsTakenOnlyWhenTheSessionKeepsIt(bool endsFirst)
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        CountingPool pool = new();
+        using ManualResetEventSlim closed = new();
+        ClientHarness harness = ClientHarness.Create(pool: pool, onClosed: _ => closed.Set(), session: session);
+        await harness.ConnectAsync(ClientPackets.ConnAckAccepted);
+        MqttWireClient client = harness.Client;
+        int testThread = Environment.CurrentManagedThreadId;
+        ValueTask dispose = default;
+        int armed = 0;
+        bool endedInTime = true;
+
+        // The publish rents its buffer after its check against the connection: a dispose that begins then makes the
+        // send path refuse it, after the session has kept its copy.
+        pool.Renting = _ =>
+        {
+            pool.Renting = null;
+            dispose = client.DisposeAsync();
+            Volatile.Write(ref armed, 1);
+        };
+
+        // The refused publish's give-back, on this thread, comes before its clean-up: the connection ends here.
+        pool.Returning = _ =>
+        {
+            if (endsFirst
+                && Environment.CurrentManagedThreadId == testThread
+                && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                harness.Link.EndFromPeer();
+                endedInTime = closed.Wait(TimeSpan.FromSeconds(30));
+            }
+        };
+
+        // Act
+        bool taken = client.TryPublish("a/b", s_hi, MqttQoS.AtLeastOnce, out MqttRequestStatus failure);
+        harness.Link.EndFromPeer();
+        await dispose.AsTask().Within("The dispose");
+
+        // Assert
+        endedInTime.ShouldBeTrue();
+        taken.ShouldBe(endsFirst);
+        failure.ShouldBe(endsFirst ? MqttRequestStatus.Completed : MqttRequestStatus.NotConnected);
+        session.KeptCount.ShouldBe(endsFirst ? 1 : 0);
+        pool.Outstanding.ShouldBe(0);
     }
 
     /// <summary>

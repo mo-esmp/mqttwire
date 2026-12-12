@@ -182,6 +182,122 @@ public sealed class ReconnectSessionTests
     }
 
     /// <summary>
+    /// Proves that the unsubscribe a resumed connection makes itself, of a filter the application dropped while the
+    /// client was away, is made again on the next resumed connection when the first ended before its UNSUBACK.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AfterItsOwnUnsubscribeWasUnanswered_UnsubscribesAgain()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1);
+        first.EndFromPeer();
+        await harness.Log.WhenAsync("disconnected");
+        _ = await harness.Client.UnsubscribeAsync("a/+");
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await second.WhenWrittenAsync(2);
+        second.EndFromPeer();
+        await harness.AdvanceAsync(s_initial * 2);
+        MemoryLink third = await harness.LinkAsync(3);
+
+        // Act
+        third.Deliver(ClientPackets.ConnAckSessionPresent);
+        await third.WhenWrittenAsync(2);
+
+        // Assert
+        List<byte[]> packets = ReconnectHarness.Packets(third.TakeWritten());
+        packets.Count.ShouldBe(2);
+        packets[1].ShouldBe(ReconnectHarness.Unsubscribe(1, "a/+"));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that each unsubscribe of a filter is counted on its own: the UNSUBACK of an earlier one does not hide
+    /// a later one, made after the filter was subscribed again, that the connection's end left unanswered.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AfterTheSecondOfTwoUnsubscribesWasUnanswered_UnsubscribesAgain()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1);
+        int writes = first.WriteCount;
+        ValueTask<MqttRequestResult> earlier = harness.Client.UnsubscribeAsync("a/+");
+        await first.WhenWrittenAsync(writes + 1);
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 3);
+        ValueTask<MqttRequestResult> later = harness.Client.UnsubscribeAsync("a/+");
+        await first.WhenWrittenAsync(writes + 3);
+        first.Deliver(ReconnectHarness.UnsubAck(2));
+        MqttRequestResult answered = await earlier.AsTask().Within("The answered unsubscribe");
+        first.EndFromPeer();
+        MqttRequestResult unanswered = await later.AsTask().Within("The unanswered unsubscribe");
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await harness.Log.WhenAsync("connected again");
+
+        // Assert
+        answered.Status.ShouldBe(MqttRequestStatus.Completed);
+        unanswered.Status.ShouldBe(MqttRequestStatus.ConnectionLost);
+        List<byte[]> packets = ReconnectHarness.Packets(second.TakeWritten());
+        packets.Count.ShouldBe(2);
+        packets[1].ShouldBe(ReconnectHarness.Unsubscribe(1, "a/+"));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that an unsubscribe reaches its connection outside the reconnecting client's lock, with a session and
+    /// without one: the connection may write the UNSUBSCRIBE on the caller's thread, and that write sees the lock
+    /// free.
+    /// </summary>
+    /// <param name="withSession">
+    /// Whether the client has a session.
+    /// </param>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnsubscribeAsync_Connected_CallsTheConnectionOutsideTheLock(bool withSession)
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: withSession ? s_interval : default);
+        MemoryLink link = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(link, "a/+", MqttQoS.AtLeastOnce, 1);
+        int writes = 0;
+        bool heldDuringTheWrite = false;
+        link.Writing = _ =>
+        {
+            writes++;
+            heldDuringTheWrite |= harness.Client.HoldsGate;
+        };
+
+        // Act
+        ValueTask<MqttRequestResult> unsubscribe = harness.Client.UnsubscribeAsync("a/+");
+        link.Deliver(ReconnectHarness.UnsubAck(2));
+        MqttRequestResult result = await unsubscribe.AsTask().Within("The unsubscribe");
+
+        // Assert
+        result.Status.ShouldBe(MqttRequestStatus.Completed);
+        writes.ShouldBe(1);
+        heldDuringTheWrite.ShouldBeFalse();
+        await harness.StopAsync();
+    }
+
+    /// <summary>
     /// Proves that a reconnect with Session Present 0, a session the server no longer had, makes the remembered
     /// subscriptions again.
     /// </summary>

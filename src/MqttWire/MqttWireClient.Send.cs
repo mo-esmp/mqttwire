@@ -1,4 +1,4 @@
-﻿using MqttWire.Client;
+using MqttWire.Client;
 using MqttWire.Codec;
 using MqttWire.Link;
 
@@ -816,14 +816,6 @@ public sealed partial class MqttWireClient
                 break;
             case SendKind.Publish:
                 Interlocked.Add(ref _pendingPublishBytes, -write.Length);
-
-                // Read without the lock: the hand-over looks again under it, and one that has just begun sees these
-                // bytes given back.
-                if (Volatile.Read(ref _resends) is not null)
-                {
-                    ScheduleResends();
-                }
-
                 break;
             case SendKind.PingRequest:
                 Volatile.Write(ref _pingQueued, 0);
@@ -849,6 +841,13 @@ public sealed partial class MqttWireClient
             {
                 CountDownAnswers(write.Answers);
             }
+        }
+
+        // The room this publish gave back goes to a resumed session's next publish, once the buffer is back in the
+        // pool, so that its copy can take it. Read without the lock: the hand-over looks again under it.
+        if (write.Kind == SendKind.Publish && Volatile.Read(ref _resends) is not null)
+        {
+            ScheduleResends();
         }
     }
 

@@ -426,7 +426,7 @@ public sealed partial class MqttWireClient
         {
             if ((uint)publish.Length > maximumPacketSize)
             {
-                Session!.Forget(this, publish.PacketIdentifier); // Kept publishes come only from a session.
+                _ = Session!.Forget(this, publish.PacketIdentifier); // Kept publishes come only from a session.
                 continue;
             }
 

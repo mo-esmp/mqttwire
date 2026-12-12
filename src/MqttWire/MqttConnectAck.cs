@@ -1,4 +1,4 @@
-﻿namespace MqttWire;
+namespace MqttWire;
 
 /// <summary>
 /// What <c>ConnectAsync</c> reports: connected, or why not.

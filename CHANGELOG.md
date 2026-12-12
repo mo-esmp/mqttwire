@@ -47,7 +47,8 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   completes: those past the server's new Receive Maximum, or past the 1 MiB of publishes waiting
   to be written, as places and room are freed (a new publish meanwhile gets `SendQueueFull`), and
   none larger than its new Maximum Packet Size. A QoS 2 message it received and had no PUBREL
-  for is not handed over twice.
+  for is not handed over twice. A `TryPublish` that reports nothing sent is not sent by the
+  session later; one the session has kept as its connection ended reports the message taken.
   `MqttConnectAck.SessionPresent` says whether the server kept the session, and
   `GrantedExpiryInterval` what the server uses. One client holds a session at a time; a second
   one's `ConnectAsync` throws `InvalidOperationException`. A client without a session sends the
