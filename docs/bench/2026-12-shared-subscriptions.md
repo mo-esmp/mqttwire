@@ -222,3 +222,37 @@ constructor, less its initial slot array of 56 bytes, at 6f84b79, on both runtim
   40 bytes.
 - `ShareGroup` adds its parent, its slot in the parent and the cursor.
 - A connection that is in no group costs no byte more: `MqttWireConnection` gained no field.
+
+## 7. After the review
+
+The review of the pull request changed three things:
+- the random pick draws among the connected members when the slot drawn holds none;
+- the least queued pick leaves out the connection that `except` names;
+- a group whose one member is that connection is skipped before the payload is copied.
+
+All three are in 13641d9. The plain walk now decides what it leaves out in an inlined helper.
+
+`Router_Publish` was measured for 29e2b41 (before the review's changes) and 54e0468, run
+alternately, with the same commands and on the same day:
+
+| Subscribers | Runtime | 29e2b41 (ns) | 54e0468 (ns) |
+|---|---|---|---|
+| 1 | .NET 10 | 71.18, 71.83 | 69.24, 70.45 |
+| 1 | .NET 11 | 73.55, 73.04 | 73.97, 74.74 |
+| 10 | .NET 10 | 485.34, 480.31 | 480.51, 479.01 |
+| 10 | .NET 11 | 472.48, 479.10 | 475.48, 476.47 |
+| 100 | .NET 10 | 4,548.88, 4,508.56 | 4,507.25, 4,555.55 |
+| 100 | .NET 11 | 4,471.20, 4,471.30 | 4,497.74, 4,534.61 |
+
+The two commits measure within 1.5% of each other, in both directions.
+
+**One run was misleading.** An earlier, single pass ran 29e2b41 and then 54e0468, rather than
+alternating them. It put 54e0468 about 300 ns slower at 100 subscribers, and about 5 ns slower
+for a publish to a group. Run alternately, the difference at 100 subscribers is gone: in the
+single pass the machine had drifted. On this day every figure was 5 to 7% above the runs of
+sections 3 to 5, so the figures of the two days are not compared.
+
+The cost tests now read the heap as its size less its free space, after the collections
+(54e0468). With that reading they gave the figures of section 6 again, on both runtimes, in two
+runs each.
+
