@@ -21,6 +21,11 @@ Status: written on 2026-12-09, before the change, and built; the details below f
 built. The choices of section 9 were made by Claude, for the owner to check in the review of the
 pull request.
 
+Amended since: [subscription identifiers](2026-12-12-subscription-identifiers-design.md), for
+issue #45, amends section 5.3: the reconnecting client subscribes again, on the connection that
+resumes a session, to a remembered filter whose replacement the server did not confirm. The text
+below is as it was approved.
+
 ## 1. Intent
 
 Today every connection starts empty and ends empty (design 3): QoS 1 and 2 are complete

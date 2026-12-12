@@ -15,7 +15,9 @@ Amended by [the client writes its answers when it runs out of input](2026-11-24-
 [sessions across a reconnect](2026-12-09-sessions-design.md) (3, 6.2, 6.3, 6.4, 6.6, 6.9, 6.12,
 6.13, 6.14) and
 [shared subscriptions](2026-12-12-shared-subscriptions-design.md) (3, 6.6, 6.7, 6.10, 6.11,
-6.13).
+6.13) and
+[subscription identifiers](2026-12-12-subscription-identifiers-design.md) (3, 6.2, 6.3, 6.4, 6.6,
+6.7, 6.8, 6.9, 6.13, 6.14).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.

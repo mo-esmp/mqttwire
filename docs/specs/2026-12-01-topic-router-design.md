@@ -30,6 +30,11 @@ Amended since: [shared subscriptions](2026-12-12-shared-subscriptions-design.md)
 (a group is one slot of its topic, and no subscription, rather than no connection, gets one
 publish twice) and section 7, item 8. The text below is as it was approved.
 
+Amended since: [subscription identifiers](2026-12-12-subscription-identifiers-design.md), for
+issue #45, amends section 2: the server now passes a subscription's identifier with its options,
+and the router keeps it and attaches it to what the subscription delivers. The text below is as
+it was approved.
+
 ## 1. Intent
 
 MqttWire does no routing between clients (design 3). A host that wants clients to talk to each
