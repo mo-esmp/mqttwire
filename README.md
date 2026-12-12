@@ -49,7 +49,8 @@ What it does not do:
 
 - **No routing between clients in the server.** It keeps no subscription table, matches no
   wildcard and does no fan-out. Your handler does that on top, by itself or with
-  `MqttTopicRouter`, an optional table for exact topics ([below](#routing-between-clients)).
+  `MqttTopicRouter`, an optional table for exact topics, which can also keep shared
+  subscriptions ([below](#routing-between-clients)).
 - **Sessions only when you turn them on, and only in memory.** By default nothing is stored for
   a client that is away, and nothing is sent a second time: QoS 1 and 2 are complete exchanges
   inside one connection. With `MaxSessionExpiryInterval` set, a client that asks for a session
@@ -57,8 +58,8 @@ What it does not do:
 - **No retained messages in the server.** It stores none: it passes the retain flag of a publish
   and the retain options of a subscription to your handler, which keeps them itself or with
   `MqttTopicRouter` ([below](#retained-messages)).
-- No Will messages, topic aliases, shared subscriptions, subscription identifiers, enhanced
-  authentication or WebSocket compression.
+- No Will messages, topic aliases, subscription identifiers, enhanced authentication or
+  WebSocket compression.
 - No raw TCP endpoint and no MQTT 3.x: MQTT 5 over WebSockets only.
 - No metrics. The log says why each connection ended.
 
@@ -244,8 +245,9 @@ public sealed class ChatHandler : IMqttWireHandler
 ```
 
 - **Exact topics only.** `Subscribe` returns `false`, and adds nothing, for a filter with the
-  wildcard `+` or `#`, for a shared subscription (`$share/...`) and for a topic no message can
-  be sent to; your handler refuses it in the SUBACK. It also returns `false` for a connection
+  wildcard `+` or `#`, for a shared subscription (`$share/...`) unless you turn them on
+  ([below](#shared-subscriptions)), and for a topic no message can be sent to; your handler
+  refuses it in the SUBACK. It also returns `false` for a connection
   that is closing or has ended.
 - **Pass the subscription's options on.** `Subscribe(connection, topicFilter, options)` keeps
   No Local and Retain As Published with the subscription and honours them when a message is
@@ -269,7 +271,7 @@ public sealed class ChatHandler : IMqttWireHandler
   only one the router removes: every `TrySend` still takes the lock of its own connection's send
   path for a moment, so two publishes with a recipient in common take turns at that connection.
 - **A publish that runs while a subscription changes may or may not see the change,** but no
-  connection gets one publish twice, also when it unsubscribes and subscribes again meanwhile.
+  subscription gets one publish twice, also when it is removed and made again meanwhile.
   The one exception is a retained message stored just as a connection subscribes (below).
 - **Call `Remove` from `OnClosed`.** The router keeps a subscriber, and sends to it, until then.
   `OnClosed` is called only for a connection `OnAdmit` accepted: if you subscribe a connection
@@ -279,6 +281,43 @@ public sealed class ChatHandler : IMqttWireHandler
   subscribed to nothing is not in it. A connection's one subscription to a topic others share
   takes 165 to 190 bytes, and one to a topic of its own 360 to 415
   ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-topic-router.md)).
+
+### Shared subscriptions
+
+A shared subscription spreads a topic's messages over a group of workers: each client that
+subscribes to `$share/workers/jobs` joins the group `workers`, and each message published to
+`jobs` goes to one of them (MQTT 5, 4.8.2). The router does it when you turn it on; the handler
+above stays as it is.
+
+```csharp
+    private readonly MqttTopicRouter _router = new(new MqttTopicRouterOptions
+    {
+        SharedSubscriptions = true,                                      // off by default
+        SharedSubscriptionPolicy = MqttSharedSubscriptionPolicy.RoundRobin,
+    });
+```
+
+- **One member of each group gets each message,** at the lower of its QoS and that member's
+  grant, while the topic's plain subscribers get theirs. The policy picks the member:
+  `RoundRobin` (the default), `LeastQueued`, the member holding the fewest bytes for its
+  client, or `Random`. A connection subscribed to a topic plainly and through groups gets one
+  copy for each subscription, and `PublishFrom` returns the number of copies taken.
+- **A member that cannot take a message is passed over** for the next: one that has ended, or
+  that the message closes for falling too far behind. Members whose client is away, with a
+  session, are tried after the connected ones. A message no member takes goes to nobody and is
+  counted in `SharedMessagesDropped`.
+- **A message a member took stays with it.** At QoS 1, one the member had not acknowledged when
+  its session ends is not sent to another member, where MQTT says it should be.
+- **What a shared subscription is not sent, or cannot be:** no retained message (MQTT 5,
+  3.8.4); No Local, a wildcard and a nested `$share/` are refused. `Unsubscribe` and `Remove`
+  take a shared filter as they take a topic; `IsSubscribed` and `CountSubscribers` see plain
+  subscriptions only, so a check like the one above lets only a plain subscriber publish.
+- **Your checks come first,** as for any filter: `MayJoin` sees the whole filter,
+  `$share/workers/jobs`. With the option off, the router refuses every `$share/` filter, as
+  before; MQTT's code for a server that offers none is `0x9E`.
+- **It costs what a plain subscription does:** a member takes 165 to 195 bytes, and a group of
+  its own about 380 to 410, and a publish to a topic without groups costs what it did
+  ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-shared-subscriptions.md)).
 
 ### Retained messages
 

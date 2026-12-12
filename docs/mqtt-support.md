@@ -43,10 +43,11 @@ handler. Where this document says "the host", that handler decides.
 | QoS | 0, 1 and 2, in both directions, as complete exchanges inside one connection. |
 | Sessions | Off by default: every connection starts with nothing, a client that asks for a session is answered Session Expiry Interval 0 and Session Present 0, and nothing is sent a second time. With `MaxSessionExpiryInterval` set, the server keeps the session of a client that asks for one while it is away, in memory and within the outgoing limits: the host's connection object, the deliveries in flight and the messages the host sends meanwhile. A client that comes back with Clean Start 0 before it expires gets Session Present 1 and what was in flight again (section 4). The client keeps its side in an `MqttClientSession`. |
 | Subscriptions | Passed to the host, filter by filter, each with the QoS and the options the client asked for. The server keeps no subscription table and matches no wildcard. A host can keep its subscriptions in `MqttTopicRouter`, an optional table for exact topics that sends each publish to a topic's subscribers; the server does not use it. |
+| Shared subscriptions | Passed to the host like any other filter. `MqttTopicRouter` keeps them, for exact topics, when the host turns them on (`SharedSubscriptions`): each message to a topic goes to one member of each group, while its plain subscribers get theirs (section 3). |
 | Retained messages | Not stored by the server. It passes the retain flag and the properties of a publish, its Message Expiry Interval among them, and the retain options of a subscription, to the host, and writes the retain flag, the lifetime and the properties the host gives a message. `MqttTopicRouter` keeps one retained message for a topic for a host that wants it: in memory, within limits, no longer than the message's lifetime, and sent to a subscriber as its Retain Handling says (section 3). |
 | Properties of a PUBLISH | Read by the host and the client's handler, written by the host (`TrySend`) and the client (`PublishAsync`, `TryPublish`), and sent on, unaltered, by `MqttTopicRouter`: the Message Expiry Interval, Payload Format Indicator, Content Type, Response Topic, Correlation Data and user properties (section 5). |
 | Authentication | User name and password in CONNECT, checked by the host. Enhanced authentication (AUTH) is refused. |
-| Not implemented | Will messages, topic aliases, shared subscriptions, subscription identifiers, sessions that outlive the server's process, MQTT 3.x (section 8). |
+| Not implemented | Will messages, topic aliases, subscription identifiers, sessions that outlive the server's process, MQTT 3.x (section 8). |
 
 ## 2. Packets
 
@@ -116,7 +117,7 @@ instead (section 4).
 | PUBLISH too large to be read at all (below) | DISCONNECT `0x95` (packet too large). |
 | PUBREL | PUBCOMP. For an identifier that is not remembered, PUBCOMP `0x92` (packet identifier not found). |
 | PUBACK, PUBREC, PUBCOMP | They end, or move on, the exchange of a message the server sent (section 4). |
-| SUBSCRIBE | The host is asked once per filter. SUBACK carries one reason code per filter, and the reason string of the host's first refusal. A grant is the lowest of what the host granted, what the client asked for and the server's highest QoS. A filter that is not a valid MQTT filter gets `0x8F` (topic filter invalid) without the host being asked. The subscription options (No Local, Retain As Published, Retain Handling) are passed to the host with the QoS of each filter and have no effect inside the server: what they mean is the host's to do. A Retain Handling of 3 and No Local on a `$share/` filter are protocol errors (`0x82`), as MQTT says. A host that keeps its subscriptions in `MqttTopicRouter` and passes the options on gets all three honoured: the topic's retained message is sent by the Retain Handling (always; only to a subscription that is new; never), with the retain flag 1 and possibly before the SUBACK, which MQTT allows (3.8.4); a forwarded message keeps its retain flag for a subscriber that asked for Retain As Published; and a publisher that asked for No Local does not get its own message back. |
+| SUBSCRIBE | The host is asked once per filter. SUBACK carries one reason code per filter, and the reason string of the host's first refusal. A grant is the lowest of what the host granted, what the client asked for and the server's highest QoS. A filter that is not a valid MQTT filter gets `0x8F` (topic filter invalid) without the host being asked. The subscription options (No Local, Retain As Published, Retain Handling) are passed to the host with the QoS of each filter and have no effect inside the server: what they mean is the host's to do. A Retain Handling of 3 and No Local on a `$share/` filter are protocol errors (`0x82`), as MQTT says. A host that keeps its subscriptions in `MqttTopicRouter` and passes the options on gets all three honoured: the topic's retained message is sent by the Retain Handling (always; only to a subscription that is new; never), with the retain flag 1 and possibly before the SUBACK, which MQTT allows (3.8.4); a forwarded message keeps its retain flag for a subscriber that asked for Retain As Published; and a publisher that asked for No Local does not get its own message back. With `MqttTopicRouterOptions.SharedSubscriptions` on, the router also keeps `$share/{ShareName}/{topic}` of an exact topic: the connection joins that group, and each message to the topic goes to one member of each group, picked by `SharedSubscriptionPolicy` (round-robin by default, the fewest bytes held, or at random), at the lower of its QoS and that member's grant, with that member's Retain As Published; no retained message is sent for a shared subscription (3.8.4). A member that cannot take the message (ended, evicted, too large) is passed over for the next; members whose client is away are tried after the connected ones; a message no member takes is counted in `SharedMessagesDropped`. A connection subscribed to a topic plainly and through groups gets one copy for each subscription (MQTT 4.8.2). With the option off, its default, the router refuses a `$share/` filter, and a host answers as it chooses, `0x9E` for one that offers none. |
 | UNSUBSCRIBE | The host is told once per filter. UNSUBACK success. |
 | PINGREQ | PINGRESP. |
 | DISCONNECT | The connection is closed; no DISCONNECT is sent back. |
@@ -180,6 +181,15 @@ both.
   the wrong kind for a known identifier is a protocol error (`0x82`).
 - **A phase of an exchange that the client does not complete within 30 seconds** ends the
   connection with `0x82`.
+- **A message the server did not take is held nowhere.** Every answer of `TrySend` other than
+  `Taken` means that the connection keeps nothing of the message, also when the encoding of the
+  PUBLISH throws on a connection with a session: its exchange record is taken back, so the
+  message is not sent when the client resumes. `MqttTopicRouter` relies on it to try another
+  member of a group.
+- **A message a member of a group took stays with that member.** At QoS 2 the exchange is
+  completed with it after a resume; a negative PUBACK or PUBREC discards the message, as MQTT
+  says (4.8.2). At QoS 1, a message the member had not acknowledged when its session ends is not
+  sent to another member, where MQTT says it SHOULD be (section 8).
 - **Unsubscribing does not cancel a message the server has already taken from the host.**
   `TrySend` answering `Taken` means accepted, not delivered: the message is written when the
   socket allows, also after an UNSUBSCRIBE, and it is dropped if the connection closes or is
@@ -297,7 +307,9 @@ Topic with a wildcard, is a protocol error (`0x82`).
 
 Maximum Packet Size, Retain Available, Wildcard Subscription Available and Shared Subscription
 Available are not announced. What a host does with a large or a retained publish, or with a
-wildcard or shared filter, is its own answer in the acknowledgement.
+wildcard or shared filter, is its own answer in the acknowledgement: absent, Shared Subscription
+Available means available, and a host that offers none refuses a `$share/` filter in the SUBACK
+(`0x9E`).
 
 **Everything else the server writes.** A message to a client is a PUBLISH with the host's
 topic, payload and QoS. It has no property, except those the host asks for: a message handed over
@@ -416,6 +428,13 @@ has passed is taken out when it is next looked at, and before the router answers
 subscribe is sent at most 8 retained messages: the topic's, and those that replaced it while
 the subscribe ran.
 
+**Shared subscriptions in `MqttTopicRouter`** (`MqttTopicRouterOptions`):
+
+| Option | Default | Allowed | What it does |
+|---|---|---|---|
+| `SharedSubscriptions` | `false` | `true`, `false` | Whether `$share/{ShareName}/{topic}` of an exact topic is kept. Off, the router refuses it, as before. |
+| `SharedSubscriptionPolicy` | `RoundRobin` | `RoundRobin`, `LeastQueued`, `Random` | How a group picks the member a message goes to. Another value is refused by the router's constructor. |
+
 **The client's limits:**
 
 | What | Limit |
@@ -483,8 +502,6 @@ CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0x8A`.
 - **Sessions that outlive the server's process:** a session is kept in memory only.
 - **Will messages.**
 - **Topic aliases,** in either direction.
-- **Shared subscriptions** as a feature of the server. A `$share/` filter is passed to the host
-  like any other.
 - **Subscription identifiers.**
 - **Enhanced authentication** (the AUTH packet).
 - **MQTT 3.1 and 3.1.1.**
@@ -493,8 +510,9 @@ CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0x8A`.
 **Not in this version; each may come later, with a design of its own:**
 
 - **Routing between clients in the server.** A host does it on top. `MqttTopicRouter` is the
-  table and the fan-out for it, for exact topics: it keeps no filter with `+` or `#` and no
-  shared subscription, and a host that wants wildcards matches them itself.
+  table and the fan-out for it, for exact topics: it keeps no filter with `+` or `#`, and a host
+  that wants wildcards matches them itself. It keeps shared subscriptions of exact topics when
+  the host turns them on; the server passes a `$share/` filter to the host like any other.
   `samples/GroupChat` shows a host that uses it.
 - **Retained messages in the server,** and a storage for them. `MqttTopicRouter` keeps them in
   memory for a host that calls it; a host that wants them to outlive the process writes them
@@ -504,6 +522,10 @@ CONNACK `0x84`, `0x85`, `0x86`, `0x87` and `0x8A`.
   Interval of what it receives.
 - **Metrics,** and a limit on how fast clients connect, which ASP.NET Core's rate limiter does
   on the endpoint.
+- **A QoS 1 message sent to another member of a group** when the member that took it ends its
+  session before it acknowledged it, which MQTT says a server SHOULD do (4.8.2): the router keeps
+  nothing of a message it handed over, and the server has no hook that hands a session's
+  unacknowledged messages to the host.
 
 [The roadmap](roadmap.md) is where this is decided.
 

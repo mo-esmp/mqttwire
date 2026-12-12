@@ -304,7 +304,7 @@ do what it says.
 ## 12. Tests (amends 6.13)
 
 Unit tests over the in-memory link, with real connections of a server
-(`TopicRouterSharedTests`):
+(`TopicRouterSharedTests`, `TopicRouterSharedSessionTests` and `TopicRouterSharedPolicyTests`):
 
 - the filter: kept with the option on; not added with it off, nor for a filter that does not
   split, a nested one, a wildcard in the rest, No Local, a connection that has ended; the split
@@ -314,19 +314,24 @@ Unit tests over the in-memory link, with real connections of a server
   connection counts back to 0; one share name on two topics; subscribing again replaces the
   options; `Remove` of a connection in two groups and subscribed plainly leaves the plain
   subscribers receiving; `CountSubscribers` stays the number of plain subscribers while groups
-  come and go on another thread; the random model test of the router with shared filters, and
-  enough plain subscribers to rebuild the parent's array;
+  come and go on another thread; a random model test of the router with shared filters and
+  plain subscriptions, 24 connections on 3 topics, enough to rebuild the topics' arrays;
 - the delivery: one member per message; two groups and the plain subscribers; the three copies
   of section 10.4, with three granted QoS, and the count; the round stays even when members
   left; the lower QoS; Retain As Published per member; `except`; `PublishFrom` picking the
   publisher; a member that ended, and one that is evicted, passed over; nobody takes it, and
-  the counter; an away session tried last, and one that comes back between the passes; no
-  retained message on a shared subscribe; `Expired` stops the fan-out;
+  the counter; an away session tried last, and parking the message when no connected member
+  takes it; no retained message on a shared subscribe; `Expired` stops the fan-out. A member
+  that comes back between the two passes is not staged: nothing in a publish runs between the
+  check of the first pass and the second, so the second pass, which sends to every member
+  whatever its state, is what covers it;
 - the policies: a seeded random draw, and the walk on from an empty slot; least queued, with
   ties rotating, and a resumed member whose new link is busy losing to an idle member while the
   cursor points at it;
 - during a fan-out (the hook in the in-memory link's write): a member that leaves and joins
-  again, and a group that loses its last member and is made again, get the message at most once;
+  again, and a group that loses its last member and is made again, get the message at most once.
+  Joining again can rebuild the group's array, which moves the slots, so the member after the
+  cursor is not fixed then; the turn stays even over the next messages;
 - section 7: a QoS 1 message in flight when the member's session ends is not sent to the other
   member; QoS 2 resumed before and after PUBREC; a negative PUBACK and PUBREC go to no other
   member;
@@ -347,8 +352,12 @@ MQTTnet member in one group, from the MQTT.js tests.
 ## 13. Benchmarks (amends 6.14)
 
 `RouterBenchmarks` and `RouterContentionBenchmarks`, before (`main`) and after, on .NET 10 and
-.NET 11 in one run each: a publish to 1, 10 and 100 plain subscribers with the option off and
-on; a publish to a group of 2 and 10 members for each policy; the three overlapping
-subscriptions; four publishers on one group, with the plain and the interlocked cursor. The
-memory of a group and of a member, and the size of `TopicRoute` on both runtimes. The results
-are in [the report](../bench/2026-12-shared-subscriptions.md).
+.NET 11 in one run each: a publish to 1, 10 and 100 plain subscribers. The option changes what
+`Subscribe` keeps and nothing in the publish path, which is one code path for both, so the
+plain path's before and after is its measure. After only, in `RouterSharedBenchmarks`: a
+publish to a group of 2 and 10 members for each policy beside one to a plain subscriber, and
+the three overlapping subscriptions; in `RouterContentionBenchmarks`, four publishers on one
+group beside four on one topic, with the plain cursor and, in a build patched for the
+measurement only, the interlocked one. The memory of a group and of a member, and the size of
+`TopicRoute` on both runtimes. The results are in
+[the report](../bench/2026-12-shared-subscriptions.md).
