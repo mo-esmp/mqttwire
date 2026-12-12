@@ -54,6 +54,11 @@ internal sealed class ServerConnections
     }
 
     /// <summary>
+    /// Gets the server, for the benchmarks that reach its internals.
+    /// </summary>
+    public MqttWireServer Server => _server;
+
+    /// <summary>
     /// Gets the server's clock, which stands still, for a router that shares it as a host's does.
     /// </summary>
     public TimeProvider Time => _server.Time;

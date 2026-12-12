@@ -54,6 +54,9 @@ public sealed partial class MqttWireClient
             // none is added after. Completing under the lock runs no caller code: completions continue
             // asynchronously (decision 6). Each completion is read before its record is recycled.
             _records?.DrainAll(each: s_completeConnectionLost);
+
+            // Not copied yet: the session keeps them for the next connection.
+            _resends = null;
         }
     }
 
@@ -218,7 +221,6 @@ public sealed partial class MqttWireClient
         closeTimer?.Dispose();
         keepAliveTimer?.Dispose();
         CompleteInFlightRequests();
-        ReturnHeldResends();
 
         // The session keeps what it needs from this connection and is free for the next client before OnClosed, from
         // which the next client may connect.

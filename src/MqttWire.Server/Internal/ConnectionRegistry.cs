@@ -53,7 +53,8 @@ internal sealed class ConnectionRegistry
 
     /// <summary>
     /// The sessions whose client is away (the design of sessions, 4.4), in no order; <see langword="null"/> until the
-    /// first. Each keeps its handle in the client-id table, and no slot.
+    /// first. Each keeps its handle in the client-id table, and no slot, and its place here in
+    /// <see cref="ServerSession.AwayIndex"/>.
     /// </summary>
     private List<ServerSession>? _away;
 
@@ -184,11 +185,16 @@ internal sealed class ConnectionRegistry
     public void AddAwayLocked(ServerSession session)
     {
         Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
-        (_away ??= []).Add(session);
+        List<ServerSession> away = _away ??= [];
+        session.AwayIndex = away.Count;
+        away.Add(session);
     }
 
     /// <summary>
-    /// Forgets a session that was away: its client came back, or it ended. The caller holds <see cref="Gate"/>.
+    /// Forgets a session that was away: its client came back, or it ended. The caller holds <see cref="Gate"/>. The
+    /// last session takes its place, found by <see cref="ServerSession.AwayIndex"/>, so a removal costs the same
+    /// however many sessions are away, and the sweep or the stop that ends many at once holds the lock for as many
+    /// steps.
     /// </summary>
     /// <param name="session">
     /// The session; one that is not recorded changes nothing.
@@ -196,18 +202,18 @@ internal sealed class ConnectionRegistry
     public void RemoveAwayLocked(ServerSession session)
     {
         Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
-        if (_away is not { } away)
+        int index = session.AwayIndex;
+        if (_away is not { } away || index < 0)
         {
             return;
         }
 
-        int index = away.IndexOf(session);
-        if (index >= 0)
-        {
-            // In no order, so the last takes its place and nothing moves.
-            away[index] = away[^1];
-            away.RemoveAt(away.Count - 1);
-        }
+        // In no order, so the last takes its place and nothing moves.
+        ServerSession last = away[^1];
+        away[index] = last;
+        last.AwayIndex = index;
+        away.RemoveAt(away.Count - 1);
+        session.AwayIndex = -1;
     }
 
     /// <summary>

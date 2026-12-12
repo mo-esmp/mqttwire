@@ -1,4 +1,5 @@
-﻿using MqttWire.Codec;
+﻿using MqttWire.Client;
+using MqttWire.Codec;
 using MqttWire.Tests.Codec;
 
 namespace MqttWire.Tests.Client;
@@ -302,6 +303,54 @@ public sealed class ClientSessionTests
         sentFirst.ShouldBe(s_publishQoS1Dup);
         sentSecond.ShouldBe(Hex.Parse("3A 0A 00 03 61 2F 62 00 02 00 68 69"));
         session.KeptCount.ShouldBe(1);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a resumption copies and hands over its publishes only within the bytes a stalled link may hold:
+    /// with the link's writes held, 16 of 32 kept 64 KiB publishes are copied and counted among the bytes waiting to
+    /// be written, a new publish is refused meanwhile, and the other 16 follow once the writes end.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionPresent1WithWritesHeld_SendsAgainWithinThePendingBytes()
+    {
+        // Arrange
+        const int PacketSize = 65_536;
+        byte[] payload = new byte[PacketSize - 12];
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = await ConnectedAsync(session);
+        for (int i = 0; i < 32; i++)
+        {
+            _ = first.Client.PublishAsync("a/b", payload, MqttQoS.AtLeastOnce);
+        }
+
+        await LoseConnectionAsync(first);
+        CountingPool pool = new();
+        ClientHarness second = ClientHarness.Create(pool: pool, session: session);
+        Task<MqttConnectAck> connect = second.Client.ConnectAsync();
+        second.Link.HoldWrites();
+
+        // Act
+        second.Link.Deliver(ClientPackets.ConnAckSessionPresent);
+        await connect.Within("The resumed connect");
+        long pendingWhileHeld = second.Client.PendingPublishBytes;
+        long peakWhileHeld = pool.PeakBytesOutstanding;
+        MqttRequestResult refused = await second.Client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce);
+        int written = second.Link.WriteCount;
+        second.Link.CompleteHeldWrites();
+        await second.Link.WhenWrittenAsync(written + 32);
+
+        // Assert
+        pendingWhileHeld.ShouldBe(ClientLimits.MaxPendingPublishBytes);
+        // Besides the copies, the client holds its small buffers: the read loop's receive buffer, a few KiB.
+        peakWhileHeld.ShouldBeLessThanOrEqualTo(ClientLimits.MaxPendingPublishBytes + 16_384);
+        refused.Status.ShouldBe(MqttRequestStatus.SendQueueFull);
+        second.Client.PendingPublishBytes.ShouldBe(0);
+        session.KeptCount.ShouldBe(32);
+        await LoseConnectionAsync(second);
         pool.Outstanding.ShouldBe(0);
     }
 

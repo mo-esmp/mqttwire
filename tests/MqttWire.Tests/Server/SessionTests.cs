@@ -1,4 +1,5 @@
-﻿using MqttWire.Codec;
+﻿using System.Globalization;
+using MqttWire.Codec;
 using MqttWire.Server;
 using MqttWire.Server.Internal;
 using MqttWire.Tests.Codec;
@@ -553,6 +554,97 @@ public sealed class SessionTests
     }
 
     /// <summary>
+    /// Proves that the sweep ends a large batch of away sessions that expire together, after one taken from the front
+    /// of the registry's list of away sessions has had the last put in its place: every other session ends with
+    /// <c>SessionExpired</c>, and the resumed one stays.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Sweep_ManyAwaySessionsAfterOneResumed_ExpiresEveryOther()
+    {
+        // Arrange
+        const int Count = 300;
+        ServerHarness harness = CreateHarness();
+        await AwayAsync(harness, Count, expiry: 3);
+        int expired = 0;
+        TaskCompletionSource allExpired = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Handler.Closed = (_, reason) =>
+        {
+            if (reason == MqttCloseReason.SessionExpired && Interlocked.Increment(ref expired) == Count - 1)
+            {
+                allExpired.TrySetResult();
+            }
+        };
+        TestConnection resumed = harness.Accept();
+        resumed.Deliver(ConnectFor(cleanStart: false, expiry: 3, clientId: "c0"));
+
+        // Act
+        harness.Advance(TimeSpan.FromSeconds(4));
+        await allExpired.Task.Within("The expiry of the other sessions");
+
+        // Assert
+        resumed.Connection.ShouldNotBeNull().SessionPresent.ShouldBeTrue();
+        harness.Server.Registry.AwayCount.ShouldBe(0);
+        harness.Server.TryGetConnection("c0", out _).ShouldBeTrue();
+        harness.Server.TryGetConnection("c1", out _).ShouldBeFalse();
+        harness.Server.TryGetConnection("c299", out _).ShouldBeFalse();
+        Volatile.Read(ref expired).ShouldBe(Count - 1);
+    }
+
+    /// <summary>
+    /// Proves that the server's stop ends a large batch of away sessions, each with <c>ServerStopping</c>.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task StopAsync_ManyAwaySessions_EndsEveryOne()
+    {
+        // Arrange
+        const int Count = 300;
+        ServerHarness harness = CreateHarness();
+        await AwayAsync(harness, Count, expiry: 60);
+
+        // Act
+        await harness.Server.StopAsync().Within("The stop");
+
+        // Assert
+        harness.ClosedCalls().Count(call => call.EndsWith(" ServerStopping", StringComparison.Ordinal)).ShouldBe(Count);
+        harness.Server.Registry.AwayCount.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Connects clients <c>c0</c> to <c>c</c><paramref name="count"/> - 1 with a session each, and ends every link,
+    /// which leaves their sessions away.
+    /// </summary>
+    /// <param name="harness">
+    /// The harness.
+    /// </param>
+    /// <param name="count">
+    /// How many clients.
+    /// </param>
+    /// <param name="expiry">
+    /// Their Session Expiry Interval, in seconds.
+    /// </param>
+    /// <returns>
+    /// A task that completes once every session is away.
+    /// </returns>
+    private static async Task AwayAsync(ServerHarness harness, int count, uint expiry)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            TestConnection connection = ConnectWithSession(harness, cleanStart: true, expiry,
+                clientId: string.Create(CultureInfo.InvariantCulture, $"c{i}"));
+            connection.Link.EndFromPeer();
+            await connection.RunEnded();
+        }
+
+        harness.Server.Registry.AwayCount.ShouldBe(count);
+    }
+
+    /// <summary>
     /// Proves that a Session Expiry Interval over the server's cap is capped, and the CONNACK says the one the server
     /// uses.
     /// </summary>
@@ -802,7 +894,7 @@ public sealed class SessionTests
         });
 
     /// <summary>
-    /// Builds the CONNECT of client <c>c1</c> with a Session Expiry Interval.
+    /// Builds the CONNECT of a client, <c>c1</c> by default, with a Session Expiry Interval.
     /// </summary>
     /// <param name="cleanStart">
     /// The Clean Start flag.
@@ -813,10 +905,13 @@ public sealed class SessionTests
     /// <param name="maxPacketSize">
     /// The Maximum Packet Size the client asks for, or 0 for none.
     /// </param>
+    /// <param name="clientId">
+    /// The client id, ASCII.
+    /// </param>
     /// <returns>
     /// The packet.
     /// </returns>
-    private static byte[] ConnectFor(bool cleanStart, uint expiry = 60, uint maxPacketSize = 0)
+    private static byte[] ConnectFor(bool cleanStart, uint expiry = 60, uint maxPacketSize = 0, string clientId = "c1")
     {
         byte[] properties = maxPacketSize == 0
             ? [0x11, (byte)(expiry >> 24), (byte)(expiry >> 16), (byte)(expiry >> 8), (byte)expiry]
@@ -827,11 +922,11 @@ public sealed class SessionTests
                 (byte)maxPacketSize,
             ];
         return ServerPackets.BuildConnect(flags: cleanStart ? (byte)0x02 : (byte)0x00, properties: properties,
-            payload: ServerPackets.Field("c1"u8));
+            payload: ServerPackets.Field(System.Text.Encoding.ASCII.GetBytes(clientId)));
     }
 
     /// <summary>
-    /// Connects client <c>c1</c> with a session and takes its CONNACK, which says Session Present 0.
+    /// Connects a client, <c>c1</c> by default, with a session and takes its CONNACK, which says Session Present 0.
     /// </summary>
     /// <param name="harness">
     /// The harness.
@@ -842,13 +937,17 @@ public sealed class SessionTests
     /// <param name="expiry">
     /// The Session Expiry Interval, in seconds.
     /// </param>
+    /// <param name="clientId">
+    /// The client id, ASCII.
+    /// </param>
     /// <returns>
     /// The connection.
     /// </returns>
-    private static TestConnection ConnectWithSession(ServerHarness harness, bool cleanStart, uint expiry = 60)
+    private static TestConnection ConnectWithSession(ServerHarness harness, bool cleanStart, uint expiry = 60,
+        string clientId = "c1")
     {
         TestConnection connection = harness.Accept();
-        connection.Deliver(ConnectFor(cleanStart, expiry));
+        connection.Deliver(ConnectFor(cleanStart, expiry, clientId: clientId));
         connection.TakeWritten().ShouldBe(ServerPackets.ConnAck);
         return connection;
     }

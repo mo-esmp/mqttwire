@@ -364,6 +364,12 @@ public sealed partial class MqttWireClient
             return MqttRequestStatus.PacketTooLarge;
         }
 
+        // The publishes a resumed session sends again go first (the design of sessions, 5.2).
+        if (_resends is not null)
+        {
+            return MqttRequestStatus.SendQueueFull;
+        }
+
         // Bounds the copies a stalled link can collect. Only publishes add to it, under the lock, so a write that
         // ends meanwhile only makes the check stricter than it need be.
         long pending = Volatile.Read(ref _pendingPublishBytes);
@@ -883,7 +889,7 @@ public sealed partial class MqttWireClient
         }
 
         RequestCompletion? completion;
-        KeptPublish held;
+        bool resendsWait;
         lock (_gate)
         {
             // There are no records before an accepting CONNACK, so no acknowledgement can be due.
@@ -919,14 +925,13 @@ public sealed partial class MqttWireClient
             completion = record.Completion;
             records.Remove(record);
             Session?.Forget(this, ack.PacketIdentifier);
-            _ = TryTakeHeldResendLocked(records, out held);
+            resendsWait = _resends is not null;
         }
 
-        // The place this exchange freed goes to the next publish a resumed session held back; the read loop sends it,
-        // so the held publishes go in the order they were first sent.
-        if (held.Packet is not null)
+        // The place this exchange freed goes to the next publish a resumed session has not sent again yet.
+        if (resendsWait)
         {
-            _ = Send(held.Packet, held.Length, SendKind.Other);
+            ScheduleResends();
         }
 
         // A publish made with TryPublish has no completion: its exchange ends here, with nobody to tell. Otherwise the

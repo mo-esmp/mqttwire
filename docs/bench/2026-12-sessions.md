@@ -220,3 +220,62 @@ message sent while the client is away is parked in a queue rented from the serve
 the client, a session copies each QoS 1 and 2 PUBLISH into a buffer from the shared
 `ArrayPool` until it is acknowledged. None of these paths is on a connection without a
 session, and none was measured here.
+
+## 7. The second review: ending many away sessions, and the client after the resumption fixes
+
+Two changes of the review of 2026-12-12 touch a measured path. The registry kept its away
+sessions in a list and found one to remove by a linear search, so the sweep or the stop that
+ends N sessions at once did about N²/2 comparisons under the registry's lock. Each session now
+keeps its place in the list, and removing one is one swap. The client's publish path now reads
+one more field in its checks, whether a resumption still has publishes to send again, and so
+does the end of each publish's write.
+
+**The commits.** "Before" is 1d3e430, this branch before those changes, built and run from a
+worktree of its own outside the repository, with the new benchmark copied into it. "After" is
+the working tree that became the next commit, run from the branch's worktree. .NET SDK 11.0.101
+for both; the same machine, BenchmarkDotNet and runtimes as section 2.
+
+| What | Instrument | Runs, on 2026-12-12 (UTC) |
+|---|---|---|
+| Ending N away sessions | `AwaySessionBenchmarks`, new, with `--both-runtimes` | After from 09:21, then before from 09:23. |
+| The client | `ClientBenchmarks`, with `--both-runtimes` | Before from 09:07, then after from 09:15. |
+| The one client benchmark that moved | `ClientBenchmarks.PublishQoS0WithLargestCorrelationData`, with `--both-runtimes` | Before, after, before, after, from 09:28 to 09:32. |
+
+`AwaySessionBenchmarks.Registry_EndAllAway` records N sessions as away and removes them all as
+the sweep walks them, from the last to the first, in one hold of the lock. Mean, in µs:
+
+| Sessions | Before, .NET 10 | After, .NET 10 | Before, .NET 11 | After, .NET 11 |
+|---|---|---|---|---|
+| 100 | 2.579 | 0.386 | 2.596 | 0.451 |
+| 1,000 | 202.019 | 5.315 | 205.854 | 5.801 |
+| 10,000 | 63,778.735 | 51.240 | 63,940.104 | 55.429 |
+
+Both allocate nothing. Before grows with the square of the sessions: 64 ms of the registry's
+lock, during which nothing is admitted, for 10,000 sessions that expire together. After grows
+with their number.
+
+`ClientBenchmarks`, mean in ns:
+
+| Benchmark | Before, .NET 10 | After, .NET 10 | Before, .NET 11 | After, .NET 11 |
+|---|---|---|---|---|
+| `PublishQoS0` | 74.61 | 69.50 | 75.15 | 69.80 |
+| `PublishQoS0WithProperties` | 123.00 | 118.26 | 116.66 | 119.81 |
+| `PublishQoS0WithLargestCorrelationData` | 994.03 | 1,117.43 | 1,088.77 | 1,095.96 |
+| `PublishQoS1AwaitAck` | 2,987.72 | 2,590.77 | 2,266.06 | 1,445.14 |
+| `ReceiveQoS0` | 77.82 | 65.46 | 67.24 | 68.64 |
+| `ReceiveQoS1` | 104.67 | 101.82 | 107.07 | 102.46 |
+| `ReceiveQoS0WithProperties` | 245.96 | 239.55 | 237.37 | 233.45 |
+
+Allocations are unchanged: none, and 32 bytes for `PublishQoS1AwaitAck`. The one figure that
+moved against the change, `PublishQoS0WithLargestCorrelationData` on .NET 10, was run again
+alone, interleaved, in µs:
+
+| Run | .NET 10 | .NET 11 |
+|---|---|---|
+| Before | 1.085 | 1.063 |
+| After | 1.096 | 1.075 |
+| Before | 1.072 | 1.068 |
+| After | 1.076 | 1.080 |
+
+The two agree within each run's error of about 0.021 µs: the 994 ns of the first run was the
+outlier. The change costs the client nothing these benchmarks can see.

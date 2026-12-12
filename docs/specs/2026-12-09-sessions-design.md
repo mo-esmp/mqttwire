@@ -199,6 +199,10 @@ host code runs on the sweep's thread. What it held goes back to the pools then. 
 session therefore holds its memory up to one sweep past its expiry. An interval of 4,294,967,295
 seconds never expires.
 
+The registry keeps each away session's place in its list of away sessions, so ending one is one
+swap: the sweep or the stop that ends many at once holds the registry's lock for as many steps,
+not for their square.
+
 A CONNECT for the client id of an away session that has expired, but that the sweep has not yet
 reached, ends that session the same way during its admission, before Session Present is decided:
 it is never resumed, and gets Session Present 0. Only the reclaiming of a session nobody asks for
@@ -300,12 +304,17 @@ On a CONNACK with Session Present 1, before `ConnectAsync` completes, the client
 
 1. puts the kept identifiers back in use, so that no new publish takes one;
 2. sends PUBREL for each released publish, in the order the PUBRECs came;
-3. sends each kept PUBLISH again, as it was encoded with DUP 1, in the order it was first sent,
-   from a copy in the new client's pool. Those past the server's new Receive Maximum are not sent
-   past it: their identifiers are in use and they count as in flight, so no new publish goes
-   before them, and each is sent when an acknowledgement frees a place, its acknowledgement
-   deadline starting then. One larger than the server's new Maximum Packet Size cannot be sent
-   (MQTT 5, 3.2.2.3.6): it is dropped from the session;
+3. sends each kept PUBLISH again, as it was encoded with DUP 1, in the order it was first sent.
+   Every one counts as in flight from the CONNACK on, and each is copied from the session, into
+   the new client's pool, only when it is handed to the send path: when the server's new Receive
+   Maximum has a place for it, and the bytes waiting to be written leave room for it within the
+   1 MiB a stalled link may hold, which its own bytes then join until its write ends. The rest
+   wait, as identifiers and sizes, and go as acknowledgements free places and writes end; the
+   acknowledgement deadline of each starts when it is handed over. A new publish is refused with
+   `SendQueueFull` while any waits, so none goes before them. A resumption therefore holds at
+   most 1 MiB of copies beyond what the session keeps, however much it keeps. One larger than the
+   server's new Maximum Packet Size cannot be sent (MQTT 5, 3.2.2.3.6): it is dropped from the
+   session;
 4. remembers again the QoS 2 messages it received, so that one the server sends again is not
    handed to the application twice.
 
@@ -337,7 +346,8 @@ what the server may keep. `OnConnected` tells which through `MqttConnectedInfo.A
 
 The client's kept publishes are bounded by the server's Receive Maximum (at most 65,535, and the
 client's own `MaxPublishesInFlight`), each a copy of its packet; the received QoS 2 identifiers by
-the client's 256. Without a session nothing is copied.
+the client's 256. A resumption copies them again only as they are written, at most 1 MiB at a
+time (section 5.2). Without a session nothing is copied.
 
 ## 7. The codec (amends 6.4)
 

@@ -93,6 +93,12 @@ internal sealed class ServerSession
     public long AwaySince { get; set; }
 
     /// <summary>
+    /// Gets or sets the session's place in the registry's list of away sessions, or -1 when it is not in it; changed
+    /// only by the registry, under its lock, so that removing a session from the list is one swap.
+    /// </summary>
+    public int AwayIndex { get; set; } = -1;
+
+    /// <summary>
     /// Gets or sets the deliveries parked while the client is away, in the order they were sent; <see langword="null"/>
     /// while none is.
     /// </summary>

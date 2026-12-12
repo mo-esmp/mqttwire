@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using MqttWire.Client;
 
 namespace MqttWire;
@@ -301,44 +302,77 @@ public sealed class MqttClientSession
 
     /// <summary>
     /// Takes what the session kept, for a client whose CONNACK says the server kept the session: it puts the
-    /// identifiers back in use, sends the PUBRELs and the publishes again, and remembers the received messages again.
-    /// What is handed out stays kept until its acknowledgement.
+    /// identifiers back in use, sends the PUBRELs, schedules the publishes again, and remembers the received messages
+    /// again. Nothing is copied: what is handed out stays kept until its acknowledgement, and each publish is copied
+    /// with <see cref="TryCopyForResend"/> only when it is sent.
     /// </summary>
     /// <param name="released">
     /// The identifiers of the released publishes, in the order of their PUBRECs.
     /// </param>
     /// <param name="publishes">
-    /// The kept publishes, in the order they were first written, each a copy in a buffer of
-    /// <paramref name="pool"/> with DUP set, for the send path to write and give back; the session keeps its own.
+    /// The kept publishes, in the order they were first written.
     /// </param>
     /// <param name="incoming">
     /// The identifiers of the received QoS 2 messages.
     /// </param>
-    /// <param name="pool">
-    /// The client's pool, which the copies are rented from.
-    /// </param>
-    internal void Snapshot(out ushort[] released, out KeptPublish[] publishes, out ushort[] incoming,
-        ArrayPool<byte> pool)
+    internal void Snapshot(out ushort[] released, out KeptResend[] publishes, out ushort[] incoming)
     {
         lock (_gate)
         {
             released = [.. _released];
             incoming = _incoming;
-            publishes = new KeptPublish[_publishes.Count];
+            publishes = new KeptResend[_publishes.Count];
             for (int i = 0; i < publishes.Length; i++)
             {
                 KeptPublish kept = _publishes[i];
-                byte[] copy = pool.Rent(kept.Length);
-                kept.Packet.AsSpan(0, kept.Length).CopyTo(copy);
-                copy[0] |= DupFlag;
-                publishes[i] = kept with { Packet = copy };
+                publishes[i] = new KeptResend(kept.PacketIdentifier, kept.Length, kept.QoS);
             }
         }
     }
 
     /// <summary>
-    /// Forgets everything the session kept; the copies go back to the pool.
+    /// Copies a kept publish, with DUP set, into a buffer of the client's pool, for the send path to write and give
+    /// back; the session keeps its own.
     /// </summary>
+    /// <param name="holder">
+    /// The client that calls; nothing is copied unless it still holds the session.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The publish's packet identifier.
+    /// </param>
+    /// <param name="pool">
+    /// The client's pool, which the copy is rented from.
+    /// </param>
+    /// <param name="copy">
+    /// The copy, as long as the packet or longer, when the call succeeds.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the session no longer keeps the publish, or the caller no longer holds it.
+    /// </returns>
+    internal bool TryCopyForResend(MqttWireClient holder, ushort packetIdentifier, ArrayPool<byte> pool,
+        [NotNullWhen(returnValue: true)] out byte[]? copy)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_holder, holder))
+            {
+                foreach (KeptPublish kept in _publishes)
+                {
+                    if (kept.PacketIdentifier == packetIdentifier)
+                    {
+                        copy = pool.Rent(kept.Length);
+                        kept.Packet.AsSpan(0, kept.Length).CopyTo(copy);
+                        copy[0] |= DupFlag;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        copy = null;
+        return false;
+    }
+
     private void ClearLocked()
     {
         foreach (KeptPublish publish in _publishes)

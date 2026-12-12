@@ -44,7 +44,8 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   `ExpiryInterval`, with Clean Start 1 the first time and 0 after. While connected, the client
   keeps a copy of each QoS 1 and 2 publish until its acknowledgement; on Session Present 1 it
   sends the PUBRELs it owed and those publishes again, with DUP 1, before `ConnectAsync`
-  completes: those past the server's new Receive Maximum as acknowledgements free places, and
+  completes: those past the server's new Receive Maximum, or past the 1 MiB of publishes waiting
+  to be written, as places and room are freed (a new publish meanwhile gets `SendQueueFull`), and
   none larger than its new Maximum Packet Size. A QoS 2 message it received and had no PUBREL
   for is not handed over twice.
   `MqttConnectAck.SessionPresent` says whether the server kept the session, and

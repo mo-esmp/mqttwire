@@ -227,8 +227,10 @@ The client takes part with `MqttWireClientOptions.Session`, an `MqttClientSessio
 its interval, with Clean Start 1 the first time and 0 after. It keeps a copy of each QoS 1 and 2
 publish until its PUBACK or PUBREC, and the identifier of each released one until its PUBCOMP; on
 Session Present 1 it sends those PUBRELs and those publishes again, with DUP 1, before
-`ConnectAsync` completes. Those past the server's new Receive Maximum wait, and are sent as
-acknowledgements free places; one larger than the server's new Maximum Packet Size is dropped. A QoS 2
+`ConnectAsync` completes. Those past the server's new Receive Maximum, or past the 1 MiB of
+publishes waiting to be written, wait, and are sent as acknowledgements free places and writes
+end; a new publish meanwhile gets `SendQueueFull`. One larger than the server's new Maximum
+Packet Size is dropped. A QoS 2
 publish it received and had no PUBREL for is not handed to the application again. One client
 holds a session at a time. The reconnecting client's `SessionExpiryInterval` gives it one session
 for its lifetime; on Session Present 1 it subscribes again only when the session's last

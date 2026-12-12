@@ -168,12 +168,26 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     private uint _serverMaximumPacketSize = uint.MaxValue;
 
     /// <summary>
-    /// The kept publishes of a resumed session that the server's new Receive Maximum had no room for, in the order
-    /// they were first sent, under <see cref="_gate"/>: their identifiers are in use and they count as in flight, so
-    /// no new publish goes before them, and each is sent when an acknowledgement frees a place (the design of
-    /// sessions, 5.2). <see langword="null"/> when none waits.
+    /// The kept publishes of a resumed session not yet handed to the send path, in the order they were first sent,
+    /// under <see cref="_gate"/> (the design of sessions, 5.2): their identifiers are in use and they count as in
+    /// flight. Each is copied from the session and handed over only when the server's Receive Maximum has a place
+    /// for it and the bytes waiting to be written leave room for it, within
+    /// <see cref="ClientLimits.MaxPendingPublishBytes"/>; a new publish is refused while any waits, so none goes
+    /// before them. <see langword="null"/> when none waits, which the end of a write reads without the lock.
     /// </summary>
-    private Queue<KeptPublish>? _heldResends;
+    private Queue<KeptResend>? _resends;
+
+    /// <summary>
+    /// Whether a thread is handing resends over (<see cref="ScheduleResends"/>), under <see cref="_gate"/>: one at a
+    /// time, so they go in order.
+    /// </summary>
+    private bool _schedulingResends;
+
+    /// <summary>
+    /// Whether room was freed while another thread was handing resends over, which then looks again; under
+    /// <see cref="_gate"/>.
+    /// </summary>
+    private bool _resendRoomFreed;
 
     /// <summary>
     /// The bytes of the PUBLISH packets waiting in the send path or being written. A publish adds its size under
