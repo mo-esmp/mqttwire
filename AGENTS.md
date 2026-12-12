@@ -12,7 +12,7 @@ where a message goes. [The design](docs/specs/2026-11-19-mqttwire-design.md) is 
 | `src/MqttWire.Server` | Package `MqttWire.Server`: the connection server for ASP.NET Core, and `MqttTopicRouter`, the optional table a host routes with. Uses `MqttWire`'s internals and depends on exactly its own version of it. Its internals are in `Internal/`. |
 | `tests/MqttWire.Tests` | Unit tests over the in-memory link. No network. |
 | `tests/MqttWire.Interop.Tests` | Loopback tests against MQTTnet, and of the server's WebSocket endpoint. |
-| `tests/interop-js`, `tests/MqttWire.TestHost` | The MQTT.js interop and the host it runs against. |
+| `tests/interop-js`, `tests/MqttWire.TestHost`, `tests/MqttWire.MqttNetWorker` | The MQTT.js interop, the host it runs against, and the MQTTnet client it runs beside MQTT.js in its mixed tests. |
 | `bench/MqttWire.Microbench` | BenchmarkDotNet: the codec, the client, the server's delivery encoding, the router, and comparisons with MQTTnet. |
 | `bench/MqttWire.Bench` | The idle-memory benchmark of design 6.14, with a server role and a client role in two processes. |
 | `bench/MqttWire.Probe` | The interleaved before/after probe; its `Program.cs` remarks give the build commands. |
@@ -41,7 +41,7 @@ one. `dotnet run` needs `-f`, since it does not choose between two targets.
 
 The build treats warnings as errors and enforces code style (`EnforceCodeStyleInBuild`), with the
 Meziantou, Sonar, Roslynator and xUnit analyzers, so a style slip fails the build. For the MQTT.js
-interop, build `tests/MqttWire.TestHost`, then run `npm ci` and `npm test` in `tests/interop-js`;
+interop, build `tests/MqttWire.TestHost` and `tests/MqttWire.MqttNetWorker`, then run `npm ci` and `npm test` in `tests/interop-js`;
 `MQTTWIRE_TEST_FRAMEWORK=net10.0` runs it against the host on .NET 10 instead of .NET 11.
 
 ## Design

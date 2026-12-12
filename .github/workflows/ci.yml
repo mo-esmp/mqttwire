@@ -97,6 +97,7 @@ jobs:
           cache: npm
           cache-dependency-path: tests/interop-js/package-lock.json
       - run: dotnet build tests/MqttWire.TestHost -c Release -f ${{ matrix.framework }}
+      - run: dotnet build tests/MqttWire.MqttNetWorker -c Release -f ${{ matrix.framework }}
       - run: npm ci
         working-directory: tests/interop-js
       - run: npm test

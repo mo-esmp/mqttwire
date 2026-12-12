@@ -7,8 +7,10 @@ namespace MqttWire.TestHost;
 /// A small host for the tests: every client may connect except the user name <c>refuse-me</c>, a subscription is to
 /// an exact topic, and a message published to a topic goes to every connection subscribed to it, at the lower of the
 /// publish's QoS and the QoS granted to the subscription (design 6.10). The sender gets its own message too, unless
-/// its subscription asked for No Local. A message published with the retain flag is kept as its topic's retained
-/// message and sent to a connection that subscribes afterwards, as the subscription's options say.
+/// its subscription asked for No Local. A shared subscription, <c>$share/{ShareName}/{topic}</c> of an exact topic,
+/// makes the connection a member of a group, and each message to the topic goes to one member of each group, in
+/// turn. A message published with the retain flag is kept as its topic's retained message and sent to a connection
+/// that subscribes afterwards, as the subscription's options say; a member of a group is not sent it.
 /// </summary>
 /// <remarks>
 /// The table of subscriptions, the retained messages and the fan-out are an <see cref="MqttTopicRouter"/>'s, so the
@@ -27,7 +29,7 @@ public sealed class ExactTopicHandler : IMqttWireHandler
     /// <summary>
     /// Who is subscribed to which topic.
     /// </summary>
-    private readonly MqttTopicRouter _router = new();
+    private readonly MqttTopicRouter _router = new(new MqttTopicRouterOptions { SharedSubscriptions = true });
 
     /// <summary>
     /// Accepts every client except one with the user name <see cref="RefusedUserName"/>, which is refused with
@@ -66,14 +68,15 @@ public sealed class ExactTopicHandler : IMqttWireHandler
     /// Grants a subscription to an exact topic at the QoS asked for, which the server lowers to its highest, and with
     /// the options asked for: the router sends the topic's retained message as the Retain Handling says, and keeps
     /// Retain As Published and No Local with the subscription. Subscribing again to the same topic replaces them. A
-    /// filter the router does not keep, one with a wildcard or a shared subscription, is refused with
+    /// shared subscription of an exact topic is granted the same way and makes the connection a member of its group;
+    /// no retained message is sent for it. A filter the router does not keep, one with a wildcard, is refused with
     /// <see cref="MqttReasonCode.WildcardSubscriptionsNotSupported"/> and changes nothing.
     /// </summary>
     /// <param name="connection">
     /// The subscribing connection.
     /// </param>
     /// <param name="topicFilter">
-    /// The filter, which must be an exact topic.
+    /// The filter, which must be an exact topic or a shared subscription of one.
     /// </param>
     /// <param name="options">
     /// What the client asked for the filter.
@@ -86,10 +89,11 @@ public sealed class ExactTopicHandler : IMqttWireHandler
         _router.Subscribe(connection, topicFilter, options)
             ? MqttSubscribeResult.Granted(options.QoS)
             : MqttSubscribeResult.Refuse(MqttReasonCode.WildcardSubscriptionsNotSupported,
-                "Only exact topics can be subscribed to.");
+                "Only exact topics, and shared subscriptions of them, can be subscribed to.");
 
     /// <summary>
-    /// Forgets the connection's subscription to the topic; a topic it was not subscribed to changes nothing.
+    /// Forgets the connection's subscription to the topic, or its membership of the group of a shared filter; a filter
+    /// it was not subscribed to changes nothing.
     /// </summary>
     /// <param name="connection">
     /// The connection that unsubscribed.
@@ -102,8 +106,8 @@ public sealed class ExactTopicHandler : IMqttWireHandler
 
     /// <summary>
     /// Keeps a message with the retain flag as its topic's retained message, and sends the message to every
-    /// connection subscribed to its topic, at the lower of the publish's QoS and the granted QoS; the sender gets it
-    /// too, unless its subscription asked for No Local. The message keeps its properties, unaltered, and what is left
+    /// connection subscribed to its topic and to one member of each of its groups, at the lower of the publish's QoS
+    /// and the granted QoS; the sender gets it too, unless its subscription asked for No Local. The message keeps its properties, unaltered, and what is left
     /// of its lifetime, live and retained; one whose lifetime is 0 is sent to nobody. The router copies the payload
     /// and sends with no lock held; a
     /// recipient that closed meanwhile is skipped, and one that cannot take the message (too large, evicted) is
