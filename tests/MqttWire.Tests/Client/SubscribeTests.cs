@@ -151,11 +151,144 @@ public sealed class SubscribeTests
 
         // Act
         MqttRequestResult subscribe = await harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce);
+        MqttRequestResult identified = await harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, 7);
         MqttRequestResult unsubscribe = await harness.Client.UnsubscribeAsync("a/+");
 
         // Assert
         subscribe.Status.ShouldBe(MqttRequestStatus.NotConnected);
+        identified.Status.ShouldBe(MqttRequestStatus.NotConnected);
         unsubscribe.Status.ShouldBe(MqttRequestStatus.NotConnected);
+    }
+
+    /// <summary>
+    /// Proves that a subscribe with a Subscription Identifier writes it as the one property of the SUBSCRIBE, to a
+    /// server that announced it supports them and to one that announced nothing, and completes on the SUBACK like
+    /// any other.
+    /// </summary>
+    /// <param name="connAck">
+    /// The server's CONNACK.
+    /// </param>
+    /// <param name="identifier">
+    /// The Subscription Identifier.
+    /// </param>
+    /// <param name="expected">
+    /// The SUBSCRIBE for "a/+" at QoS 1 with the packet identifier 1.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData("20 03 00 00 00", 7u, "82 0B 00 01 02 0B 07 00 03 61 2F 2B 01")]
+    [InlineData("20 05 00 00 02 29 01", 7u, "82 0B 00 01 02 0B 07 00 03 61 2F 2B 01")]
+    [InlineData("20 03 00 00 00", 128u, "82 0C 00 01 03 0B 80 01 00 03 61 2F 2B 01")]
+    [InlineData("20 05 00 00 02 29 01", 268_435_455u, "82 0E 00 01 05 0B FF FF FF 7F 00 03 61 2F 2B 01")]
+    public async Task SubscribeAsync_WithSubscriptionIdentifier_WritesItAndReturnsGrantedQoS(string connAck,
+        uint identifier, string expected)
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync(Hex.Parse(connAck));
+        ValueTask<MqttRequestResult> subscribe =
+            harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, identifier);
+        byte[] written = harness.NextPacket();
+
+        // Act
+        harness.Link.Deliver(KnownPackets.SubAck);
+        MqttRequestResult result = await subscribe;
+
+        // Assert
+        written.ShouldBe(Hex.Parse(expected));
+        result.ShouldBe(new MqttRequestResult(MqttRequestStatus.Completed, MqttReasonCode.GrantedQoS1));
+    }
+
+    /// <summary>
+    /// Proves that a subscribe with a Subscription Identifier to a server that announced it supports none fails at
+    /// once with <see cref="MqttRequestStatus.SubscriptionIdentifiersNotSupported"/>, writes nothing and uses no
+    /// packet identifier: the subscribe without one that follows is sent with the first identifier.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task SubscribeAsync_ServerAnnouncedNoSubscriptionIdentifiers_FailsAtOnceAndUsesNoPacketIdentifier()
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync(ClientPackets.ConnAckNoSubscriptionIdentifiers);
+
+        // Act
+        ValueTask<MqttRequestResult> identified = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, 7);
+        bool failedAtOnce = identified.IsCompleted;
+        MqttRequestResult result = await identified;
+        byte[] writtenByIt = harness.Link.TakeWritten();
+        ValueTask<MqttRequestResult> plain = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce);
+        byte[] writtenAfter = harness.NextPacket();
+        harness.Link.Deliver(KnownPackets.SubAck);
+        MqttRequestResult granted = await plain;
+
+        // Assert
+        failedAtOnce.ShouldBeTrue();
+        result.Status.ShouldBe(MqttRequestStatus.SubscriptionIdentifiersNotSupported);
+        result.IsSuccess.ShouldBeFalse();
+        writtenByIt.ShouldBeEmpty();
+        writtenAfter.ShouldBe(KnownPackets.Subscribe);
+        granted.GrantedQoS.ShouldBe(MqttQoS.AtLeastOnce);
+        harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a Subscription Identifier of 0 or above 268,435,455 is the caller's bug and throws, on a
+    /// connected client and on one that is not, before anything is written.
+    /// </summary>
+    /// <param name="identifier">
+    /// The Subscription Identifier.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(268_435_456u)]
+    [InlineData(uint.MaxValue)]
+    public async Task SubscribeAsync_SubscriptionIdentifierOutOfRange_ThrowsAndWritesNothing(uint identifier)
+    {
+        // Arrange
+        ClientHarness connected = await ConnectAsync();
+        ClientHarness notConnected = ClientHarness.Create();
+
+        // Act
+        Action subscribe = () => connected.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, identifier);
+        Action subscribeNotConnected =
+            () => notConnected.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, identifier);
+
+        // Assert
+        subscribe.ShouldThrow<ArgumentOutOfRangeException>().ParamName.ShouldBe("subscriptionIdentifier");
+        subscribeNotConnected.ShouldThrow<ArgumentOutOfRangeException>().ParamName.ShouldBe("subscriptionIdentifier");
+        connected.Link.TakeWritten().ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// Proves that the size judged against the server's Maximum Packet Size counts the Subscription Identifier: a
+    /// SUBSCRIBE of exactly 32 bytes is sent, and the same one with an identifier, two bytes more, fails at once
+    /// with <see cref="MqttRequestStatus.PacketTooLarge"/> and writes nothing.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task SubscribeAsync_IdentifierTakesItOverServerMaximumPacketSize_FailsAtOnce()
+    {
+        // Arrange: a filter of 24 bytes makes a SUBSCRIBE of 32.
+        ClientHarness harness = await ConnectAsync(ClientPackets.ConnAckMaximumPacketSize32);
+        string filter = new('a', 24);
+
+        // Act
+        _ = harness.Client.SubscribeAsync(filter, MqttQoS.AtLeastOnce);
+        byte[] plain = harness.NextPacket();
+        MqttRequestResult result = await harness.Client.SubscribeAsync(filter, MqttQoS.AtLeastOnce, 1);
+
+        // Assert
+        plain.Length.ShouldBe(32);
+        result.Status.ShouldBe(MqttRequestStatus.PacketTooLarge);
+        harness.Link.TakeWritten().ShouldBeEmpty();
     }
 
     /// <summary>

@@ -45,4 +45,11 @@ public enum MqttRequestStatus : byte
     /// slower than the caller; nothing was sent. Trying again once earlier writes have ended may succeed.
     /// </summary>
     SendQueueFull,
+
+    /// <summary>
+    /// The subscribe carries a Subscription Identifier and the server announced in its CONNACK that it does not
+    /// support them (Subscription Identifiers Available 0; MQTT 5, 3.2.2.3.12); nothing was sent. The same
+    /// subscribe without an identifier can be made.
+    /// </summary>
+    SubscriptionIdentifiersNotSupported,
 }

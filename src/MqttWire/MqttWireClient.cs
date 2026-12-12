@@ -160,6 +160,13 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     private MqttQoS _serverMaximumQoS;
 
     /// <summary>
+    /// Whether the server announced that it does not support subscription identifiers, from the CONNACK's
+    /// Subscription Identifiers Available (MQTT 5, 3.2.2.3.12); set with <see cref="_records"/>. Kept the other
+    /// way round from the property, so that its default and a CONNACK without the property both mean supported.
+    /// </summary>
+    private bool _serverRefusesSubscriptionIdentifiers;
+
+    /// <summary>
     /// The largest packet the server accepts, from the CONNACK's Maximum Packet Size, or
     /// <see cref="uint.MaxValue"/> when it sets none or no CONNACK has accepted the connection yet; set with
     /// <see cref="_records"/>. It limits every packet sent after the CONNACK, acknowledgements, PINGREQ and

@@ -352,10 +352,12 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// The highest QoS asked for, now and on every later connection.
     /// </param>
     /// <param name="cancellationToken">
-    /// Ends the wait for the SUBACK; see <see cref="MqttWireClient.SubscribeAsync"/>.
+    /// Ends the wait for the SUBACK; see
+    /// <see cref="MqttWireClient.SubscribeAsync(string, MqttQoS, CancellationToken)"/>.
     /// </param>
     /// <returns>
-    /// The outcome, as <see cref="MqttWireClient.SubscribeAsync"/> reports it. When there is no connection it
+    /// The outcome, as <see cref="MqttWireClient.SubscribeAsync(string, MqttQoS, CancellationToken)"/> reports it.
+    /// When there is no connection it
     /// fails at once with <see cref="MqttRequestStatus.NotConnected"/>, nothing is sent and nothing is remembered:
     /// there is no queue. Only a granted subscription (<see cref="MqttRequestResult.IsSuccess"/>) is remembered; a
     /// refused one leaves what was remembered as it was. A grant is not remembered when

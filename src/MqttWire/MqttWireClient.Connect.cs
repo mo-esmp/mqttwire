@@ -290,8 +290,8 @@ public sealed partial class MqttWireClient
             return EndStep.DisconnectAndClose;
         }
 
-        OutgoingRecords records =
-            ReadServerLimits(connAck.Properties, out MqttQoS maximumQoS, out uint maximumPacketSize);
+        OutgoingRecords records = ReadServerLimits(connAck.Properties, out MqttQoS maximumQoS,
+            out uint maximumPacketSize, out bool refusesSubscriptionIdentifiers);
         TimeSpan keepAlive = ReadKeepAliveInterval(connAck.Properties);
         MqttConnectAck ack = CreateAcceptance(connAck);
         if (!ResumeSession(connAck, records, maximumPacketSize))
@@ -306,12 +306,7 @@ public sealed partial class MqttWireClient
                 return EndStep.None;
             }
 
-            _serverMaximumQoS = maximumQoS;
-            _serverMaximumPacketSize = maximumPacketSize;
-            _phase = Phase.Connected;
-
-            // Created by the read loop, before it can finish the connection, which disposes it.
-            StartKeepAliveLocked(keepAlive);
+            BecomeConnectedLocked(maximumQoS, maximumPacketSize, refusesSubscriptionIdentifiers, keepAlive);
         }
 
         ScheduleResends(); // A resumed session's publishes go first, within the room there is.
@@ -319,6 +314,34 @@ public sealed partial class MqttWireClient
         // Set before the read loop started, and the read loop is the caller.
         _connectResult!.TrySetResult(ack);
         return EndStep.None;
+    }
+
+    /// <summary>
+    /// Records what an accepting CONNACK says the server takes and makes the connection connected; called under
+    /// <see cref="_gate"/> by the read loop, while the connection is still connecting.
+    /// </summary>
+    /// <param name="maximumQoS">
+    /// The highest QoS the server accepts.
+    /// </param>
+    /// <param name="maximumPacketSize">
+    /// The largest packet the server accepts.
+    /// </param>
+    /// <param name="refusesSubscriptionIdentifiers">
+    /// Whether the server announced that it does not support subscription identifiers.
+    /// </param>
+    /// <param name="keepAlive">
+    /// The keep-alive interval of the connection.
+    /// </param>
+    private void BecomeConnectedLocked(MqttQoS maximumQoS, uint maximumPacketSize,
+        bool refusesSubscriptionIdentifiers, TimeSpan keepAlive)
+    {
+        _serverMaximumQoS = maximumQoS;
+        _serverMaximumPacketSize = maximumPacketSize;
+        _serverRefusesSubscriptionIdentifiers = refusesSubscriptionIdentifiers;
+        _phase = Phase.Connected;
+
+        // Created by the read loop, before it can finish the connection, which disposes it.
+        StartKeepAliveLocked(keepAlive);
     }
 
     /// <summary>
@@ -607,8 +630,9 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Reads the server's limits on what the client sends from an accepting CONNACK (MQTT 5, 3.2.2.3.2, 3.2.2.3.4
-    /// and 3.2.2.3.6). Absent, they are a Receive Maximum of 65,535, QoS 2 and no packet size limit.
+    /// Reads the server's limits on what the client sends from an accepting CONNACK (MQTT 5, 3.2.2.3.2, 3.2.2.3.4,
+    /// 3.2.2.3.6 and 3.2.2.3.12). Absent, they are a Receive Maximum of 65,535, QoS 2, no packet size limit, and
+    /// subscription identifiers supported.
     /// </summary>
     /// <param name="properties">
     /// The CONNACK's validated properties.
@@ -619,12 +643,16 @@ public sealed partial class MqttWireClient
     /// <param name="maximumPacketSize">
     /// The largest packet the server accepts, or <see cref="uint.MaxValue"/> when it sets none.
     /// </param>
+    /// <param name="refusesSubscriptionIdentifiers">
+    /// Whether the server announced Subscription Identifiers Available 0; <see langword="false"/> for 1 and for a
+    /// CONNACK without the property.
+    /// </param>
     /// <returns>
     /// The connection's outgoing records, limited to the server's Receive Maximum and never more than 1,024
     /// publishes in flight.
     /// </returns>
     private static OutgoingRecords ReadServerLimits(in PropertyBlock properties, out MqttQoS maximumQoS,
-        out uint maximumPacketSize)
+        out uint maximumPacketSize, out bool refusesSubscriptionIdentifiers)
     {
         int publishLimit = properties.TryGetInteger(PropertyId.ReceiveMaximum, out uint receiveMaximum)
             ? (int)Math.Min(receiveMaximum, ClientLimits.MaxPublishesInFlight)
@@ -632,6 +660,8 @@ public sealed partial class MqttWireClient
         maximumQoS = properties.TryGetInteger(PropertyId.MaximumQoS, out uint qos) ? (MqttQoS)qos : MqttQoS.ExactlyOnce;
         maximumPacketSize =
             properties.TryGetInteger(PropertyId.MaximumPacketSize, out uint size) ? size : uint.MaxValue;
+        refusesSubscriptionIdentifiers =
+            properties.TryGetInteger(PropertyId.SubscriptionIdentifierAvailable, out uint available) && available == 0;
         return new OutgoingRecords(publishLimit);
     }
 

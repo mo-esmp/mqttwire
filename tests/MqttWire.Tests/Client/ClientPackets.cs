@@ -99,6 +99,16 @@ internal static class ClientPackets
     public static readonly byte[] ConnAckMaximumPacketSize32 = Hex.Parse("20 08 00 00 05 27 00 00 00 20");
 
     /// <summary>
+    /// An accepting CONNACK with Subscription Identifiers Available 0: the server supports none.
+    /// </summary>
+    public static readonly byte[] ConnAckNoSubscriptionIdentifiers = Hex.Parse("20 05 00 00 02 29 00");
+
+    /// <summary>
+    /// An accepting CONNACK with Subscription Identifiers Available 1, which says what an absent property says.
+    /// </summary>
+    public static readonly byte[] ConnAckSubscriptionIdentifiers = Hex.Parse("20 05 00 00 02 29 01");
+
+    /// <summary>
     /// PUBLISH at QoS 0 to "a/b" with payload "hi".
     /// </summary>
     public static readonly byte[] PublishQoS0 = Hex.Parse("30 08 00 03 61 2F 62 00 68 69");
