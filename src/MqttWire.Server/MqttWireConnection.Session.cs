@@ -516,7 +516,7 @@ public sealed partial class MqttWireConnection
         bound = CloseCause.OutgoingLimitPassed;
         int charge = delivery.Charge;
         int count = session.Waiting?.Count ?? 0;
-        long bytes = (long)session.ParkedBytes + charge;
+        long bytes = session.ParkedBytes + charge;
         link?.CountHeld(ref count, ref bytes);
         if (count >= options.MaxOutgoingMessages || bytes > options.MaxOutgoingBytes)
         {

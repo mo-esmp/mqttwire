@@ -213,7 +213,7 @@ caller could be told how the exchange ended, so a refusal in a PUBACK or PUBREC 
   once it has ended.
 - **What ends a session**, with the reason `OnClosed` gives the host's connection: Clean Start 1
   (`TakenOver`); its interval passing while the client is away (`SessionExpired`, up to one
-  sweep late); the host's `Close` (`ClosedByHost`); a parked message that would pass
+  sweep late, but a CONNECT for its client id after its interval never resumes it); the host's `Close` (`ClosedByHost`); a parked message that would pass
   `MaxOutgoingMessages` or `MaxOutgoingBytes`, which count the deliveries in flight it keeps
   while the client is away (`OutgoingLimitPassed`; `TrySend` answers `Evicted`), and a link that
   ends holding more than they allow, its deliveries in flight counted (`OutgoingLimitPassed`), or that is too
@@ -227,10 +227,13 @@ The client takes part with `MqttWireClientOptions.Session`, an `MqttClientSessio
 its interval, with Clean Start 1 the first time and 0 after. It keeps a copy of each QoS 1 and 2
 publish until its PUBACK or PUBREC, and the identifier of each released one until its PUBCOMP; on
 Session Present 1 it sends those PUBRELs and those publishes again, with DUP 1, before
-`ConnectAsync` completes, and drops the publishes past the server's new Receive Maximum. A QoS 2
+`ConnectAsync` completes. Those past the server's new Receive Maximum wait, and are sent as
+acknowledgements free places; one larger than the server's new Maximum Packet Size is dropped. A QoS 2
 publish it received and had no PUBREL for is not handed to the application again. One client
 holds a session at a time. The reconnecting client's `SessionExpiryInterval` gives it one session
-for its lifetime.
+for its lifetime; on Session Present 1 it subscribes again only when the session's last
+re-subscribe did not complete, and unsubscribes what the application unsubscribed while away or
+had no UNSUBACK for.
 
 ## 5. Properties
 

@@ -682,7 +682,7 @@ public sealed partial class MqttWireClient
         // A session keeps a copy before the send path has it, so that the acknowledgement always finds it.
         if (added is not null)
         {
-            Session?.Keep(packetIdentifier, packet.AsSpan(0, length));
+            Session?.Keep(this, packetIdentifier, packet.AsSpan(0, length));
         }
 
         // The send path writes it now or queues it, in call order, and returns the buffer once the write has ended.
@@ -851,7 +851,7 @@ public sealed partial class MqttWireClient
                 && ReferenceEquals(current, record))
             {
                 records.Remove(current);
-                Session?.Forget(packetIdentifier);
+                Session?.Forget(this, packetIdentifier);
             }
         }
     }
@@ -883,6 +883,7 @@ public sealed partial class MqttWireClient
         }
 
         RequestCompletion? completion;
+        KeptPublish held;
         lock (_gate)
         {
             // There are no records before an accepting CONNACK, so no acknowledgement can be due.
@@ -910,14 +911,22 @@ public sealed partial class MqttWireClient
             {
                 // Released with PUBREL; the identifier and the publish slot stay in use until PUBCOMP (MQTT 4.3.3).
                 OutgoingRecords.Advance(record, RecordKind.PublishQoS2AwaitingPubComp, _time.GetTimestamp());
-                Session?.MarkReleased(ack.PacketIdentifier);
+                Session?.MarkReleased(this, ack.PacketIdentifier);
                 return RecordReply(PacketType.PubRel, ack.PacketIdentifier, MqttReasonCode.Success);
             }
 
             // Read before Remove recycles the record.
             completion = record.Completion;
             records.Remove(record);
-            Session?.Forget(ack.PacketIdentifier);
+            Session?.Forget(this, ack.PacketIdentifier);
+            _ = TryTakeHeldResendLocked(records, out held);
+        }
+
+        // The place this exchange freed goes to the next publish a resumed session held back; the read loop sends it,
+        // so the held publishes go in the order they were first sent.
+        if (held.Packet is not null)
+        {
+            _ = Send(held.Packet, held.Length, SendKind.Other);
         }
 
         // A publish made with TryPublish has no completion: its exchange ends here, with nobody to tell. Otherwise the

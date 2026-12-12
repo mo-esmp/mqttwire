@@ -208,34 +208,48 @@ public sealed class MqttClientSession
     /// Keeps a copy of a QoS 1 or 2 PUBLISH the client writes, before it is handed to the send path, so that its
     /// acknowledgement always finds it.
     /// </summary>
+    /// <param name="holder">
+    /// The client that calls; nothing changes unless it still holds the session, so that a client that has ended
+    /// cannot change what its successor resumes.
+    /// </param>
     /// <param name="packetIdentifier">
     /// The publish's packet identifier.
     /// </param>
     /// <param name="packet">
     /// The whole encoded packet.
     /// </param>
-    internal void Keep(ushort packetIdentifier, ReadOnlySpan<byte> packet)
+    internal void Keep(MqttWireClient holder, ushort packetIdentifier, ReadOnlySpan<byte> packet)
     {
         byte[] copy = ArrayPool<byte>.Shared.Rent(packet.Length);
         packet.CopyTo(copy);
         lock (_gate)
         {
-            _publishes.Add(new KeptPublish(packetIdentifier, copy, packet.Length));
+            if (ReferenceEquals(_holder, holder))
+            {
+                _publishes.Add(new KeptPublish(packetIdentifier, copy, packet.Length));
+                return;
+            }
         }
+
+        ArrayPool<byte>.Shared.Return(copy);
     }
 
     /// <summary>
     /// Records a successful PUBREC: the copy goes back to the pool, and the identifier waits for PUBCOMP, behind
     /// those released before it.
     /// </summary>
+    /// <param name="holder">
+    /// The client that calls; nothing changes unless it still holds the session, so that a client that has ended
+    /// cannot change what its successor resumes.
+    /// </param>
     /// <param name="packetIdentifier">
     /// The publish's packet identifier.
     /// </param>
-    internal void MarkReleased(ushort packetIdentifier)
+    internal void MarkReleased(MqttWireClient holder, ushort packetIdentifier)
     {
         lock (_gate)
         {
-            if (RemovePublishLocked(packetIdentifier))
+            if (ReferenceEquals(_holder, holder) && RemovePublishLocked(packetIdentifier))
             {
                 _released.Add(packetIdentifier);
             }
@@ -246,13 +260,22 @@ public sealed class MqttClientSession
     /// Forgets a publish whose exchange has ended: by PUBACK, PUBCOMP or a failed PUBREC, or because it was never
     /// sent. One that is not kept changes nothing.
     /// </summary>
+    /// <param name="holder">
+    /// The client that calls; nothing changes unless it still holds the session, so that a client that has ended
+    /// cannot change what its successor resumes.
+    /// </param>
     /// <param name="packetIdentifier">
     /// The publish's packet identifier.
     /// </param>
-    internal void Forget(ushort packetIdentifier)
+    internal void Forget(MqttWireClient holder, ushort packetIdentifier)
     {
         lock (_gate)
         {
+            if (!ReferenceEquals(_holder, holder))
+            {
+                return;
+            }
+
             if (!RemovePublishLocked(packetIdentifier))
             {
                 _ = _released.Remove(packetIdentifier);

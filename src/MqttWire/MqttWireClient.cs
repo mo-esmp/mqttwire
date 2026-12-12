@@ -168,6 +168,14 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     private uint _serverMaximumPacketSize = uint.MaxValue;
 
     /// <summary>
+    /// The kept publishes of a resumed session that the server's new Receive Maximum had no room for, in the order
+    /// they were first sent, under <see cref="_gate"/>: their identifiers are in use and they count as in flight, so
+    /// no new publish goes before them, and each is sent when an acknowledgement frees a place (the design of
+    /// sessions, 5.2). <see langword="null"/> when none waits.
+    /// </summary>
+    private Queue<KeptPublish>? _heldResends;
+
+    /// <summary>
     /// The bytes of the PUBLISH packets waiting in the send path or being written. A publish adds its size under
     /// <see cref="_gate"/> before its packet is rented; the send path takes it off when the write ends, or when it
     /// drops the packet.

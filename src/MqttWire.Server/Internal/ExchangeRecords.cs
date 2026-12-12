@@ -79,7 +79,7 @@ internal sealed class ExchangeRecords
     /// Gets the bytes of the messages kept (<see cref="PendingDelivery.Charge"/> of each), which count against
     /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> until their acknowledgement; 0 when none is kept.
     /// </summary>
-    public int HeldBytes { get; private set; }
+    public long HeldBytes { get; private set; }
 
     /// <summary>
     /// Gets the number of deliveries that are still to be sent again on a resumed session's new link.
@@ -416,9 +416,16 @@ internal sealed class ExchangeRecords
         DropMessageAt(index);
         int last = --DeliveryCount;
         _deliveries[index] = _deliveries[last];
+
+        // Records that keep no messages may have outgrown the array of messages a session left in the pooled object
+        // (cleared, so it holds none): only what it holds is moved.
         if (index < _messages.Length)
         {
-            _messages[index] = _messages[last];
+            _messages[index] = last < _messages.Length ? _messages[last] : default;
+        }
+
+        if (last < _messages.Length)
+        {
             _messages[last] = default;
         }
     }

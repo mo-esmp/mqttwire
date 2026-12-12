@@ -116,10 +116,25 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     private readonly MqttClientSession? _session;
 
     /// <summary>
-    /// The filters remembered when the last connection with a session ended, which the server keeps with the
-    /// session; <see langword="null"/> before, and without a session. Under <see cref="_gate"/>.
+    /// The filters the server may keep with the session: those remembered when the last connection with a session
+    /// ended, with those whose unsubscribe was not acknowledged, and those a re-subscribe that did not complete was
+    /// granted; <see langword="null"/> for none, and without a session. Under <see cref="_gate"/>.
     /// </summary>
     private List<string>? _sessionFilters;
+
+    /// <summary>
+    /// Whether the server's session holds every remembered filter: set when a connection whose re-subscribe completed
+    /// ends, cleared when a server starts a new session. A resumed session that does not is subscribed again. Under
+    /// <see cref="_gate"/>.
+    /// </summary>
+    private bool _sessionHoldsSubscriptions;
+
+    /// <summary>
+    /// The filters unsubscribed on a connection with a session whose UNSUBACK has not come, which the server may
+    /// still keep with the session should the connection end first; <see langword="null"/> until the first. Under
+    /// <see cref="_gate"/>.
+    /// </summary>
+    private HashSet<string>? _unsubscribesInFlight;
 
     /// <summary>
     /// The connection the application's requests go to, from just before <c>OnConnected</c> until the cycle sees
@@ -420,9 +435,48 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             // its re-subscribe was unsubscribed there, so either that connection sees this filter forgotten, or this
             // call sees the connection.
             client = _current;
+            if (client is null || _session is null)
+            {
+                return client is not null ? client.UnsubscribeAsync(topicFilter, cancellationToken) : NotConnected();
+            }
+
+            // Until the UNSUBACK comes, the server may still keep the filter with the session.
+            _ = (_unsubscribesInFlight ??= new HashSet<string>(StringComparer.Ordinal)).Add(topicFilter);
         }
 
-        return client is not null ? client.UnsubscribeAsync(topicFilter, cancellationToken) : NotConnected();
+        return TrackUnsubscribeAsync(client.UnsubscribeAsync(topicFilter, cancellationToken), topicFilter);
+    }
+
+    /// <summary>
+    /// Waits for an unsubscribe made on a connection with a session, and forgets the filter among those the server
+    /// may keep once the server has answered it; an unsubscribe that ended otherwise leaves it there, so that the
+    /// resumed session is unsubscribed from it.
+    /// </summary>
+    /// <param name="unsubscribe">
+    /// The connection's unsubscribe.
+    /// </param>
+    /// <param name="topicFilter">
+    /// The topic filter.
+    /// </param>
+    /// <returns>
+    /// The unsubscribe's outcome, unchanged.
+    /// </returns>
+    /// <exception cref="OperationCanceledException">
+    /// The wait for the UNSUBACK was cancelled; the filter stays among those the server may keep.
+    /// </exception>
+    private async ValueTask<MqttRequestResult> TrackUnsubscribeAsync(ValueTask<MqttRequestResult> unsubscribe,
+        string topicFilter)
+    {
+        MqttRequestResult result = await unsubscribe.ConfigureAwait(false);
+        if (result.Status == MqttRequestStatus.Completed)
+        {
+            lock (_gate)
+            {
+                _ = _unsubscribesInFlight?.Remove(topicFilter);
+            }
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -1122,10 +1176,11 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
                     : (AttemptEnd.Failed, null);
             }
 
-            // With Session Present 1 the server kept the subscriptions: none is made again.
-            (bool resubscribed, List<string>? granted) = ack.SessionPresent
+            // With Session Present 1 the server kept the subscriptions: none is made again, unless the session was
+            // being rebuilt when its last connection ended.
+            (bool resubscribed, List<string>? granted) = ack.SessionPresent && SessionHoldsSubscriptions()
                 ? (true, TakeSessionFilters())
-                : await ResubscribeAsync(client, stop).ConfigureAwait(false);
+                : await ResubscribeAsync(client, ack.SessionPresent, stop).ConfigureAwait(false);
             if (!resubscribed)
             {
                 return (AttemptEnd.Failed, null);
@@ -1221,7 +1276,16 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         {
             lock (_gate)
             {
-                _sessionFilters = [.. _subscriptions.Keys];
+                // What the server may keep: every remembered filter, and those whose unsubscribe it did not answer.
+                List<string> filters = [.. _subscriptions.Keys];
+                if (_unsubscribesInFlight is { Count: > 0 } unsubscribed)
+                {
+                    AddMissing(filters, unsubscribed);
+                    unsubscribed.Clear();
+                }
+
+                _sessionFilters = filters;
+                _sessionHoldsSubscriptions = true;
             }
         }
 
@@ -1238,6 +1302,33 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Whether a resumed session holds every remembered filter, so that none is made again.
+    /// </summary>
+    /// <returns>
+    /// <see langword="false"/> when the server started a new session after the last connection whose re-subscribe
+    /// completed, and the re-subscribe on it did not complete.
+    /// </returns>
+    private bool SessionHoldsSubscriptions()
+    {
+        lock (_gate)
+        {
+            return _sessionHoldsSubscriptions;
+        }
+    }
+
+    /// <summary>
+    /// Adds to a list of filters those of a set it does not hold yet.
+    /// </summary>
+    /// <param name="filters">
+    /// The list, which grows.
+    /// </param>
+    /// <param name="more">
+    /// The filters to add.
+    /// </param>
+    private static void AddMissing(List<string> filters, IEnumerable<string> more) =>
+        filters.AddRange(more.Except(filters, StringComparer.Ordinal).ToList());
+
+    /// <summary>
     /// Takes the filters the server kept with a resumed session, for <see cref="PublishConnection"/>, which
     /// unsubscribes on the new connection those the application unsubscribed while it was away.
     /// </summary>
@@ -1248,18 +1339,96 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     {
         lock (_gate)
         {
-            List<string>? filters = _sessionFilters;
-            _sessionFilters = null;
-            return filters;
+            return TakeSessionFiltersLocked();
+        }
+    }
+
+    /// <summary>
+    /// Begins a re-subscribe: with a session, records that the server's session no longer holds every remembered
+    /// filter, and forgets what the server kept when it started a new session.
+    /// </summary>
+    /// <param name="sessionPresent">
+    /// Whether the server resumed the session.
+    /// </param>
+    /// <param name="remembered">
+    /// The filters to subscribe to, with their QoS, in the order they were first granted; empty for none.
+    /// </param>
+    /// <returns>
+    /// The filters a resumed session may keep, which the re-subscribe adds to what it is granted, so that those the
+    /// application forgot are unsubscribed once it completes; <see langword="null"/> for none.
+    /// </returns>
+    private List<string>? BeginResubscribe(bool sessionPresent, out KeyValuePair<string, MqttQoS>[] remembered)
+    {
+        lock (_gate)
+        {
+            if (_session is not null)
+            {
+                _sessionHoldsSubscriptions = false;
+                if (!sessionPresent)
+                {
+                    _sessionFilters = null;
+                }
+            }
+
+            remembered = [.. _subscriptions];
+            return sessionPresent ? TakeSessionFiltersLocked() : null;
+        }
+    }
+
+    /// <summary>
+    /// Takes the filters the server may keep with the session; the caller holds <see cref="_gate"/>.
+    /// </summary>
+    /// <returns>
+    /// The filters, or <see langword="null"/> for none.
+    /// </returns>
+    private List<string>? TakeSessionFiltersLocked()
+    {
+        List<string>? filters = _sessionFilters;
+        _sessionFilters = null;
+        return filters;
+    }
+
+    /// <summary>
+    /// Adds what a re-subscribe that did not complete was granted to the filters the server may keep with the
+    /// session, so that the next resumed connection unsubscribes those the application forgets meanwhile. Without a
+    /// session it does nothing.
+    /// </summary>
+    /// <param name="granted">
+    /// The filters granted, with those the resumed session was taken with, or <see langword="null"/>.
+    /// </param>
+    private void KeepSessionFilters(List<string>? granted)
+    {
+        if (_session is null || granted is null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_sessionFilters is null)
+            {
+                _sessionFilters = granted;
+            }
+            else
+            {
+                AddMissing(_sessionFilters, granted);
+            }
         }
     }
 
     /// <summary>
     /// Subscribes a new connection to every remembered filter, one after the other in the order they were first
-    /// granted. A filter the server refuses is forgotten and reported with <c>OnSubscriptionRefused</c>.
+    /// granted. A filter the server refuses is forgotten and reported with <c>OnSubscriptionRefused</c>. With a
+    /// session, a new one forgets what the server kept, and a resumed one that was being rebuilt adds what the server
+    /// may keep to what is granted, so that what the application unsubscribed is unsubscribed there; a re-subscribe
+    /// that does not complete adds what it was granted to what the server may keep, and is made again on the next
+    /// connection.
     /// </summary>
     /// <param name="client">
     /// The new connection's client.
+    /// </param>
+    /// <param name="sessionPresent">
+    /// Whether the server resumed the session.
     /// </param>
     /// <param name="stop">
     /// Stops the wait for a SUBACK.
@@ -1273,20 +1442,10 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <exception cref="OperationCanceledException">
     /// <paramref name="stop"/> was cancelled.
     /// </exception>
-    private async Task<(bool Completed, List<string>? Granted)> ResubscribeAsync(MqttWireClient client, CancellationToken stop)
+    private async Task<(bool Completed, List<string>? Granted)> ResubscribeAsync(MqttWireClient client,
+        bool sessionPresent, CancellationToken stop)
     {
-        KeyValuePair<string, MqttQoS>[] remembered;
-        lock (_gate)
-        {
-            if (_subscriptions.Count == 0)
-            {
-                return (true, null);
-            }
-
-            remembered = [.. _subscriptions];
-        }
-
-        List<string>? granted = null;
+        List<string>? granted = BeginResubscribe(sessionPresent, out KeyValuePair<string, MqttQoS>[] remembered);
 
         foreach ((string filter, MqttQoS qos) in remembered)
         {
@@ -1302,12 +1461,18 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             MqttRequestResult result = await client.SubscribeAsync(filter, qos, stop).ConfigureAwait(false);
             if (result.IsSuccess)
             {
-                (granted ??= []).Add(filter);
+                granted ??= [];
+                if (!granted.Contains(filter))
+                {
+                    granted.Add(filter);
+                }
+
                 continue;
             }
 
             if (result.Status is MqttRequestStatus.NotConnected or MqttRequestStatus.ConnectionLost)
             {
+                KeepSessionFilters(granted);
                 return (false, null);
             }
 

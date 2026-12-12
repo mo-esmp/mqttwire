@@ -199,6 +199,11 @@ host code runs on the sweep's thread. What it held goes back to the pools then. 
 session therefore holds its memory up to one sweep past its expiry. An interval of 4,294,967,295
 seconds never expires.
 
+A CONNECT for the client id of an away session that has expired, but that the sweep has not yet
+reached, ends that session the same way during its admission, before Session Present is decided:
+it is never resumed, and gets Session Present 0. Only the reclaiming of a session nobody asks for
+waits for the sweep.
+
 The server's stop ends every away session with `ServerStopping`, in the same way, and waits for
 their `OnClosed` as it waits for the connections'.
 
@@ -296,8 +301,11 @@ On a CONNACK with Session Present 1, before `ConnectAsync` completes, the client
 1. puts the kept identifiers back in use, so that no new publish takes one;
 2. sends PUBREL for each released publish, in the order the PUBRECs came;
 3. sends each kept PUBLISH again, as it was encoded with DUP 1, in the order it was first sent,
-   from a copy in the new client's pool; those past the server's new Receive Maximum are dropped
-   from the session rather than sent past it;
+   from a copy in the new client's pool. Those past the server's new Receive Maximum are not sent
+   past it: their identifiers are in use and they count as in flight, so no new publish goes
+   before them, and each is sent when an acknowledgement frees a place, its acknowledgement
+   deadline starting then. One larger than the server's new Maximum Packet Size cannot be sent
+   (MQTT 5, 3.2.2.3.6): it is dropped from the session;
 4. remembers again the QoS 2 messages it received, so that one the server sends again is not
    handed to the application twice.
 
@@ -308,6 +316,9 @@ server kept its session.
 
 A client with no session keeps nothing and copies nothing, as today.
 
+Only the client that holds the session changes it: what a client keeps, releases or forgets after
+it has released the session, to a successor that may already have taken it, is ignored.
+
 ### 5.3 The reconnecting client
 
 `MqttWireReconnectOptions.SessionExpiryInterval`, `TimeSpan.Zero` by default: over zero, the
@@ -315,8 +326,12 @@ reconnecting client makes one `MqttClientSession` for its lifetime and connects 
 it; the options its `ClientOptions` callback returns must then leave `Session` null. On a CONNACK
 with Session Present 1 it does not subscribe again: the server kept the subscriptions. A filter
 the application unsubscribed while the client was away is unsubscribed on the resumed connection
-before `OnConnected`, as one unsubscribed during a re-subscribe is today. With Session Present 0 it
-subscribes again as today. `OnConnected` tells which through `MqttConnectedInfo.Ack.SessionPresent`.
+before `OnConnected`, as one unsubscribed during a re-subscribe is today; so is one whose
+UNSUBSCRIBE was sent but had no UNSUBACK when the connection ended, since the server may still
+keep it. With Session Present 0 it subscribes again as today. A session the server started anew
+(Session Present 0) whose re-subscribe the connection's end cut short does not hold every filter:
+when it is resumed, it is subscribed again, and what that re-subscribe was granted counts among
+what the server may keep. `OnConnected` tells which through `MqttConnectedInfo.Ack.SessionPresent`.
 
 ## 6. Bounds and costs on the client
 

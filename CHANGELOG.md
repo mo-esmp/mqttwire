@@ -44,7 +44,9 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   `ExpiryInterval`, with Clean Start 1 the first time and 0 after. While connected, the client
   keeps a copy of each QoS 1 and 2 publish until its acknowledgement; on Session Present 1 it
   sends the PUBRELs it owed and those publishes again, with DUP 1, before `ConnectAsync`
-  completes, and a QoS 2 message it received and had no PUBREL for is not handed over twice.
+  completes: those past the server's new Receive Maximum as acknowledgements free places, and
+  none larger than its new Maximum Packet Size. A QoS 2 message it received and had no PUBREL
+  for is not handed over twice.
   `MqttConnectAck.SessionPresent` says whether the server kept the session, and
   `GrantedExpiryInterval` what the server uses. One client holds a session at a time; a second
   one's `ConnectAsync` throws `InvalidOperationException`. A client without a session sends the
@@ -53,8 +55,9 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   [the measurement](docs/bench/2026-12-sessions.md)).
 - **The reconnecting client keeps a session** (#43) when `MqttWireReconnectOptions.SessionExpiryInterval`
   is over zero: one `MqttClientSession` for its lifetime, used by every attempt. On Session
-  Present 1 it does not subscribe again, and unsubscribes on the new connection what the
-  application unsubscribed while it was away. The options its `ClientOptions` callback returns
+  Present 1 it does not subscribe again, unless the session's last re-subscribe was cut short,
+  and unsubscribes on the new connection what the application unsubscribed while it was away,
+  or without an UNSUBACK before the connection ended. The options its `ClientOptions` callback returns
   must then leave `Session` null.
 
 ### MqttWire.Server
@@ -165,7 +168,7 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
     new connection has `SessionPresent` true in `OnAdmit`, with the session's connection as
     `replaces`, and gets `OnClosed(SessionResumed)` once the session is its own.
   - A session ends, with one `OnClosed` for the host's connection: `SessionExpired` once its
-    interval passes, `TakenOver` for Clean Start 1, `OutgoingLimitPassed` for a waiting message
+    interval passes (a CONNECT after it never resumes it, though the sweep has not run), `TakenOver` for Clean Start 1, `OutgoingLimitPassed` for a waiting message
     past `MaxOutgoingMessages` or `MaxOutgoingBytes` (`TrySend` answers `Evicted`), or for a
     link that ends holding more than they allow, its deliveries in flight counted,
     `MessageTooLargeToSend` for one too large for the client (`TooLarge`), `ClosedByHost`,

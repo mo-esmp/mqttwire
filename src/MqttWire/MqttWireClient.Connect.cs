@@ -292,7 +292,7 @@ public sealed partial class MqttWireClient
             ReadServerLimits(connAck.Properties, out MqttQoS maximumQoS, out uint maximumPacketSize);
         TimeSpan keepAlive = ReadKeepAliveInterval(connAck.Properties);
         MqttConnectAck ack = CreateAcceptance(connAck);
-        if (!ResumeSession(connAck, records))
+        if (!ResumeSession(connAck, records, maximumPacketSize))
         {
             return EndStep.None;
         }
@@ -346,11 +346,14 @@ public sealed partial class MqttWireClient
     /// <param name="records">
     /// The connection's records.
     /// </param>
+    /// <param name="maximumPacketSize">
+    /// The CONNACK's Maximum Packet Size, <see cref="uint.MaxValue"/> for none.
+    /// </param>
     /// <returns>
     /// <see langword="true"/> to carry on; <see langword="false"/> when the connection is no longer connecting, and
     /// nothing was sent.
     /// </returns>
-    private bool ResumeSession(in ConnAckPacket connAck, OutgoingRecords records)
+    private bool ResumeSession(in ConnAckPacket connAck, OutgoingRecords records, uint maximumPacketSize)
     {
         ushort[] released = [];
         KeptPublish[] publishes = [];
@@ -379,7 +382,7 @@ public sealed partial class MqttWireClient
 
             // In place before the connection counts as connected, so a publish that sees it connected finds them.
             _records = records;
-            publishes = PutKeptInUse(records, released, publishes, now);
+            publishes = PutKeptInUse(records, released, publishes, maximumPacketSize, now);
         }
 
         SendResumed(released, publishes);
@@ -388,8 +391,10 @@ public sealed partial class MqttWireClient
 
     /// <summary>
     /// Puts the identifiers of a resumed session's publishes back in use, in the new connection's records, with the
-    /// phase each had; called under the client's lock. The publishes past the server's new Receive Maximum are
-    /// dropped from the session, not sent past it.
+    /// phase each had; called under the client's lock. A publish larger than the server's new Maximum Packet Size
+    /// cannot be sent (MQTT 5, 3.2.2.3.6): it is dropped from the session. Those past the server's new Receive
+    /// Maximum are not sent past it: they wait in <see cref="_heldResends"/>, counted as in flight, for
+    /// acknowledgements to free places.
     /// </summary>
     /// <param name="records">
     /// The new connection's records, empty.
@@ -400,39 +405,99 @@ public sealed partial class MqttWireClient
     /// <param name="publishes">
     /// The copies of the kept publishes.
     /// </param>
+    /// <param name="maximumPacketSize">
+    /// The server's new Maximum Packet Size.
+    /// </param>
     /// <param name="now">
     /// The time, a timestamp of the client's clock.
     /// </param>
     /// <returns>
-    /// The publishes to send again: all of them, or those the Receive Maximum has room for.
+    /// The publishes to send now: those that fit, as many as the Receive Maximum has room for.
     /// </returns>
-    private KeptPublish[] PutKeptInUse(OutgoingRecords records, ushort[] released, KeptPublish[] publishes, long now)
+    private KeptPublish[] PutKeptInUse(OutgoingRecords records, ushort[] released, KeptPublish[] publishes,
+        uint maximumPacketSize, long now)
     {
         foreach (ushort identifier in released)
         {
             records.AddKept(identifier, RecordKind.PublishQoS2AwaitingPubComp, now);
         }
 
+        int sent = 0;
         for (int i = 0; i < publishes.Length; i++)
         {
-            if (records.PublishesInFlight >= records.PublishLimit)
+            KeptPublish publish = publishes[i];
+            if ((uint)publish.Length > maximumPacketSize)
             {
-                for (int j = i; j < publishes.Length; j++)
-                {
-                    Session!.Forget(publishes[j].PacketIdentifier); // Kept publishes come only from a session.
-                }
-
-                ReturnCopies(publishes, from: i);
-                return publishes[..i];
+                Session!.Forget(this, publish.PacketIdentifier); // Kept publishes come only from a session.
+                _pool.Return(publish.Packet);
+                continue;
             }
 
-            RecordKind kind = publishes[i].QoS == MqttQoS.AtLeastOnce
+            RecordKind kind = publish.QoS == MqttQoS.AtLeastOnce
                 ? RecordKind.PublishQoS1
                 : RecordKind.PublishQoS2AwaitingPubRec;
-            records.AddKept(publishes[i].PacketIdentifier, kind, now);
+            if (records.PublishesInFlight >= records.PublishLimit)
+            {
+                // Not sent yet, so its acknowledgement deadline has not begun: it begins when it is sent.
+                records.AddKept(publish.PacketIdentifier, kind, long.MaxValue);
+                (_heldResends ??= new Queue<KeptPublish>()).Enqueue(publish);
+                continue;
+            }
+
+            records.AddKept(publish.PacketIdentifier, kind, now);
+            publishes[sent++] = publish;
         }
 
-        return publishes;
+        return sent == publishes.Length ? publishes : publishes[..sent];
+    }
+
+    /// <summary>
+    /// Takes the next held publish of a resumed session when an acknowledgement has freed a place in the server's
+    /// Receive Maximum, and starts its acknowledgement deadline; called under the client's lock.
+    /// </summary>
+    /// <param name="records">
+    /// The connection's records.
+    /// </param>
+    /// <param name="publish">
+    /// The publish to send, with DUP set, when the call succeeds; the caller hands it to the send path.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when none is held, or the window is still full.
+    /// </returns>
+    private bool TryTakeHeldResendLocked(OutgoingRecords records, out KeptPublish publish)
+    {
+        if (_heldResends is not { Count: > 0 } held || records.PublishesInFlight - held.Count >= records.PublishLimit)
+        {
+            publish = default;
+            return false;
+        }
+
+        publish = held.Dequeue();
+        if (records.TryGet(publish.PacketIdentifier, out OutgoingRecord? record))
+        {
+            OutgoingRecords.Advance(record, record.Kind, _time.GetTimestamp());
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Gives back the copies of the held publishes of a resumed session when the connection ends; the session still
+    /// keeps them, for the next connection.
+    /// </summary>
+    private void ReturnHeldResends()
+    {
+        Queue<KeptPublish>? held;
+        lock (_gate)
+        {
+            held = _heldResends;
+            _heldResends = null;
+        }
+
+        while (held?.TryDequeue(out KeptPublish publish) == true)
+        {
+            _pool.Return(publish.Packet);
+        }
     }
 
     /// <summary>

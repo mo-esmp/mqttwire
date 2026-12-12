@@ -123,7 +123,7 @@ internal sealed class ServerSession
     /// Gets the bytes the session holds against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> while away: the
     /// parked deliveries and the messages kept for the deliveries in flight.
     /// </summary>
-    public int ParkedBytes => WaitingBytes + (Records?.HeldBytes ?? 0);
+    public long ParkedBytes => WaitingBytes + (Records?.HeldBytes ?? 0);
 
     /// <summary>
     /// Gets a value indicating whether the client is away: the session lives and no link runs it.

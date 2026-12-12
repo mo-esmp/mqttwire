@@ -503,7 +503,7 @@ public sealed class MqttWireServer
             bool accepted = false;
             try
             {
-                MqttWireConnection? existing = Registry.Find(connection.ClientId);
+                MqttWireConnection? existing = FindForAdmission(connection.ClientId);
                 ServerSession? session = existing?.Session;
                 connection.MarkResuming(session is not null && !connection.AsksCleanStart && CanResume(session));
                 if (existing is null && Options.MaxConnections is int maxConnections
@@ -538,6 +538,45 @@ public sealed class MqttWireServer
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Finds the connection a client id is taken by, for an admission; an away session whose interval has passed
+    /// and that the sweep has not reached yet is ended now, with <see cref="CloseCause.SessionExpired"/>, so that
+    /// it is never resumed (only reclaiming the memory of one nobody asks for waits for the sweep). The caller holds
+    /// the registry's lock.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id.
+    /// </param>
+    /// <returns>
+    /// The connection, or <see langword="null"/> when the id is free, an expired session's included.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The clock threw; nothing changed.
+    /// </exception>
+    private MqttWireConnection? FindForAdmission(string clientId)
+    {
+        MqttWireConnection? existing = Registry.Find(clientId);
+        if (existing?.Session is not { } session)
+        {
+            return existing;
+        }
+
+        long now = Time.GetTimestamp();
+        bool expired;
+        lock (session.Gate)
+        {
+            expired = session.HasExpired(now, Time.TimestampFrequency);
+        }
+
+        if (!expired)
+        {
+            return existing;
+        }
+
+        _ = EndAwaySession(session, CloseCause.SessionExpired);
+        return Registry.Find(clientId);
     }
 
     /// <summary>

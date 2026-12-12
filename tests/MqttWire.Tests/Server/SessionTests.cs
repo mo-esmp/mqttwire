@@ -670,12 +670,12 @@ public sealed class SessionTests
     public async Task ConnectionLost_InFlightMessagesPastMaxOutgoingBytes_EndsTheSession()
     {
         // Arrange
-        ServerHarness harness = CreateHarness(static options => options.MaxOutgoingBytes = 10_000);
+        ServerHarness harness = CreateHarness(static options => options.MaxOutgoingBytes = 65_536);
         TestConnection first = ConnectWithSession(harness, cleanStart: true);
         MqttWireConnection handle = first.Connection.ShouldNotBeNull();
         for (int i = 0; i < 3; i++)
         {
-            handle.TrySend(ServerHarness.Topic, new byte[4_000], MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+            handle.TrySend(ServerHarness.Topic, new byte[30_000], MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
         }
 
         Task<MqttCloseReason> closed = WhenClosed(harness, handle);
@@ -752,6 +752,37 @@ public sealed class SessionTests
         // Assert
         written.ShouldBe([.. s_connAckSessionPresent, .. ServerPackets.Delivery(MqttQoS.AtLeastOnce, 2, "s"u8)]);
         handle.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a session whose interval has passed is not resumed though the sweep has not reached it yet: the
+    /// CONNECT with Clean Start 0 gets Session Present 0, and the host is told the old session expired.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Connect_CleanStart0PastTheIntervalBeforeTheSweep_StartsEmpty()
+    {
+        // Arrange
+        ServerHarness harness = CreateHarness();
+        TestConnection first = ConnectWithSession(harness, cleanStart: true, expiry: 1);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+        Task<MqttCloseReason> closed = WhenClosed(harness, handle);
+        harness.Advance(TimeSpan.FromMilliseconds(1_500));
+        bool keptBefore = harness.Server.TryGetConnection("c1", out _);
+
+        // Act
+        TestConnection second = harness.Accept();
+        second.Deliver(ConnectFor(cleanStart: false, expiry: 1));
+
+        // Assert
+        keptBefore.ShouldBeTrue();
+        second.TakeWritten().ShouldBe(ServerPackets.ConnAck);
+        second.Connection.ShouldNotBeNull().SessionPresent.ShouldBeFalse();
+        (await closed.Within("OnClosed of the expired session")).ShouldBe(MqttCloseReason.SessionExpired);
     }
 
     /// <summary>

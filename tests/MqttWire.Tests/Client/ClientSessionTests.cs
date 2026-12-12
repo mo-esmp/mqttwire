@@ -270,6 +270,99 @@ public sealed class ClientSessionTests
     }
 
     /// <summary>
+    /// Proves that kept publishes past the server's new Receive Maximum are not dropped: the window's one place takes
+    /// the first, and the second is sent again, with DUP 1, only once the first's PUBACK has freed the place.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionPresent1PastTheNewReceiveMaximum_SendsTheRestAsPlacesFree()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = await ConnectedAsync(session);
+        _ = first.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+        _ = first.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+        await LoseConnectionAsync(first);
+        CountingPool pool = new();
+        ClientHarness second = ClientHarness.Create(pool: pool, session: session);
+        await second.ConnectAsync(Hex.Parse("20 06 01 00 03 21 00 01"));
+        _ = second.NextPacket();
+        byte[] sentFirst = second.NextPacket();
+        int writes = second.Link.WriteCount;
+
+        // Act
+        second.Link.Deliver(ClientPackets.PubAck1);
+        await second.Link.WhenWrittenAsync(writes + 1).Within("The held publish");
+        byte[] sentSecond = second.NextPacket();
+        await LoseConnectionAsync(second);
+
+        // Assert
+        sentFirst.ShouldBe(s_publishQoS1Dup);
+        sentSecond.ShouldBe(Hex.Parse("3A 0A 00 03 61 2F 62 00 02 00 68 69"));
+        session.KeptCount.ShouldBe(1);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a kept publish larger than the server's new Maximum Packet Size is not sent again, but dropped
+    /// from the session (MQTT 5, 3.2.2.3.6), and that its copy goes back to the pool.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionPresent1KeptPublishPastTheNewMaximumPacketSize_DropsIt()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = await ConnectedAsync(session);
+        _ = first.Client.PublishAsync("a/b", s_hi, MqttQoS.AtLeastOnce);
+        await LoseConnectionAsync(first);
+        CountingPool pool = new();
+        ClientHarness second = ClientHarness.Create(pool: pool, session: session);
+
+        // Act
+        await second.ConnectAsync(Hex.Parse("20 08 01 00 05 27 00 00 00 0B"));
+        _ = second.NextPacket();
+        _ = second.Client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce);
+
+        // Assert
+        second.NextPacket().ShouldBe(ClientPackets.PublishQoS0);
+        session.KeptCount.ShouldBe(0);
+        await LoseConnectionAsync(second);
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a client that no longer holds the session cannot change it: what it keeps or forgets after it
+    /// released the session to another client is ignored.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Keep_ByAClientThatReleasedTheSession_ChangesNothing()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        await using MqttWireClient finished = ClientHarness.Create().Client;
+        await using MqttWireClient successor = ClientHarness.Create().Client;
+        session.TryAcquire(finished).ShouldBeTrue();
+        session.Release(finished);
+        session.TryAcquire(successor).ShouldBeTrue();
+        session.Keep(successor, 1, s_publishQoS1Dup);
+
+        // Act
+        session.Keep(finished, 2, s_publishQoS1Dup);
+        session.Forget(finished, 1);
+
+        // Assert
+        session.KeptCount.ShouldBe(1);
+    }
+
+    /// <summary>
     /// Connects a client with a session, and takes its CONNECT.
     /// </summary>
     /// <param name="session">
