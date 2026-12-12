@@ -309,8 +309,10 @@ On a CONNACK with Session Present 1, before `ConnectAsync` completes, the client
    the new client's pool, only when it is handed to the send path: when the server's new Receive
    Maximum has a place for it, and the bytes waiting to be written leave room for it within the
    1 MiB a stalled link may hold, which its own bytes then join until its write ends. The rest
-   wait, as identifiers and sizes, and go as acknowledgements free places and writes end; the
-   acknowledgement deadline of each starts when it is handed over. A new publish is refused with
+   wait, as identifiers and sizes, and go as acknowledgements free places and writes end; a
+   write's bytes count as given back only once its buffer is back in the pool, so that whichever
+   of the two takes the room rents the next copy after it. The acknowledgement deadline of each
+   starts when it is handed over. A new publish is refused with
    `SendQueueFull` while any waits, so none goes before them. A resumption therefore holds at
    most 1 MiB of copies beyond what the session keeps, however much it keeps. One larger than the
    server's new Maximum Packet Size cannot be sent (MQTT 5, 3.2.2.3.6): it is dropped from the
@@ -345,10 +347,13 @@ before `OnConnected`, as one unsubscribed during a re-subscribe is today; so is 
 UNSUBSCRIBE was sent but had no UNSUBACK when the connection ended, since the server may still
 keep it. Every UNSUBSCRIBE of a connection is counted for that, each on its own: those the
 application makes, two of one filter included, and those the resumed connection makes itself.
-With Session Present 0 it subscribes again as today. A session the server started anew
+The client forgets an ended connection in the same hold of its lock in which it notes what the
+session may keep, so that an unsubscribe made as the connection ends either finds the connection,
+and is counted, or finds its filter noted. With Session Present 0 it subscribes again as today. A session the server started anew
 (Session Present 0) whose re-subscribe the connection's end cut short does not hold every filter:
 when it is resumed, it is subscribed again, and what that re-subscribe was granted counts among
-what the server may keep. `OnConnected` tells which through `MqttConnectedInfo.Ack.SessionPresent`.
+what the server may keep; so does the filter whose SUBSCRIBE was sent and had no SUBACK when the
+connection ended, since the server may have made the subscription. `OnConnected` tells which through `MqttConnectedInfo.Ack.SessionPresent`.
 
 ## 6. Bounds and costs on the client
 

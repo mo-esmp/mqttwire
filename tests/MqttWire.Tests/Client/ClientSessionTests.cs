@@ -348,12 +348,14 @@ public sealed class ClientSessionTests
         // Besides the copies, the client holds its small buffers: the read loop's receive buffer, a few KiB.
         peakWhileHeld.ShouldBeLessThanOrEqualTo(ClientLimits.MaxPendingPublishBytes + 16_384);
         refused.Status.ShouldBe(MqttRequestStatus.SendQueueFull);
-        second.Client.PendingPublishBytes.ShouldBe(0);
         session.KeptCount.ShouldBe(32);
 
         // Also while the rest went out: each copy is made once the buffer of the write that ended is back.
         pool.PeakBytesOutstanding.ShouldBeLessThanOrEqualTo(ClientLimits.MaxPendingPublishBytes + 16_384);
         await LoseConnectionAsync(second);
+
+        // Read once the send path has ended: a write's bytes are given back after its buffer.
+        second.Client.PendingPublishBytes.ShouldBe(0);
         pool.Outstanding.ShouldBe(0);
     }
 
@@ -414,6 +416,68 @@ public sealed class ClientSessionTests
         kept.ShouldBeFalse();
         forgotten.ShouldBeFalse();
         session.KeptCount.ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that the room a publish's write gives back counts only once its buffer is back in the pool: a PUBACK
+    /// that comes while the buffer is being returned frees a place in the Receive Maximum, and the next kept publish
+    /// is still copied only after the return, so that the copies stay within the pending bytes.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionPresent1AcknowledgedAsAWriteEnds_CopiesAgainOnlyOnceTheBufferIsBack()
+    {
+        // Arrange
+        const int PacketSize = 65_536;
+        byte[] payload = new byte[PacketSize - 12];
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = await ConnectedAsync(session);
+        for (int i = 0; i < 32; i++)
+        {
+            _ = first.Client.PublishAsync("a/b", payload, MqttQoS.AtLeastOnce);
+        }
+
+        await LoseConnectionAsync(first);
+        CountingPool pool = new();
+        using ManualResetEventSlim handled = new();
+        ClientHarness second = ClientHarness.Create(
+            pool: pool,
+            onMessage: (in MqttPublish _) => handled.Set(),
+            session: session);
+        Task<MqttConnectAck> connect = second.Client.ConnectAsync();
+        second.Link.HoldWrites();
+        second.Link.Deliver(ClientPackets.ConnAckSessionPresent);
+        await connect.Within("The resumed connect");
+        int written = second.Link.WriteCount;
+        int armed = 1;
+        bool handledInTime = true;
+
+        // The first publish's buffer is on its way back to the pool: its PUBACK comes now, and the message behind it
+        // tells that the read loop has handled the PUBACK.
+        pool.Returning = array =>
+        {
+            if (array.Length >= PacketSize && Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                second.Link.Deliver([.. ClientPackets.PubAck1, .. ClientPackets.PublishQoS0]);
+                handledInTime = handled.Wait(TimeSpan.FromSeconds(30));
+            }
+        };
+
+        // Act
+        second.Link.CompleteHeldWrites();
+        await second.Link.WhenWrittenAsync(written + 32);
+
+        // Assert
+        handledInTime.ShouldBeTrue();
+        Volatile.Read(ref armed).ShouldBe(0);
+
+        // Besides the copies, the client holds its small buffers: the read loop's receive buffer, a few KiB.
+        pool.PeakBytesOutstanding.ShouldBeLessThanOrEqualTo(ClientLimits.MaxPendingPublishBytes + 16_384);
+        session.KeptCount.ShouldBe(31);
+        await LoseConnectionAsync(second);
+        pool.Outstanding.ShouldBe(0);
     }
 
     /// <summary>

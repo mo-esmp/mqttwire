@@ -293,6 +293,13 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     internal bool HoldsGate => _gate.IsHeldByCurrentThread;
 
     /// <summary>
+    /// Gets or sets a callback that runs on the connection cycle when a connection's end has been seen, just before
+    /// the client forgets the connection and notes what its session may keep, for the tests of what an application
+    /// does at that moment; or <see langword="null"/>.
+    /// </summary>
+    internal Action? EndingConnection { get; set; }
+
+    /// <summary>
     /// Starts the connection cycle: the first attempt is made at once, and failures are retried after the
     /// back-off.
     /// </summary>
@@ -1326,21 +1333,17 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             stopping = true;
         }
 
-        _current = null;
-        if (_session is not null)
+        EndingConnection?.Invoke();
+        lock (_gate)
         {
-            lock (_gate)
+            // Forgotten in the hold that notes what the session may keep: an unsubscribe before it finds the
+            // connection and is counted for it, and one after it finds its filter noted.
+            _current = null;
+            if (_session is not null)
             {
-                // What the server may keep: every remembered filter, and those whose unsubscribe it did not answer.
-                List<string> filters = [.. _subscriptions.Keys];
-                if (_unsubscribesInFlight is { Count: > 0 } unsubscribed)
-                {
-                    AddMissing(filters, unsubscribed.Keys);
-                    unsubscribed.Clear();
-                }
-
+                _sessionFilters = SessionSnapshot(_subscriptions, _unsubscribesInFlight);
+                _unsubscribesInFlight?.Clear();
                 _sessionConnectionsEnded++;
-                _sessionFilters = filters;
                 _sessionHoldsSubscriptions = true;
             }
         }
@@ -1364,6 +1367,45 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <see langword="false"/> when the server started a new session after the last connection whose re-subscribe
     /// completed, and the re-subscribe on it did not complete.
     /// </returns>
+    /// <summary>
+    /// Notes the filters the server may keep with the session when a connection ends: every remembered filter, in
+    /// the order of the subscriptions, then those whose unsubscribe the server did not answer and that are not
+    /// remembered again. The caller holds <see cref="_gate"/>, so the list is made in one piece, sized for both.
+    /// </summary>
+    /// <param name="subscriptions">
+    /// The remembered subscriptions.
+    /// </param>
+    /// <param name="unsubscribed">
+    /// The filters whose unsubscribe had no answer, each with the number of its unsubscribes; or
+    /// <see langword="null"/>. It is left as it is.
+    /// </param>
+    /// <returns>
+    /// The filters, each once.
+    /// </returns>
+    internal static List<string> SessionSnapshot(OrderedDictionary<string, MqttQoS> subscriptions,
+        Dictionary<string, int>? unsubscribed)
+    {
+        List<string> filters = new(subscriptions.Count + (unsubscribed?.Count ?? 0));
+        filters.AddRange(subscriptions.Keys);
+        if (unsubscribed is null)
+        {
+            return filters;
+        }
+
+        // Both tables hold each filter once, so one that is not remembered is not in the list yet.
+        foreach (string filter in unsubscribed.Keys)
+        {
+            if (subscriptions.ContainsKey(filter))
+            {
+                continue;
+            }
+
+            filters.Add(filter);
+        }
+
+        return filters;
+    }
+
     private bool SessionHoldsSubscriptions()
     {
         lock (_gate)
@@ -1529,6 +1571,13 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
 
             if (result.Status is MqttRequestStatus.NotConnected or MqttRequestStatus.ConnectionLost)
             {
+                // A SUBSCRIBE that was sent may have reached the server, which then keeps the filter with the
+                // session whether its SUBACK came or not; with NotConnected nothing was sent.
+                if (result.Status == MqttRequestStatus.ConnectionLost && kept?.Contains(filter) != true)
+                {
+                    (granted ??= []).Add(filter);
+                }
+
                 KeepSessionFilters(granted);
                 return (false, null);
             }

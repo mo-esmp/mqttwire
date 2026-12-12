@@ -59,7 +59,8 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   is over zero: one `MqttClientSession` for its lifetime, used by every attempt. On Session
   Present 1 it does not subscribe again, unless the session's last re-subscribe was cut short,
   and unsubscribes on the new connection what the application unsubscribed while it was away,
-  or without an UNSUBACK before the connection ended. The options its `ClientOptions` callback returns
+  or without an UNSUBACK before the connection ended, a filter whose re-subscribe had no SUBACK
+  included. The options its `ClientOptions` callback returns
   must then leave `Session` null.
 
 ### MqttWire.Server

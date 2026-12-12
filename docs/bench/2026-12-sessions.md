@@ -279,3 +279,35 @@ alone, interleaved, in µs:
 
 The two agree within each run's error of about 0.021 µs: the 994 ns of the first run was the
 outlier. The change costs the client nothing these benchmarks can see.
+
+## 8. The third review: what the reconnecting client notes when a connection ends
+
+When a connection with a session ends, the reconnecting client notes, under its lock, the filters
+the server may keep: every remembered one, and those whose unsubscribe had no answer. With even
+one such unsubscribe it built a hash set over all the remembered filters to leave out the
+duplicates, made a temporary list of the rest and grew the list it had just filled. Both tables
+hold each filter once, so the list is now made in one piece, sized for both, and a filter whose
+unsubscribe had no answer is added unless it is remembered again.
+
+**The commits.** "Before" is 4d3d64d's code, moved unchanged into the method the benchmark calls
+(`MqttWireReconnectingClient.SessionSnapshot`); "after" is the working tree that became the next
+commit. Both were built and run from the branch's worktree, before first, on 2026-12-12: before
+ended at 14:48 UTC, after at 14:53 UTC, with nothing else building. .NET SDK 11.0.101
+for both; the same machine, BenchmarkDotNet and runtimes as section 2.
+
+`SessionSnapshotBenchmarks.Reconnecting_SessionSnapshot`, new, with `--both-runtimes`:
+`Remembered` filters, and `Unanswered` unsubscribes, of which the second is of a filter that is
+remembered as well.
+
+| Remembered | Unanswered | Before, .NET 10 | After, .NET 10 | Before, .NET 11 | After, .NET 11 | Allocated before | Allocated after |
+|---|---|---|---|---|---|---|---|
+| 16 | 0 | 46.38 ns | 43.77 ns | 26.82 ns | 27.40 ns | 184 B | 184 B |
+| 16 | 1 | 249.80 ns | 47.29 ns | 251.82 ns | 34.02 ns | 1,184 B | 192 B |
+| 16 | 2 | 254.31 ns | 51.43 ns | 248.73 ns | 38.40 ns | 1,184 B | 200 B |
+| 4,095 | 0 | 8,990.38 ns | 8,711.04 ns | 5,022.85 ns | 4,936.90 ns | 32,816 B | 32,816 B |
+| 4,095 | 1 | 56,660.72 ns | 8,820.06 ns | 51,038.06 ns | 5,609.47 ns | 195,960 B | 32,824 B |
+| 4,095 | 2 | 56,258.32 ns | 8,860.37 ns | 50,549.06 ns | 5,766.57 ns | 195,960 B | 32,832 B |
+
+The allocations are the same on both runtimes. With no unanswered unsubscribe nothing changed.
+With one, the 4,095 remembered filters cost 191.4 KiB and about 51 to 57 µs of the lock before,
+and 32.1 KiB and 6 to 9 µs after: the list alone, 8 bytes more for each filter added.
