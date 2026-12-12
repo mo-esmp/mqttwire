@@ -231,6 +231,139 @@ public sealed class TopicRouterTests
     }
 
     /// <summary>
+    /// Proves that every subscriber is written the Subscription Identifier of its own subscription, and one that
+    /// subscribed without an identifier none, for a client's message and for a message of the host's.
+    /// </summary>
+    [Fact]
+    public void Publish_SubscriptionsWithIdentifiers_EachSubscriberIsWrittenItsOwn()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (TestConnection firstLink, MqttWireConnection first) = Open(harness, "c1");
+        (TestConnection secondLink, MqttWireConnection second) = Open(harness, "c2");
+        (TestConnection thirdLink, MqttWireConnection third) = Open(harness, "c3");
+        router.Subscribe(first, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 7))
+            .ShouldBeTrue();
+        router.Subscribe(second, Topic, new MqttSubscribeOptions(MqttQoS.AtLeastOnce, subscriptionIdentifier: 128))
+            .ShouldBeTrue();
+        router.Subscribe(third, Topic, new MqttSubscribeOptions(MqttQoS.AtLeastOnce)).ShouldBeTrue();
+
+        // Act
+        int fromAClient = router.Publish(Publish(MqttQoS.AtLeastOnce));
+        int fromTheHost = router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+
+        // Assert
+        fromAClient.ShouldBe(3);
+        fromTheHost.ShouldBe(3);
+        byte[] seven = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x07], s_hi);
+        firstLink.TakeWritten().ShouldBe([.. seven, .. seven]);
+        secondLink.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, 1, [0x0B, 0x80, 0x01], s_hi),
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x80, 0x01], s_hi),
+        ]);
+        thirdLink.TakeWritten().ShouldBe(
+            [.. ServerPackets.Delivery(MqttQoS.AtLeastOnce, packetIdentifier: 1, s_hi), .. ServerPackets.Delivery(s_hi)]);
+    }
+
+    /// <summary>
+    /// Proves that subscribing again to the same topic replaces the Subscription Identifier, that subscribing again
+    /// without one clears it (MQTT 5, 3.8.4), and that the overload with a QoS alone clears it too: the next
+    /// message carries what the last subscribe gave, and the subscriber is counted once.
+    /// </summary>
+    [Fact]
+    public void Subscribe_SameTopicAgain_ReplacesOrClearsTheIdentifier()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+
+        // Act
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 7));
+        router.Publish(Publish(MqttQoS.AtMostOnce));
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 9));
+        router.Publish(Publish(MqttQoS.AtMostOnce));
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce));
+        router.Publish(Publish(MqttQoS.AtMostOnce));
+        router.Subscribe(connection, Topic,
+            new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 268_435_455));
+        router.Publish(Publish(MqttQoS.AtMostOnce));
+        router.Subscribe(connection, Topic, MqttQoS.AtMostOnce);
+        router.Publish(Publish(MqttQoS.AtMostOnce));
+
+        // Assert
+        link.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x07], s_hi),
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x09], s_hi),
+            .. ServerPackets.Delivery(s_hi),
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0xFF, 0xFF, 0xFF, 0x7F], s_hi),
+            .. ServerPackets.Delivery(s_hi),
+        ]);
+        router.CountSubscribers("a/b"u8).ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that options whose QoS the host lowered with <see cref="MqttSubscribeOptions.WithQoS"/> keep their
+    /// Subscription Identifier in the router: the subscriber is sent at the lowered QoS, with the identifier.
+    /// </summary>
+    [Fact]
+    public void Subscribe_OptionsLoweredWithWithQoS_KeepTheIdentifier()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+        MqttSubscribeOptions asked = new(MqttQoS.ExactlyOnce, noLocal: true, subscriptionIdentifier: 7);
+
+        // Act
+        bool subscribed = router.Subscribe(connection, Topic, asked.WithQoS(MqttQoS.AtMostOnce));
+        int taken = router.Publish(Publish(MqttQoS.ExactlyOnce));
+
+        // Assert
+        subscribed.ShouldBeTrue();
+        taken.ShouldBe(1);
+        link.TakeWritten().ShouldBe(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x07], s_hi));
+    }
+
+    /// <summary>
+    /// Proves where the Subscription Identifier of a subscription lies in a client's publish that the router sends
+    /// on with its lifetime and its properties: behind the Message Expiry Interval and before the properties, which
+    /// are the publish's own, unaltered, and shared with a subscriber that has no identifier.
+    /// </summary>
+    [Fact]
+    public void PublishFrom_PublishWithPropertiesToASubscriptionWithAnIdentifier_WritesItBetweenTheLifetimeAndThem()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (_, MqttWireConnection publisher) = Open(harness, "c0");
+        (TestConnection identifiedLink, MqttWireConnection identified) = Open(harness, "c1");
+        (TestConnection plainLink, MqttWireConnection plain) = Open(harness, "c2");
+        router.Subscribe(identified, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 7))
+            .ShouldBeTrue();
+        router.Subscribe(plain, Topic, MqttQoS.AtMostOnce).ShouldBeTrue();
+        byte[] packet = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
+            [0x02, 0x00, 0x00, 0x00, 0x3C, .. ServerPackets.EveryPropertyBytes], "hi"u8);
+
+        // Act
+        int taken = router.PublishFrom(publisher, Decode(packet));
+
+        // Assert: 34 bytes of properties with the identifier's 2, and 32 without.
+        taken.ShouldBe(2);
+        identifiedLink.TakeWritten().ShouldBe(
+        [
+            .. Hex.Parse("30 2A 00 03 61 2F 62 22 02 00 00 00 3C 0B 07"), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69,
+        ]);
+        plainLink.TakeWritten().ShouldBe(
+        [
+            .. Hex.Parse("30 28 00 03 61 2F 62 20 02 00 00 00 3C"), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69,
+        ]);
+    }
+
+    /// <summary>
     /// Proves that the connection named as the exception does not get the message although it is subscribed, and
     /// is not counted, while the other subscribers get it.
     /// </summary>

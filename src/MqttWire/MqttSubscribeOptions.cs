@@ -88,19 +88,14 @@ public readonly struct MqttSubscribeOptions
     public MqttQoS QoS => (MqttQoS)(_value & SubscribeCodec.QosMask);
 
     /// <summary>
-    /// Gets what a subscription keeps of the options for as long as it lasts, in one byte: the QoS in bits 0 and 1,
-    /// No Local in bit 2 and Retain As Published in bit 3, as they lie in the byte of a SUBSCRIBE. The Retain
-    /// Handling is not in it: it matters only at the moment of the subscribe.
-    /// </summary>
-    internal byte SubscriptionBits =>
-        (byte)(_value & (SubscribeCodec.QosMask | SubscribeCodec.NoLocalFlag | SubscribeCodec.RetainAsPublishedFlag));
-
-    /// <summary>
     /// Gets what a subscription keeps for as long as it lasts, in one word that is read and replaced in one step:
-    /// <see cref="SubscriptionBits"/> in bits 0 to 3 and the Subscription Identifier in bits 4 to 31, which its 28
-    /// bits fill exactly. A word whose upper 28 bits are 0 has no identifier.
+    /// in bits 0 to 3 the QoS (bits 0 and 1), No Local (bit 2) and Retain As Published (bit 3), as they lie in the
+    /// byte of a SUBSCRIBE, and in bits 4 to 31 the Subscription Identifier, which its 28 bits fill exactly. A word
+    /// whose upper 28 bits are 0 has no identifier. The Retain Handling is not in it: it matters only at the moment
+    /// of the subscribe.
     /// </summary>
-    internal uint SubscriptionWord => SubscriptionBits | (_subscriptionIdentifier << SubscriptionIdentifierShift);
+    internal uint SubscriptionWord =>
+        (_value & SubscriptionOptionsMask) | (_subscriptionIdentifier << SubscriptionIdentifierShift);
 
     /// <summary>
     /// Gets the Subscription Identifier the client gave the subscription in its SUBSCRIBE, from 1 to 268,435,455;

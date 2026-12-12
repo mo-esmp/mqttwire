@@ -1,6 +1,7 @@
 ﻿using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using MqttWire.Server;
+using MqttWire.Tests.Codec;
 
 namespace MqttWire.Tests.Server;
 
@@ -318,6 +319,80 @@ public sealed class TopicRouterStressTests
         router.GroupCount.ShouldBe(0);
         router.TopicCount.ShouldBe(0);
         router.ConnectionCount.ShouldBe(0);
+        harness.AssertBounds();
+    }
+
+    /// <summary>
+    /// Proves that a publish never pairs the options of one subscribe with the Subscription Identifier of another:
+    /// while one thread publishes with the retain flag, another subscribes one connection again and again, in turn
+    /// without Retain As Published and with the identifier 1, and with Retain As Published and the identifier
+    /// 268,435,455. Every delivery is one of the two: retain 0 with the identifier 1, or retain 1 with 268,435,455.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Publish_WhileASubscriptionChangesItsOptionsAndIdentifier_EveryDeliveryIsOfOneSubscribe()
+    {
+        // Arrange
+        const int messages = 20_000;
+        ServerHarness harness = ServerHarness.Create();
+        harness.Handler.RecordsCalls = false;
+        MqttTopicRouter router = new();
+        TestConnection subscriber = harness.Connect("c1");
+        MqttWireConnection connection = subscriber.Connection.ShouldNotBeNull();
+        MqttSubscribeOptions plain = new(MqttQoS.AtMostOnce, subscriptionIdentifier: 1);
+        MqttSubscribeOptions asPublished = new(MqttQoS.AtMostOnce, retainAsPublished: true,
+            subscriptionIdentifier: 268_435_455);
+        router.Subscribe(connection, "a/b", plain).ShouldBeTrue();
+        ConcurrentQueue<Exception> failures = [];
+        int ready = 0;
+        int published = 0;
+        int flips = 0;
+        Thread publisher = new(() => Guard(failures, () =>
+        {
+            Gate.Wait(ref ready, 2);
+            for (int i = 0; i < messages; i++)
+            {
+                router.Publish(new MqttPublish("a/b"u8, "hi"u8, MqttQoS.AtMostOnce, retain: true)).ShouldBe(1);
+                Volatile.Write(ref published, i + 1);
+            }
+        }));
+        Thread subscribing = new(() => Guard(failures, () =>
+        {
+            Gate.Wait(ref ready, 2);
+            while (Volatile.Read(ref published) < messages && failures.IsEmpty)
+            {
+                router.Subscribe(connection, "a/b", (flips & 1) == 0 ? asPublished : plain).ShouldBeTrue();
+                flips++;
+            }
+        }));
+
+        // Act
+        publisher.Start();
+        subscribing.Start();
+        publisher.Join(BoundedWaits.Limit).ShouldBeTrue("The publishing thread did not end.");
+        subscribing.Join(BoundedWaits.Limit).ShouldBeTrue("The subscribing thread did not end.");
+        await subscriber.WhenSendPathIdleAsync();
+        byte[] written = subscriber.TakeWritten();
+
+        // Assert: 30 0A, the topic, the property length 2 and 0B 01; or 31 0D, the topic, 5 and 0B FF FF FF 7F.
+        failures.ShouldBeEmpty();
+        byte[] ofThePlain = Hex.Parse("30 0A 00 03 61 2F 62 02 0B 01 68 69");
+        byte[] ofTheAsPublished = Hex.Parse("31 0D 00 03 61 2F 62 05 0B FF FF FF 7F 68 69");
+        int count = 0;
+        int offset = 0;
+        while (offset < written.Length)
+        {
+            byte[] expected = written[offset] == 0x30 ? ofThePlain : ofTheAsPublished;
+            (written.Length - offset).ShouldBeGreaterThanOrEqualTo(expected.Length, $"the delivery at {offset}");
+            written.AsSpan(offset, expected.Length).SequenceEqual(expected).ShouldBeTrue($"the delivery at {offset}");
+            offset += expected.Length;
+            count++;
+        }
+
+        count.ShouldBe(messages);
+        router.CountSubscribers("a/b"u8).ShouldBe(1);
         harness.AssertBounds();
     }
 

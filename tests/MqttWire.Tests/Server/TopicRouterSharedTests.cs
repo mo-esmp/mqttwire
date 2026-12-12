@@ -429,6 +429,80 @@ public sealed class TopicRouterSharedTests
     }
 
     /// <summary>
+    /// Proves that a message to a group carries the Subscription Identifier of the member it goes to, each member
+    /// its own and a member without one none, and that a member that subscribes again replaces its identifier
+    /// without changing another member's.
+    /// </summary>
+    [Fact]
+    public void Publish_ToAGroupOfMembersWithIdentifiers_TheChosenMemberIsWrittenItsOwn()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = SharedRouter();
+        (TestConnection firstLink, MqttWireConnection first) = Open(harness, "m0");
+        (TestConnection secondLink, MqttWireConnection second) = Open(harness, "m1");
+        (TestConnection thirdLink, MqttWireConnection third) = Open(harness, "m2");
+        router.Subscribe(first, Shared, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 7))
+            .ShouldBeTrue();
+        router.Subscribe(second, Shared, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 128))
+            .ShouldBeTrue();
+        router.Subscribe(third, Shared, new MqttSubscribeOptions(MqttQoS.AtMostOnce)).ShouldBeTrue();
+
+        // Act: three messages, one to each member in turn; then the first member subscribes again, and three more.
+        for (int message = 0; message < 3; message++)
+        {
+            router.Publish(Publish(MqttQoS.AtMostOnce)).ShouldBe(1, $"message {message}");
+        }
+
+        byte[] firstBefore = firstLink.TakeWritten();
+        router.Subscribe(first, Shared, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 9))
+            .ShouldBeTrue();
+        for (int message = 3; message < 6; message++)
+        {
+            router.Publish(Publish(MqttQoS.AtMostOnce)).ShouldBe(1, $"message {message}");
+        }
+
+        // Assert
+        byte[] ofTheSecond = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x80, 0x01], s_hi);
+        firstBefore.ShouldBe(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x07], s_hi));
+        firstLink.TakeWritten().ShouldBe(
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x09], s_hi));
+        secondLink.TakeWritten().ShouldBe([.. ofTheSecond, .. ofTheSecond]);
+        thirdLink.TakeWritten().ShouldBe([.. ServerPackets.Delivery(s_hi), .. ServerPackets.Delivery(s_hi)]);
+        router.GroupCount.ShouldBe(1);
+        router.SharedMessagesDropped.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a connection that is a plain subscriber of a topic and a member of a group on it gets two copies
+    /// of a message, one for each subscription, each with that subscription's Subscription Identifier and at that
+    /// subscription's QoS (MQTT-3.3.4-5).
+    /// </summary>
+    [Fact]
+    public void Publish_ConnectionSubscribedPlainlyAndInAGroup_GetsACopyWithEachIdentifier()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = SharedRouter();
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+        router.Subscribe(connection, "a/b", new MqttSubscribeOptions(MqttQoS.AtLeastOnce, subscriptionIdentifier: 7))
+            .ShouldBeTrue();
+        router.Subscribe(connection, Shared, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 9))
+            .ShouldBeTrue();
+
+        // Act
+        int taken = router.Publish(Publish(MqttQoS.AtLeastOnce));
+
+        // Assert
+        taken.ShouldBe(2);
+        link.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.BuildPublish(MqttQoS.AtLeastOnce, "a/b"u8, 1, [0x0B, 0x07], s_hi),
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x09], s_hi),
+        ]);
+    }
+
+    /// <summary>
     /// Proves that the turn stays even after a member left: of three members, when the second leaves, the first and
     /// the third take the next four messages in turn, two each, and the empty slot gives neither an extra one.
     /// </summary>

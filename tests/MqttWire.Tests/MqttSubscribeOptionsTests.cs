@@ -177,7 +177,8 @@ public sealed class MqttSubscribeOptionsTests
 
         // Assert
         word.ShouldBe(expected);
-        (word & MqttSubscribeOptions.SubscriptionOptionsMask).ShouldBe(options.SubscriptionBits);
+        (word & MqttSubscribeOptions.SubscriptionOptionsMask).ShouldBe(
+            (uint)qos | (noLocal ? 0b0100u : 0u) | (retainAsPublished ? 0b1000u : 0u));
         (word >> MqttSubscribeOptions.SubscriptionIdentifierShift).ShouldBe(identifier);
     }
 

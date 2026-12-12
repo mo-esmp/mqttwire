@@ -294,8 +294,8 @@ public sealed partial class MqttTopicRouter
     /// The topic as UTF-8, already validated.
     /// </param>
     /// <param name="options">
-    /// What the subscription keeps of its options: the QoS granted, No Local and Retain As Published
-    /// (<see cref="MqttSubscribeOptions.SubscriptionBits"/>).
+    /// What the subscription keeps of its options: the QoS granted, No Local, Retain As Published and the
+    /// Subscription Identifier (<see cref="MqttSubscribeOptions.SubscriptionWord"/>).
     /// </param>
     /// <param name="isNew">
     /// Whether the connection was not subscribed to the topic before; <see langword="false"/> when its subscription
@@ -304,7 +304,7 @@ public sealed partial class MqttTopicRouter
     /// <returns>
     /// <see langword="false"/> when the connection is closing or has ended; nothing changes then.
     /// </returns>
-    private bool Add(MqttWireConnection connection, ReadOnlySpan<byte> utf8Topic, byte options, out bool isNew)
+    private bool Add(MqttWireConnection connection, ReadOnlySpan<byte> utf8Topic, uint options, out bool isNew)
     {
         isNew = false;
         lock (_gate)

@@ -253,6 +253,73 @@ public sealed class TopicRouterRetainedTests
     }
 
     /// <summary>
+    /// Proves that the retained message a subscribe is sent carries the Subscription Identifier of that subscribe
+    /// (MQTT-3.3.4-3): the first one's, the one that replaced it when the connection subscribed again, and none
+    /// after a subscribe without one; and that with <see cref="MqttRetainHandling.SendIfNew"/> a subscription that
+    /// was there is sent nothing, and a new one the message with its identifier.
+    /// </summary>
+    [Fact]
+    public void Subscribe_WithAnIdentifier_TheRetainedMessageCarriesIt()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new();
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+        router.Retain(Retained(s_hi));
+        MqttSubscribeOptions ifNew = new(MqttQoS.AtMostOnce, retainHandling: MqttRetainHandling.SendIfNew,
+            subscriptionIdentifier: 5);
+
+        // Act
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 7));
+        byte[] first = link.TakeWritten();
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 128));
+        byte[] replaced = link.TakeWritten();
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce));
+        byte[] cleared = link.TakeWritten();
+        router.Subscribe(connection, Topic, ifNew);
+        byte[] whenThere = link.TakeWritten();
+        router.Unsubscribe(connection, Topic);
+        router.Subscribe(connection, Topic, ifNew);
+        byte[] whenNew = link.TakeWritten();
+        router.Publish(Plain(s_yo));
+
+        // Assert
+        first.ShouldBe(Flagged(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x07], s_hi)));
+        replaced.ShouldBe(
+            Flagged(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x80, 0x01], s_hi)));
+        cleared.ShouldBe(Flagged(ServerPackets.Delivery(s_hi)));
+        whenThere.ShouldBeEmpty();
+        whenNew.ShouldBe(Flagged(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x05], s_hi)));
+        link.TakeWritten().ShouldBe(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x05], s_yo));
+    }
+
+    /// <summary>
+    /// Proves that a retained message with a lifetime and properties is sent to a subscribe that has a Subscription
+    /// Identifier with what is left of the lifetime, then the identifier, then the properties.
+    /// </summary>
+    [Fact]
+    public void Subscribe_WithAnIdentifierToARetainedMessageWithALifetimeAndProperties_WritesItBetweenThem()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        FakeTimeProvider clock = new();
+        MqttTopicRouter router = new(new MqttTopicRouterOptions(), clock);
+        (TestConnection link, MqttWireConnection connection) = Open(harness, "c1");
+        router.Retain(Decode(Flagged(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
+            [0x02, 0x00, 0x00, 0x00, 0x3C, .. ServerPackets.EveryPropertyBytes], s_hi))));
+
+        // Act
+        clock.Advance(TimeSpan.FromSeconds(20));
+        router.Subscribe(connection, Topic, new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 7));
+
+        // Assert: 40 of the 60 seconds are left.
+        link.TakeWritten().ShouldBe(
+        [
+            .. Hex.Parse("31 2A 00 03 61 2F 62 22 02 00 00 00 28 0B 07"), .. ServerPackets.EveryPropertyBytes, 0x68, 0x69,
+        ]);
+    }
+
+    /// <summary>
     /// Proves that <see cref="MqttRetainHandling.DoNotSend"/> sends no retained message, to a new subscription or to
     /// one that was there, and that the subscription is made all the same.
     /// </summary>

@@ -693,6 +693,59 @@ public sealed class ServerAllocationTests
     }
 
     /// <summary>
+    /// Proves that a message of the host's own, sent through an <see cref="MqttTopicRouter"/> to three subscribers
+    /// whose subscriptions have Subscription Identifiers, allocates nothing in an optimized build, as it allocates
+    /// nothing to subscribers without: the identifier is read from the member's own word and written into the
+    /// rented buffer.
+    /// </summary>
+    [Fact]
+    public void RouterPublish_HostMessageToSubscribersWithIdentifiers_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection first, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        TestConnection[] subscribers = [first, harness.Connect("c2"), harness.Connect("c3")];
+        foreach (TestConnection subscriber in subscribers)
+        {
+            router.Subscribe(subscriber.Connection.ShouldNotBeNull(), "a/b",
+                new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 16_384)).ShouldBeTrue();
+        }
+
+        int taken = 0;
+        for (int i = 0; i < Iterations; i++)
+        {
+            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+        }
+
+        foreach (TestConnection subscriber in subscribers)
+        {
+            subscriber.Link.TakeWritten();
+        }
+
+        byte[] expected = Repeat(
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x80, 0x80, 0x01], s_hi), Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        taken.ShouldBe(2 * subscribers.Length * Iterations);
+        foreach (TestConnection subscriber in subscribers)
+        {
+            subscriber.Link.TakeWritten().ShouldBe(expected);
+        }
+
+        router.IsSubscribed(server, "a/b"u8).ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Proves that a client's publish to a topic whose one subscription is a group, whose one member is the publisher
     /// left out, allocates nothing: the group has nobody to send to, so the payload is not copied.
     /// </summary>

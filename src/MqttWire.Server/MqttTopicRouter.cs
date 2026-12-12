@@ -536,8 +536,9 @@ public sealed partial class MqttTopicRouter
                 continue;
             }
 
-            // One byte, read once: the QoS and the two options are those of one subscribe. A group's is 0.
-            byte options = member.Options;
+            // One word, read once: the QoS, the two options and the Subscription Identifier are those of one
+            // subscribe. A group's is 0.
+            uint options = member.Options;
             MqttWireConnection? connection = target as MqttWireConnection;
             if (IsLeftOut(target, connection, options, copy, except, publisher))
             {
@@ -605,7 +606,7 @@ public sealed partial class MqttTopicRouter
     /// <see langword="true"/> when the slot is skipped.
     /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsLeftOut(object target, MqttWireConnection? connection, byte options, bool copy,
+    private static bool IsLeftOut(object target, MqttWireConnection? connection, uint options, bool copy,
         MqttWireConnection? except, MqttWireConnection? publisher) =>
         connection is not null
             ? ReferenceEquals(connection, except)
@@ -614,13 +615,15 @@ public sealed partial class MqttTopicRouter
 
     /// <summary>
     /// Hands a message to one subscriber, at the lower of the message's QoS and the QoS the subscription was granted,
-    /// with the retain flag of the publish when the subscription asked for Retain As Published and 0 otherwise.
+    /// with the retain flag of the publish when the subscription asked for Retain As Published and 0 otherwise, and
+    /// with the subscription's Subscription Identifier when it has one.
     /// </summary>
     /// <param name="connection">
     /// The subscriber.
     /// </param>
     /// <param name="options">
-    /// What the subscription keeps of its options (<see cref="MqttSubscribeOptions.SubscriptionBits"/>).
+    /// What the subscription keeps of its options and its identifier
+    /// (<see cref="MqttSubscribeOptions.SubscriptionWord"/>), read once by the caller.
     /// </param>
     /// <param name="topic">
     /// The topic to send with, the route's own.
@@ -644,14 +647,14 @@ public sealed partial class MqttTopicRouter
     /// What <see cref="MqttWireConnection.SendRouted"/> answered.
     /// </returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static MqttSendResult Deliver(MqttWireConnection connection, byte options, MqttTopic topic,
+    private static MqttSendResult Deliver(MqttWireConnection connection, uint options, MqttTopic topic,
         ReadOnlyMemory<byte> payload, MqttMessageProperties properties, MqttQoS qos, bool retain,
         in FanOutLifetime lifetime)
     {
         MqttQoS granted = (MqttQoS)(options & SubscribeCodec.QosMask);
         bool asPublished = retain && (options & SubscribeCodec.RetainAsPublishedFlag) != 0;
         return connection.SendRouted(topic, payload, qos < granted ? qos : granted, asPublished, lifetime, properties,
-            subscriptionIdentifier: 0);
+            options >> MqttSubscribeOptions.SubscriptionIdentifierShift);
     }
 
     /// <summary>

@@ -281,12 +281,12 @@ public sealed partial class MqttTopicRouter
             sent = FindRetained(utf8Topic);
             if (sent is not null)
             {
-                SendRetained(connection, sent, options.QoS);
+                SendRetained(connection, sent, options);
                 sends = 1;
             }
         }
 
-        if (!Add(connection, utf8Topic, options.SubscriptionBits, out bool isNew))
+        if (!Add(connection, utf8Topic, options.SubscriptionWord, out bool isNew))
         {
             return false;
         }
@@ -306,7 +306,7 @@ public sealed partial class MqttTopicRouter
                 break;
             }
 
-            SendRetained(connection, current, options.QoS);
+            SendRetained(connection, current, options);
             sent = current;
             sends++;
         }
@@ -318,7 +318,8 @@ public sealed partial class MqttTopicRouter
     /// Hands a retained message to a connection, with the retain flag 1 and, for a message that has a lifetime,
     /// with what is left of it. The connection then writes that as the packet's Message Expiry Interval, and drops
     /// the message instead of writing it should it still wait when the lifetime ends: behind another write, or for
-    /// the client's window (MQTT 5, 3.3.2.3.3).
+    /// the client's window (MQTT 5, 3.3.2.3.3). The message carries the Subscription Identifier of the subscribe
+    /// that asked for it, when that has one (MQTT-3.3.4-3).
     /// </summary>
     /// <param name="connection">
     /// The subscriber.
@@ -326,22 +327,27 @@ public sealed partial class MqttTopicRouter
     /// <param name="message">
     /// The message, which the caller found not to have expired.
     /// </param>
-    /// <param name="granted">
-    /// The QoS of the subscription: the message goes out at the lower of it and its own.
+    /// <param name="options">
+    /// The options of the subscribe: the message goes out at the lower of their QoS and its own, with their
+    /// Subscription Identifier.
     /// </param>
-    private void SendRetained(MqttWireConnection connection, RetainedMessage message, MqttQoS granted)
+    private void SendRetained(MqttWireConnection connection, RetainedMessage message, MqttSubscribeOptions options)
     {
+        MqttQoS granted = options.QoS;
         MqttQoS qos = message.QoS < granted ? message.QoS : granted;
+        uint subscriptionIdentifier = options.SubscriptionIdentifier;
         if (message.ExpiresAt == RetainedMessage.Never)
         {
-            connection.TrySend(message.Topic, message.Payload, qos, retain: true, expiresIn: null, message.Properties);
+            connection.TrySend(message.Topic, message.Payload, qos, retain: true, expiresIn: null, message.Properties,
+                subscriptionIdentifier);
             return;
         }
 
         // What is left on the router's clock; the connection counts it on from here on the server's. A message
         // whose time passed since the caller looked is not sent: the connection answers "expired" for it.
         TimeSpan left = _time.GetElapsedTime(_time.GetTimestamp(), message.ExpiresAt);
-        connection.TrySend(message.Topic, message.Payload, qos, retain: true, left, message.Properties);
+        connection.TrySend(message.Topic, message.Payload, qos, retain: true, left, message.Properties,
+            subscriptionIdentifier);
     }
 
     /// <summary>
