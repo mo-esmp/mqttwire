@@ -6,7 +6,10 @@ namespace MqttWire.Server.Internal;
 /// <summary>
 /// The subscribers of one topic in a <see cref="MqttTopicRouter"/>: the topic, encoded once, and an array of
 /// <see cref="RouteMember"/> that a publish walks with no lock held. A route exists while its topic has a
-/// subscriber.
+/// subscriber. Its members are the connections subscribed to the topic and the groups of shared subscribers of the
+/// topic, one slot for each group. It is not sealed for one subclass, <see cref="ShareGroup"/>: a group is a route
+/// whose members are its connections, kept by the same rules, so that a connection's entries and the removals find
+/// a membership as they find a subscription.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -30,7 +33,7 @@ namespace MqttWire.Server.Internal;
 /// <param name="topic">
 /// The topic, which every delivery of the route is sent with.
 /// </param>
-internal sealed class TopicRoute(MqttTopic topic)
+internal class TopicRoute(MqttTopic topic)
 {
     /// <summary>
     /// The index of the header in every array; the member slots follow it.
@@ -50,18 +53,25 @@ internal sealed class TopicRoute(MqttTopic topic)
     private RouteMember[] _slots = new RouteMember[Header + 2];
 
     /// <summary>
-    /// The number of members.
+    /// The number of members, connections and groups.
     /// </summary>
     private int _live;
 
     /// <summary>
-    /// Gets the topic, encoded once for the life of the route.
+    /// The number of members that are connections, which <see cref="CountSubscribers"/> reads; the groups are the
+    /// rest of <see cref="_live"/>. In the four bytes the object leaves after <see cref="_live"/>, so a route costs
+    /// what it did before there were groups.
+    /// </summary>
+    private int _subscribers;
+
+    /// <summary>
+    /// Gets the topic, encoded once for the life of the route; for a <see cref="ShareGroup"/>, its whole filter.
     /// </summary>
     public MqttTopic Topic { get; } = topic;
 
     /// <summary>
     /// Gets the member slots filled so far, for a reader with no lock: every slot of the span may be read, and a
-    /// slot whose <see cref="RouteMember.Connection"/> is <see langword="null"/> holds no member. The span never
+    /// slot whose <see cref="RouteMember.Target"/> is <see langword="null"/> holds no member. The span never
     /// grows: a member added after it was taken is not in it. A member that leaves meanwhile is cleared from it
     /// only while its array is still the route's.
     /// </summary>
@@ -77,9 +87,15 @@ internal sealed class TopicRoute(MqttTopic topic)
     }
 
     /// <summary>
-    /// Gets the number of members; it may be read with no lock, and may change right after.
+    /// Gets the number of members, connections and groups; it may be read with no lock, and may change right after.
     /// </summary>
     public int Live => Volatile.Read(ref _live);
+
+    /// <summary>
+    /// Gets the number of members that are connections, the plain subscribers of the topic, with one read and no
+    /// lock: a count of its own, so that it never mixes two moments of the groups. It may change right after.
+    /// </summary>
+    public int CountSubscribers => Volatile.Read(ref _subscribers);
 
     /// <summary>
     /// Gets a value indicating whether every member slot was used, so that <see cref="Rebuild"/> must run before
@@ -88,7 +104,7 @@ internal sealed class TopicRoute(MqttTopic topic)
     public bool IsFull => _slots[Header].EntryIndex == _slots.Length - 1;
 
     /// <summary>
-    /// Adds a member in the next unused slot. The caller has made room (<see cref="IsFull"/>) and knows that the
+    /// Adds a connection in the next unused slot. The caller has made room (<see cref="IsFull"/>) and knows that the
     /// connection is not a member already.
     /// </summary>
     /// <param name="connection">
@@ -106,20 +122,23 @@ internal sealed class TopicRoute(MqttTopic topic)
     /// </returns>
     public int Add(MqttWireConnection connection, int entryIndex, byte options)
     {
-        Debug.Assert(!IsFull, "The caller makes room before it adds a member.");
-        RouteMember[] slots = _slots;
-        int slot = slots[Header].EntryIndex + 1;
-        ref RouteMember member = ref slots[slot];
-        member.EntryIndex = entryIndex;
-        member.Options = options;
-        member.Connection = connection;
-
-        // Last, and volatile: a publish that counts the slot finds it whole, and one that read the count before
-        // does not walk it.
-        Volatile.Write(ref slots[Header].EntryIndex, slot);
-        Volatile.Write(ref _live, _live + 1);
+        int slot = Fill(connection, entryIndex, options);
+        Volatile.Write(ref _subscribers, _subscribers + 1);
         return slot;
     }
+
+    /// <summary>
+    /// Adds a group of the topic's shared subscribers in the next unused slot, after its first member was added to
+    /// it, so that a publish that finds the group finds a member in it. The caller has made room
+    /// (<see cref="IsFull"/>).
+    /// </summary>
+    /// <param name="group">
+    /// The group, whose topic is a shared filter of this route's topic.
+    /// </param>
+    /// <returns>
+    /// The slot the group took, which the group keeps (<see cref="ShareGroup.ParentSlot"/>).
+    /// </returns>
+    public int AddGroup(ShareGroup group) => Fill(group, entryIndex: 0, options: 0);
 
     /// <summary>
     /// Replaces the options of a member in place: one byte, so a publish that reads it meanwhile sees the old
@@ -132,6 +151,38 @@ internal sealed class TopicRoute(MqttTopic topic)
     /// What the subscription keeps of its options now.
     /// </param>
     public void SetOptions(int slot, byte options) => _slots[slot].Options = options;
+
+    /// <summary>
+    /// Fills the next unused slot and makes it visible to a publish.
+    /// </summary>
+    /// <param name="target">
+    /// The member, a connection or a group.
+    /// </param>
+    /// <param name="entryIndex">
+    /// For a connection, where its <see cref="ConnectionRoutes"/> keeps its entry; 0 for a group.
+    /// </param>
+    /// <param name="options">
+    /// For a connection, its subscription's options; 0 for a group.
+    /// </param>
+    /// <returns>
+    /// The slot taken.
+    /// </returns>
+    private int Fill(object target, int entryIndex, byte options)
+    {
+        Debug.Assert(!IsFull, "The caller makes room before it adds a member.");
+        RouteMember[] slots = _slots;
+        int slot = slots[Header].EntryIndex + 1;
+        ref RouteMember member = ref slots[slot];
+        member.EntryIndex = entryIndex;
+        member.Options = options;
+        member.Target = target;
+
+        // Last, and volatile: a publish that counts the slot finds it whole, and one that read the count before
+        // does not walk it.
+        Volatile.Write(ref slots[Header].EntryIndex, slot);
+        Volatile.Write(ref _live, _live + 1);
+        return slot;
+    }
 
     /// <summary>
     /// Notes that a member's connection now keeps its entry for this route at another index.
@@ -163,8 +214,13 @@ internal sealed class TopicRoute(MqttTopic topic)
     /// </returns>
     public bool RemoveAt(int slot, ConcurrentDictionary<MqttWireConnection, ConnectionRoutes> connections)
     {
-        Debug.Assert(slot != Header && _slots[slot].Connection is not null, "The slot holds a member.");
-        Volatile.Write(ref _slots[slot].Connection, value: null);
+        Debug.Assert(slot != Header && _slots[slot].Target is not null, "The slot holds a member.");
+        if (_slots[slot].Target is MqttWireConnection)
+        {
+            Volatile.Write(ref _subscribers, _subscribers - 1);
+        }
+
+        Volatile.Write(ref _slots[slot].Target, value: null);
         int live = _live - 1;
         Volatile.Write(ref _live, live);
         if (live == 0)
@@ -183,7 +239,7 @@ internal sealed class TopicRoute(MqttTopic topic)
 
     /// <summary>
     /// Moves the members to a new array with room for twice their number, without the tombstones, and makes it the
-    /// route's array. Each member's connection is told the member's new slot.
+    /// route's array. Each member's connection is told the member's new slot, and each group its own.
     /// </summary>
     /// <param name="connections">
     /// The router's table of connections: every member's connection is in it.
@@ -196,15 +252,21 @@ internal sealed class TopicRoute(MqttTopic topic)
         int next = Header;
         for (int i = Header + 1; i <= used; i++)
         {
-            MqttWireConnection? connection = current[i].Connection;
-            if (connection is null)
+            object? target = current[i].Target;
+            if (target is null)
             {
                 continue;
             }
 
             next++;
             fresh[next] = current[i];
-            bool found = connections.TryGetValue(connection, out ConnectionRoutes? routes);
+            if (target is ShareGroup group)
+            {
+                group.ParentSlot = next;
+                continue;
+            }
+
+            bool found = connections.TryGetValue((MqttWireConnection)target, out ConnectionRoutes? routes);
             Debug.Assert(found, "A member's connection is in the router's table.");
             routes?.SetSlot(current[i].EntryIndex, next);
         }

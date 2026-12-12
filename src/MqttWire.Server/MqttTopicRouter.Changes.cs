@@ -36,7 +36,9 @@ public sealed partial class MqttTopicRouter
     /// The subscribing connection.
     /// </param>
     /// <param name="topicFilter">
-    /// The filter the client asked for. Only an exact topic is added.
+    /// The filter the client asked for. Only an exact topic is added, or, when
+    /// <see cref="MqttTopicRouterOptions.SharedSubscriptions"/> is on, a shared subscription of one,
+    /// <c>$share/{ShareName}/{topic}</c>.
     /// </param>
     /// <param name="qos">
     /// The QoS granted: a message goes to the connection at the lower of this and its own QoS. The QoS the client
@@ -44,12 +46,15 @@ public sealed partial class MqttTopicRouter
     /// <see cref="MqttWireServerOptions.MaxQoS"/>.
     /// </param>
     /// <returns>
-    /// <see langword="true"/> when the connection is subscribed to the topic now. <see langword="false"/> when
-    /// nothing changed, because the filter is not a topic a message can be sent to (it holds the wildcard <c>+</c> or
-    /// <c>#</c>, is a shared subscription, is empty or over 65,526 UTF-8 bytes, or holds U+0000 or an unpaired
-    /// surrogate), or because the connection is closing or has ended, so that a subscription that would never be
-    /// removed is never added. A host answers a <see langword="false"/> with a refusal such as
-    /// <see cref="MqttReasonCode.WildcardSubscriptionsNotSupported"/>.
+    /// <see langword="true"/> when the connection is subscribed to the topic, or a member of the shared subscription's
+    /// group, now. <see langword="false"/> when nothing changed, because the filter is not one the router keeps (it
+    /// holds the wildcard <c>+</c> or <c>#</c>, is empty or over 65,526 UTF-8 bytes, or holds U+0000 or an unpaired
+    /// surrogate; or it is a shared subscription and <see cref="MqttTopicRouterOptions.SharedSubscriptions"/> is
+    /// off, or it does not split into a share name and a topic, or its topic is itself a shared subscription), or
+    /// because the connection is closing or has ended, so that a subscription that would never be removed is never
+    /// added. A host answers a <see langword="false"/> with a refusal such as
+    /// <see cref="MqttReasonCode.WildcardSubscriptionsNotSupported"/> or
+    /// <see cref="MqttReasonCode.SharedSubscriptionsNotSupported"/>.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="connection"/> or <paramref name="topicFilter"/> is <see langword="null"/>.
@@ -102,6 +107,14 @@ public sealed partial class MqttTopicRouter
     /// the SUBACK, which MQTT allows (3.8.4).
     /// </para>
     /// <para>
+    /// A shared subscription, <c>$share/{ShareName}/{topic}</c>, makes the connection a member of the group of that
+    /// filter, or replaces the options of its membership; each message published to the topic goes to one member of
+    /// the group (MQTT 5, 4.8.2). No retained message is sent for it (3.8.4), whatever the Retain Handling, and No
+    /// Local, which MQTT does not allow on it (MQTT-3.8.3-4), makes the call return <see langword="false"/>. The
+    /// QoS and Retain As Published are kept, and a connection can be a member of several groups of one topic and
+    /// subscribed to the topic itself, each of which gets the message.
+    /// </para>
+    /// <para>
     /// Whether the subscription is new is what the call finds when it begins. The handler calls of one connection
     /// come one at a time, so the answer is the right one there; a host that subscribes one connection to one topic
     /// from two threads at once can have <see cref="MqttRetainHandling.SendIfNew"/> answered either way. A
@@ -113,17 +126,20 @@ public sealed partial class MqttTopicRouter
     /// The subscribing connection.
     /// </param>
     /// <param name="topicFilter">
-    /// The filter the client asked for. Only an exact topic is added.
+    /// The filter the client asked for. Only an exact topic is added, or, when
+    /// <see cref="MqttTopicRouterOptions.SharedSubscriptions"/> is on, a shared subscription of one,
+    /// <c>$share/{ShareName}/{topic}</c>.
     /// </param>
     /// <param name="options">
     /// The options of the subscription. Its QoS is the QoS granted, as <c>qos</c> is for
     /// <see cref="Subscribe(MqttWireConnection, string, MqttQoS)"/>.
     /// </param>
     /// <returns>
-    /// <see langword="true"/> when the connection is subscribed to the topic now, whatever became of the retained
-    /// message. <see langword="false"/> when nothing changed, for the reasons
-    /// <see cref="Subscribe(MqttWireConnection, string, MqttQoS)"/> gives. No retained message is sent for a filter
-    /// that is not added; one may have been sent to a connection that was closing as the call began.
+    /// <see langword="true"/> when the connection is subscribed to the topic, or a member of the group, now, whatever
+    /// became of the retained message. <see langword="false"/> when nothing changed, for the reasons
+    /// <see cref="Subscribe(MqttWireConnection, string, MqttQoS)"/> gives, and for No Local on a shared subscription.
+    /// No retained message is sent for a filter that is not added; one may have been sent to a connection that was
+    /// closing as the call began.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="connection"/> or <paramref name="topicFilter"/> is <see langword="null"/>.
@@ -142,8 +158,15 @@ public sealed partial class MqttTopicRouter
         try
         {
             Span<byte> utf8 = rented is null ? stackalloc byte[TopicChecks.StackTopicBytes] : rented;
-            return TryEncodeExactTopic(topicFilter, utf8, out int length)
-                && AddAndSendRetained(connection, utf8[..length], options);
+            if (!MqttTopic.TryEncode(topicFilter, utf8, out int length))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> filter = utf8[..length];
+            return Topics.IsShared(filter)
+                ? SubscribeShared(connection, filter, options)
+                : AddAndSendRetained(connection, filter, options);
         }
         finally
         {
@@ -155,17 +178,18 @@ public sealed partial class MqttTopicRouter
     }
 
     /// <summary>
-    /// Removes a connection's subscription to a topic. For <see cref="IMqttWireHandler.OnUnsubscribe"/>.
+    /// Removes a connection's subscription to a topic, or its membership of a shared subscription's group. For
+    /// <see cref="IMqttWireHandler.OnUnsubscribe"/>. A group whose last member leaves is removed with it.
     /// </summary>
     /// <param name="connection">
     /// The connection that unsubscribed.
     /// </param>
     /// <param name="topicFilter">
-    /// The filter the client removed.
+    /// The filter the client removed: a topic, or a shared subscription, <c>$share/{ShareName}/{topic}</c>.
     /// </param>
     /// <returns>
-    /// <see langword="true"/> when the subscription was there and is removed; <see langword="false"/> when the
-    /// connection was not subscribed to the topic, which changes nothing.
+    /// <see langword="true"/> when the subscription or the membership was there and is removed;
+    /// <see langword="false"/> when the connection had neither, which changes nothing.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="connection"/> or <paramref name="topicFilter"/> is <see langword="null"/>.
@@ -183,7 +207,13 @@ public sealed partial class MqttTopicRouter
         try
         {
             Span<byte> utf8 = rented is null ? stackalloc byte[TopicChecks.StackTopicBytes] : rented;
-            return TryEncodeExactTopic(topicFilter, utf8, out int length) && Drop(connection, utf8[..length]);
+            if (!MqttTopic.TryEncode(topicFilter, utf8, out int length))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> filter = utf8[..length];
+            return Topics.IsShared(filter) ? DropShared(connection, filter) : Drop(connection, filter);
         }
         finally
         {
@@ -195,14 +225,15 @@ public sealed partial class MqttTopicRouter
     }
 
     /// <summary>
-    /// Removes every subscription of a connection. For <see cref="IMqttWireHandler.OnClosed"/>: the router keeps a
-    /// subscribed connection, and sends to it, until this is called.
+    /// Removes every subscription of a connection, and its membership of every group. For
+    /// <see cref="IMqttWireHandler.OnClosed"/>: the router keeps a subscribed connection, and sends to it, until this
+    /// is called. A group whose last member was the connection is removed with it.
     /// </summary>
     /// <param name="connection">
     /// The connection that ended.
     /// </param>
     /// <returns>
-    /// The number of subscriptions removed; 0 for a connection that had none.
+    /// The number of subscriptions and memberships removed; 0 for a connection that had none.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="connection"/> is <see langword="null"/>.
@@ -252,27 +283,6 @@ public sealed partial class MqttTopicRouter
         int capacity = Math.Min(topicFilter.Length * MaxUtf8BytesPerChar, ServerLimits.MaxTopicBytes);
         return capacity > TopicChecks.StackTopicBytes ? ArrayPool<byte>.Shared.Rent(capacity) : null;
     }
-
-    /// <summary>
-    /// Encodes a filter and tells whether it is an exact topic the router can keep: a topic a message can be sent
-    /// to, and not a shared subscription, whose filter a publish would never match as a topic.
-    /// </summary>
-    /// <param name="topicFilter">
-    /// The filter.
-    /// </param>
-    /// <param name="destination">
-    /// Where the UTF-8 bytes are written: three bytes for each character of the filter, or
-    /// <see cref="ServerLimits.MaxTopicBytes"/> when that is less; a filter that does not fit is not a topic the
-    /// router keeps.
-    /// </param>
-    /// <param name="written">
-    /// The number of bytes written; meaningless when the result is <see langword="false"/>.
-    /// </param>
-    /// <returns>
-    /// <see langword="true"/> for an exact topic.
-    /// </returns>
-    private static bool TryEncodeExactTopic(string topicFilter, Span<byte> destination, out int written) =>
-        MqttTopic.TryEncode(topicFilter, destination, out written) && !Topics.IsShared(destination[..written]);
 
     /// <summary>
     /// Adds a subscription, or replaces its options, under the lock.
@@ -361,44 +371,70 @@ public sealed partial class MqttTopicRouter
     {
         lock (_gate)
         {
-            if (!_routesByUtf8.TryGetValue(utf8Topic, out TopicRoute? route)
-                || !_connections.TryGetValue(connection, out ConnectionRoutes? routes))
-            {
-                return false;
-            }
-
-            int index = routes.IndexOf(route);
-            if (index < 0)
-            {
-                return false;
-            }
-
-            RemoveMember(route, routes.SlotAt(index));
-            if (routes.RemoveAt(index))
-            {
-                _connections.TryRemove(connection, out _);
-            }
-
-            return true;
+            return _routesByUtf8.TryGetValue(utf8Topic, out TopicRoute? route) && DropLocked(connection, route);
         }
     }
 
     /// <summary>
-    /// Takes a member out of a route, and the route out of the table when it was the last. The caller holds the
-    /// lock.
+    /// Removes a connection from a route, a topic's or a group's, under the lock the caller holds.
     /// </summary>
+    /// <param name="connection">
+    /// The connection.
+    /// </param>
     /// <param name="route">
     /// The route.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the connection was not a member of the route.
+    /// </returns>
+    private bool DropLocked(MqttWireConnection connection, TopicRoute route)
+    {
+        if (!_connections.TryGetValue(connection, out ConnectionRoutes? routes))
+        {
+            return false;
+        }
+
+        int index = routes.IndexOf(route);
+        if (index < 0)
+        {
+            return false;
+        }
+
+        RemoveMember(route, routes.SlotAt(index));
+        if (routes.RemoveAt(index))
+        {
+            _connections.TryRemove(connection, out _);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Takes a member out of a route, and the route out of the table when it was the last. A group that loses its
+    /// last member leaves the table of groups and its topic's route, which leaves the table of topics in turn when
+    /// the group was its last member. The caller holds the lock.
+    /// </summary>
+    /// <param name="route">
+    /// The route: a topic's, or a group's.
     /// </param>
     /// <param name="slot">
     /// The member's slot.
     /// </param>
     private void RemoveMember(TopicRoute route, int slot)
     {
-        if (route.RemoveAt(slot, _connections))
+        if (!route.RemoveAt(slot, _connections))
         {
-            // The key is the topic's own array. It is not null: the topic was made from validated bytes.
-            _routes.TryRemove(route.Topic.Array!, out _);
+            return;
         }
+
+        // The keys are the topics' own arrays. They are not null: the topics were made from validated bytes.
+        if (route is ShareGroup group)
+        {
+            _groups.Remove(group.Topic.Array!);
+            RemoveMember(group.Parent, group.ParentSlot);
+            return;
+        }
+
+        _routes.TryRemove(route.Topic.Array!, out _);
     }
 }
