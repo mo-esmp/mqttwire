@@ -94,4 +94,67 @@ public sealed class TopicsTests
         // Assert
         result.ShouldBe(valid);
     }
+
+    /// <summary>
+    /// Proves that a shared subscription filter splits into its share name and the filter after it, and that one
+    /// that is not shared, or does not split so, gives nothing (MQTT-4.8.2-1, MQTT-4.8.2-2).
+    /// </summary>
+    /// <param name="filter">
+    /// The topic filter.
+    /// </param>
+    /// <param name="shareName">
+    /// The share name expected, or <see langword="null"/> when the filter does not split.
+    /// </param>
+    /// <param name="rest">
+    /// The filter expected after the share name, or <see langword="null"/> when the filter does not split.
+    /// </param>
+    [Theory]
+    [InlineData("$share/g/a", "g", "a")]
+    [InlineData("$share/g/a/b", "g", "a/b")]
+    [InlineData("$share/g//finance", "g", "/finance")]
+    [InlineData("$share/g/a/+", "g", "a/+")]
+    [InlineData("$share/g/$share/h/t", "g", "$share/h/t")]
+    [InlineData("$share/grüppe/a", "grüppe", "a")]
+    [InlineData("$share/g/", null, null)]
+    [InlineData("$share/g", null, null)]
+    [InlineData("$share//a", null, null)]
+    [InlineData("$share/", null, null)]
+    [InlineData("$share/g+/a", null, null)]
+    [InlineData("$share/g#/a", null, null)]
+    [InlineData("$share", null, null)]
+    [InlineData("$sharex/a", null, null)]
+    [InlineData("a/b", null, null)]
+    public void TrySplitShared_Filter_GivesTheShareNameAndTheRest(string filter, string? shareName, string? rest)
+    {
+        // Arrange
+        byte[] utf8 = Encoding.UTF8.GetBytes(filter);
+
+        // Act
+        bool split = Topics.TrySplitShared(utf8, out ReadOnlySpan<byte> name, out ReadOnlySpan<byte> after);
+
+        // Assert
+        split.ShouldBe(shareName is not null);
+        Encoding.UTF8.GetString(name).ShouldBe(shareName ?? "");
+        Encoding.UTF8.GetString(after).ShouldBe(rest ?? "");
+    }
+
+    /// <summary>
+    /// Proves that the longest share name and the longest rest a filter can hold split whole.
+    /// </summary>
+    [Fact]
+    public void TrySplitShared_LongestParts_SplitsWhole()
+    {
+        // Arrange
+        string name = new('n', 30_000);
+        string after = new('t', 35_000);
+        byte[] utf8 = Encoding.UTF8.GetBytes("$share/" + name + "/" + after);
+
+        // Act
+        bool split = Topics.TrySplitShared(utf8, out ReadOnlySpan<byte> shareName, out ReadOnlySpan<byte> rest);
+
+        // Assert
+        split.ShouldBeTrue();
+        shareName.Length.ShouldBe(name.Length);
+        rest.Length.ShouldBe(after.Length);
+    }
 }
