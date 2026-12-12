@@ -246,6 +246,136 @@ public sealed class ClientServerInteropTests
     }
 
     /// <summary>
+    /// Proves Subscription Identifiers between MqttWire's client and MqttWire's server with its option on: the client
+    /// reads that the server supports them, each of two subscriptions is sent its own identifier with its messages,
+    /// the smallest and the largest there is, a third subscription without one is sent none, and subscribing again
+    /// without an identifier clears the one a subscription had.
+    /// </summary>
+    [Fact]
+    public async Task SubscribeAsync_FiltersWithIdentifiers_EachMessageCarriesThatOfItsSubscription()
+    {
+        // Arrange: the QoS field of the inbox carries the identifiers of the message.
+        await using ServerHost host = await ServerHost.StartAsync(static options => options.SubscriptionIdentifiers = true);
+        Inbox<string> inbox = new();
+        MqttWireClientOptions options = new()
+        {
+            Uri = host.WebSocketUri,
+            ClientId = "wire-sub",
+            OnMessage = (in MqttPublish message) => inbox.Add(new Received<string>(message.GetTopic(),
+                Encoding.UTF8.GetString(message.Payload), ReceivedIdentifiers.From(message))),
+        };
+        await using MqttWireClient subscriber = new(options);
+        (await subscriber.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+        await using MqttWireClient publisher = CreateClient(host, "wire-pub", inbox: null);
+        (await publisher.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+
+        // Act
+        MqttRequestResult smallest = await subscriber.SubscribeAsync("si/1", MqttQoS.AtLeastOnce, 1).AsTask()
+            .WaitAsync(s_failSafe);
+        MqttRequestResult largest = await subscriber.SubscribeAsync("si/2", MqttQoS.ExactlyOnce, 268_435_455).AsTask()
+            .WaitAsync(s_failSafe);
+        MqttRequestResult without = await subscriber.SubscribeAsync("si/3", MqttQoS.AtMostOnce).AsTask()
+            .WaitAsync(s_failSafe);
+        List<Received<string>> received = [];
+        foreach (string topic in (string[])["si/1", "si/2", "si/3"])
+        {
+            await publisher.PublishAsync(topic, "hi"u8.ToArray(), MqttQoS.ExactlyOnce).AsTask().WaitAsync(s_failSafe);
+            received.Add(await inbox.NextAsync());
+        }
+
+        MqttRequestResult cleared = await subscriber.SubscribeAsync("si/1", MqttQoS.AtLeastOnce).AsTask()
+            .WaitAsync(s_failSafe);
+        await publisher.PublishAsync("si/1", "again"u8.ToArray(), MqttQoS.AtLeastOnce).AsTask().WaitAsync(s_failSafe);
+        received.Add(await inbox.NextAsync());
+
+        // Assert
+        smallest.GrantedQoS.ShouldBe(MqttQoS.AtLeastOnce);
+        largest.GrantedQoS.ShouldBe(MqttQoS.ExactlyOnce);
+        without.GrantedQoS.ShouldBe(MqttQoS.AtMostOnce);
+        cleared.GrantedQoS.ShouldBe(MqttQoS.AtLeastOnce);
+        received.ShouldBe(
+        [
+            new Received<string>("si/1", "hi", "1"),
+            new Received<string>("si/2", "hi", "268435455"),
+            new Received<string>("si/3", "hi", string.Empty),
+            new Received<string>("si/1", "again", string.Empty),
+        ]);
+    }
+
+    /// <summary>
+    /// Proves that the client's subscribe with a Subscription Identifier fails at once on a server that announced
+    /// that it supports none, the server's default: the result says so, the connection stays open, and a subscribe
+    /// without an identifier on it is granted and receives.
+    /// </summary>
+    [Fact]
+    public async Task SubscribeAsync_WithAnIdentifierOnAServerThatAnnouncedNone_FailsAtOnceAndStaysConnected()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync();
+        Inbox<MqttQoS> inbox = new();
+        await using MqttWireClient client = CreateClient(host, "wire-sub", inbox);
+        (await client.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+
+        // Act
+        MqttRequestResult refused = await client.SubscribeAsync("si/1", MqttQoS.AtLeastOnce, 7).AsTask()
+            .WaitAsync(s_failSafe);
+        MqttRequestResult granted = await client.SubscribeAsync("si/1", MqttQoS.AtLeastOnce).AsTask()
+            .WaitAsync(s_failSafe);
+        await client.PublishAsync("si/1", "hi"u8.ToArray(), MqttQoS.AtLeastOnce).AsTask().WaitAsync(s_failSafe);
+        Received<MqttQoS> message = await inbox.NextAsync();
+
+        // Assert
+        refused.Status.ShouldBe(MqttRequestStatus.SubscriptionIdentifiersNotSupported);
+        refused.IsSuccess.ShouldBeFalse();
+        granted.GrantedQoS.ShouldBe(MqttQoS.AtLeastOnce);
+        message.ShouldBe(new Received<MqttQoS>("si/1", "hi", MqttQoS.AtLeastOnce));
+        client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves the reconnecting client subscribes again with the Subscription Identifier it subscribed with: closed by
+    /// the host, it connects again, and a message published after that reaches it with the identifier, as one before
+    /// the close did.
+    /// </summary>
+    [Fact]
+    public async Task ReconnectingClient_SubscribedWithAnIdentifier_SubscribesAgainWithIt()
+    {
+        // Arrange: the QoS field of the inbox carries the identifiers of the message.
+        await using ServerHost host = await ServerHost.StartAsync(static options => options.SubscriptionIdentifiers = true);
+        Channel<MqttConnectedInfo> connected = Channel.CreateUnbounded<MqttConnectedInfo>();
+        Inbox<string> inbox = new();
+        MqttWireReconnectOptions options = new()
+        {
+            ClientOptions = _ => ValueTask.FromResult(new MqttWireClientOptions { Uri = host.WebSocketUri, ClientId = "wire-rc" }),
+            InitialDelay = TimeSpan.FromMilliseconds(50),
+            OnConnected = info => connected.Writer.TryWrite(info),
+            OnMessage = (in MqttPublish message) => inbox.Add(new Received<string>(message.GetTopic(),
+                Encoding.UTF8.GetString(message.Payload), ReceivedIdentifiers.From(message))),
+        };
+        await using MqttWireReconnectingClient client = new(options);
+        (await client.StartAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+        (await connected.Reader.ReadAsync().AsTask().WaitAsync(s_failSafe)).IsReconnect.ShouldBeFalse();
+        (await client.SubscribeAsync("si/1", MqttQoS.AtLeastOnce, 16_384).AsTask().WaitAsync(s_failSafe)).IsSuccess
+            .ShouldBeTrue();
+        await using MqttWireClient publisher = CreateClient(host, "wire-pub", inbox: null);
+        (await publisher.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+        await publisher.PublishAsync("si/1", "before"u8.ToArray(), MqttQoS.AtLeastOnce).AsTask().WaitAsync(s_failSafe);
+        Received<string> before = await inbox.NextAsync();
+        host.Server.TryGetConnection("wire-rc", out MqttWireConnection? first).ShouldBeTrue();
+
+        // Act
+        first.Close(MqttReasonCode.AdministrativeAction);
+        MqttConnectedInfo again = await connected.Reader.ReadAsync().AsTask().WaitAsync(s_failSafe);
+        await publisher.PublishAsync("si/1", "after"u8.ToArray(), MqttQoS.AtLeastOnce).AsTask().WaitAsync(s_failSafe);
+        Received<string> after = await inbox.NextAsync();
+
+        // Assert
+        again.IsReconnect.ShouldBeTrue();
+        before.ShouldBe(new Received<string>("si/1", "before", "16384"));
+        after.ShouldBe(new Received<string>("si/1", "after", "16384"));
+    }
+
+    /// <summary>
     /// Creates a client for the host.
     /// </summary>
     /// <param name="host">

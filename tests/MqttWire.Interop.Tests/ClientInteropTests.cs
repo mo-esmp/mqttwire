@@ -194,6 +194,59 @@ public sealed class ClientInteropTests
     }
 
     /// <summary>
+    /// Proves the client's subscribe with a Subscription Identifier against MQTTnet's broker, which announces that
+    /// it supports them: the broker grants the subscriptions, and a message that matches two of them, an exact
+    /// topic with a one-byte identifier and a wildcard with the largest one, reaches the client with both, while a
+    /// message that matches the wildcard alone carries the wildcard's.
+    /// </summary>
+    [Fact]
+    public async Task SubscribeAsync_WithIdentifiersOnMqttNetBroker_MessagesCarryThoseOfTheirSubscriptions()
+    {
+        // Arrange: the QoS field of the inbox carries the identifiers of the message, sorted.
+        await using MqttNetBroker broker = await MqttNetBroker.StartAsync();
+        Inbox<string> inbox = new();
+        MqttWireClientOptions options = new()
+        {
+            Uri = broker.WebSocketUri,
+            ClientId = "wire-1",
+            OnMessage = (in MqttPublish message) => inbox.Add(new Received<string>(message.GetTopic(),
+                Encoding.UTF8.GetString(message.Payload), Sorted(ReceivedIdentifiers.From(message)))),
+        };
+        await using MqttWireClient client = new(options);
+        using IMqttClient publisher = new MqttClientFactory().CreateMqttClient();
+        MqttClientConnectResult announced = await publisher.ConnectAsync(new MqttClientOptionsBuilder()
+            .WithClientId("net-1")
+            .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V500)
+            .WithWebSocketServer(o => o.WithUri(broker.WebSocketUri.ToString()))
+            .Build()).WaitAsync(s_failSafe);
+        (await client.ConnectAsync().WaitAsync(s_failSafe)).IsConnected.ShouldBeTrue();
+
+        // Act
+        MqttRequestResult exact = await client.SubscribeAsync("a/b", MqttQoS.AtLeastOnce, 7).AsTask().WaitAsync(s_failSafe);
+        MqttRequestResult wildcard = await client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, 268_435_455).AsTask()
+            .WaitAsync(s_failSafe);
+        foreach (string topic in (string[])["a/b", "a/c"])
+        {
+            await publisher.PublishAsync(new MqttApplicationMessageBuilder()
+                .WithTopic(topic)
+                .WithPayload("hi"u8.ToArray())
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .Build()).WaitAsync(s_failSafe);
+        }
+
+        Received<string> toBoth = await inbox.NextAsync();
+        Received<string> toTheWildcard = await inbox.NextAsync();
+        await publisher.DisconnectAsync().WaitAsync(s_failSafe);
+
+        // Assert
+        announced.SubscriptionIdentifiersAvailable.ShouldBeTrue();
+        exact.GrantedQoS.ShouldBe(MqttQoS.AtLeastOnce);
+        wildcard.GrantedQoS.ShouldBe(MqttQoS.AtLeastOnce);
+        toBoth.ShouldBe(new Received<string>("a/b", "hi", "268435455,7"));
+        toTheWildcard.ShouldBe(new Received<string>("a/c", "hi", "268435455"));
+    }
+
+    /// <summary>
     /// Proves a client subscribed to a wildcard receives its own publish exactly once, because the next message
     /// after it is the following publish and not a duplicate.
     /// </summary>
@@ -300,6 +353,19 @@ public sealed class ClientInteropTests
         result.IsSuccess.ShouldBeTrue();
         message.Payload.ShouldBe("alive");
     }
+
+    /// <summary>
+    /// Sorts identifiers that are joined by <c>,</c> as text, since a broker may list the identifiers of two
+    /// subscriptions in either order.
+    /// </summary>
+    /// <param name="identifiers">
+    /// The identifiers, joined by <c>,</c>.
+    /// </param>
+    /// <returns>
+    /// The same identifiers in ordinal order, joined by <c>,</c>.
+    /// </returns>
+    private static string Sorted(string identifiers) =>
+        string.Join(',', identifiers.Split(',').Order(StringComparer.Ordinal));
 
     /// <summary>
     /// Creates a client for the broker with the options the tests vary.

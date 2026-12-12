@@ -1,4 +1,5 @@
-﻿using System.Text;
+﻿using System.Globalization;
+using System.Text;
 using MQTTnet;
 using MQTTnet.Protocol;
 
@@ -323,6 +324,164 @@ public sealed class ServerInteropTests
     }
 
     /// <summary>
+    /// Proves an MQTTnet client reads Subscription Identifiers Available 1 in the CONNACK of a server whose option is
+    /// on.
+    /// </summary>
+    [Fact]
+    public async Task Connect_SubscriptionIdentifiersOn_MqttNetClientSeesThemAvailable()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync(static options => options.SubscriptionIdentifiers = true);
+        IMqttClient client = host.CreateMqttNetClient();
+
+        // Act
+        MqttClientConnectResult result = await client.ConnectAsync(host.CreateMqttNetOptions("net-1").Build())
+            .WaitAsync(s_failSafe);
+
+        // Assert
+        result.ResultCode.ShouldBe(MqttClientConnectResultCode.Success);
+        result.SubscriptionIdentifiersAvailable.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves an MQTTnet client that subscribes with a Subscription Identifier is sent it with the topic's retained
+    /// message and with a publish that follows, at each length of the identifier's encoding, while a client that
+    /// subscribed to the same topic without one is sent none.
+    /// </summary>
+    /// <param name="identifier">
+    /// The Subscription Identifier.
+    /// </param>
+    [Theory]
+    [InlineData(7u)]
+    [InlineData(128u)]
+    [InlineData(268_435_455u)]
+    public async Task Subscribe_MqttNetClientWithAnIdentifier_GetsItWithTheRetainedMessageAndWithAPublish(
+        uint identifier)
+    {
+        // Arrange: the QoS field of the inboxes carries the identifiers of the message.
+        await using ServerHost host = await ServerHost.StartAsync(static options => options.SubscriptionIdentifiers = true);
+        Inbox<string> identified = new();
+        Inbox<string> plain = new();
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        await PublishAndWaitAsync(publisher,
+            Message("si/1", "state", MqttQualityOfServiceLevel.AtLeastOnce, retain: true));
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub",
+            args => AddWithIdentifiersAsync(identified, args));
+        IMqttClient other = await host.ConnectMqttNetClientAsync("net-plain", args => AddWithIdentifiersAsync(plain, args));
+
+        // Act
+        MqttClientSubscribeResult subscribed = await subscriber.SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
+            .WithTopicFilter(static filter => filter.WithTopic("si/1").WithAtLeastOnceQoS())
+            .WithSubscriptionIdentifier(identifier)
+            .Build()).WaitAsync(s_failSafe);
+        await other.SubscribeAsync(new MqttTopicFilterBuilder().WithTopic("si/1").WithAtLeastOnceQoS().Build())
+            .WaitAsync(s_failSafe);
+        await publisher.PublishAsync(Message("si/1", "marker", MqttQualityOfServiceLevel.AtLeastOnce))
+            .WaitAsync(s_failSafe);
+
+        // Assert: the retained message first, then the publish, both with the identifier; the other client gets none.
+        string expected = identifier.ToString(CultureInfo.InvariantCulture);
+        subscribed.Items.Single().ResultCode.ShouldBe(MqttClientSubscribeResultCode.GrantedQoS1);
+        (await identified.NextAsync()).ShouldBe(new Received<string>("si/1", "state", expected));
+        (await identified.NextAsync()).ShouldBe(new Received<string>("si/1", "marker", expected));
+        (await plain.NextAsync()).ShouldBe(new Received<string>("si/1", "state", string.Empty));
+        (await plain.NextAsync()).ShouldBe(new Received<string>("si/1", "marker", string.Empty));
+    }
+
+    /// <summary>
+    /// Proves that an MQTTnet client that subscribes again to a topic with another Subscription Identifier is sent
+    /// the new one from then on, and none after it subscribed again without one (MQTT 5, 3.8.4).
+    /// </summary>
+    [Fact]
+    public async Task Subscribe_MqttNetClientAgainWithAnotherIdentifier_ReplacesAndClearsIt()
+    {
+        // Arrange
+        await using ServerHost host = await ServerHost.StartAsync(static options => options.SubscriptionIdentifiers = true);
+        Inbox<string> inbox = new();
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+        IMqttClient subscriber = await host.ConnectMqttNetClientAsync("net-sub", args => AddWithIdentifiersAsync(inbox, args));
+
+        // Act
+        foreach ((uint identifier, string payload) in ((uint, string)[])[(7, "first"), (9, "second"), (0, "third")])
+        {
+            MqttClientSubscribeOptionsBuilder subscribe = new MqttClientSubscribeOptionsBuilder()
+                .WithTopicFilter(static filter => filter.WithTopic("si/2").WithAtLeastOnceQoS());
+            if (identifier != 0)
+            {
+                subscribe = subscribe.WithSubscriptionIdentifier(identifier);
+            }
+
+            await subscriber.SubscribeAsync(subscribe.Build()).WaitAsync(s_failSafe);
+            await publisher.PublishAsync(Message("si/2", payload, MqttQualityOfServiceLevel.AtLeastOnce))
+                .WaitAsync(s_failSafe);
+        }
+
+        // Assert
+        (await inbox.NextAsync()).ShouldBe(new Received<string>("si/2", "first", "7"));
+        (await inbox.NextAsync()).ShouldBe(new Received<string>("si/2", "second", "9"));
+        (await inbox.NextAsync()).ShouldBe(new Received<string>("si/2", "third", string.Empty));
+    }
+
+    /// <summary>
+    /// Proves that each member of a group of shared subscribers, MQTTnet clients that subscribed with identifiers of
+    /// their own, is sent its own identifier with the messages it takes, and that a client that is a member of the
+    /// group and a plain subscriber of the topic gets one copy for each subscription, each with that subscription's
+    /// identifier.
+    /// </summary>
+    [Fact]
+    public async Task Publish_ToAGroupOfMqttNetClientsWithIdentifiers_EachMemberGetsItsOwn()
+    {
+        // Arrange: the QoS field of the inbox carries the member's client id and the identifiers of the message.
+        const int messages = 6;
+        await using ServerHost host = await ServerHost.StartAsync(static options => options.SubscriptionIdentifiers = true);
+        Inbox<string> inbox = new();
+        IMqttClient? first = null;
+        foreach ((string member, uint identifier) in ((string, uint)[])[("net-member-1", 11), ("net-member-2", 12)])
+        {
+            IMqttClient client = await host.ConnectMqttNetClientAsync(member, args =>
+            {
+                inbox.Add(new Received<string>(args.ApplicationMessage.Topic,
+                    Encoding.UTF8.GetString(args.ApplicationMessage.Payload),
+                    $"{member}:{ReceivedIdentifiers.From(args.ApplicationMessage)}"));
+                return Task.CompletedTask;
+            });
+            await client.SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
+                .WithTopicFilter(static filter => filter.WithTopic("$share/workers/si/3").WithAtLeastOnceQoS())
+                .WithSubscriptionIdentifier(identifier)
+                .Build()).WaitAsync(s_failSafe);
+            first ??= client;
+        }
+
+        await first.ShouldNotBeNull().SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
+            .WithTopicFilter(static filter => filter.WithTopic("si/3").WithAtLeastOnceQoS())
+            .WithSubscriptionIdentifier(21)
+            .Build()).WaitAsync(s_failSafe);
+        IMqttClient publisher = await host.ConnectMqttNetClientAsync("net-pub");
+
+        // Act
+        for (int i = 0; i < messages; i++)
+        {
+            await publisher.PublishAsync(Message("si/3", $"m{i}", MqttQualityOfServiceLevel.AtLeastOnce))
+                .WaitAsync(s_failSafe);
+        }
+
+        List<Received<string>> received = [];
+        for (int i = 0; i < 2 * messages; i++)
+        {
+            received.Add(await inbox.NextAsync());
+        }
+
+        // Assert: every message once to the plain subscription, with 21, and once to the group, with the member's.
+        string[] expected = [.. Enumerable.Range(0, messages).Select(static i => $"m{i}")];
+        received.Where(static message => message.QoS == "net-member-1:21").Select(static message => message.Payload)
+            .ShouldBe(expected);
+        Received<string>[] toGroup = [.. received.Where(static message => message.QoS != "net-member-1:21")];
+        toGroup.Select(static message => message.Payload).Order(StringComparer.Ordinal).ShouldBe(expected);
+        toGroup.Count(static message => message.QoS == "net-member-1:11").ShouldBe(messages / 2);
+        toGroup.Count(static message => message.QoS == "net-member-2:12").ShouldBe(messages / 2);
+    }
+
+    /// <summary>
     /// Proves the test host's refusal of the user name <c>refuse-me</c> reaches an MQTTnet client as a refused connect
     /// with "bad user name or password".
     /// </summary>
@@ -609,6 +768,27 @@ public sealed class ServerInteropTests
     {
         MqttApplicationMessage message = args.ApplicationMessage;
         inbox.Add(new Received<bool>(message.Topic, Encoding.UTF8.GetString(message.Payload), message.Retain));
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Adds a message an MQTTnet client received to an inbox with its Subscription Identifiers in place of its QoS;
+    /// the client's message event.
+    /// </summary>
+    /// <param name="inbox">
+    /// The inbox.
+    /// </param>
+    /// <param name="args">
+    /// The event's arguments.
+    /// </param>
+    /// <returns>
+    /// A completed task.
+    /// </returns>
+    private static Task AddWithIdentifiersAsync(Inbox<string> inbox, MqttApplicationMessageReceivedEventArgs args)
+    {
+        MqttApplicationMessage message = args.ApplicationMessage;
+        inbox.Add(new Received<string>(message.Topic, Encoding.UTF8.GetString(message.Payload),
+            ReceivedIdentifiers.From(message)));
         return Task.CompletedTask;
     }
 
