@@ -23,9 +23,9 @@ public sealed class TopicRouterSharedPolicyTests
     private static readonly byte[] s_hi = "hi"u8.ToArray();
 
     /// <summary>
-    /// Proves that the random policy sends each message to the member its generator draws, and that a draw of a
-    /// member that left goes on to the next member in the ring: with a seeded generator, every pick is the one a
-    /// generator with the same seed predicts.
+    /// Proves that the random policy sends each message to the member its generator draws, and that a draw of the
+    /// slot of a member that left is followed by a draw among the connected members: with a seeded generator, every
+    /// pick is the one a generator with the same seed predicts.
     /// </summary>
     [Fact]
     public void Publish_RandomPolicy_SendsToTheMemberDrawn()
@@ -40,11 +40,20 @@ public sealed class TopicRouterSharedPolicyTests
         byte[] delivery = ServerPackets.Delivery(s_hi);
         int[] picked = new int[3];
 
-        // Act and assert: the slot of the member that left stays in the ring, empty, so a draw of 1 goes on to 2.
+        // Act and assert: the slot of the member that left stays in the ring, empty, so a draw of 1 is followed by
+        // a draw between 0 and 2, made as the router makes it: each candidate in turn replaces the one kept, with a
+        // chance of 1 in the number seen.
         for (int message = 0; message < messages; message++)
         {
-            int drawn = predictor.Next(3);
-            int expected = drawn == 1 ? 2 : drawn;
+            int expected = predictor.Next(3);
+            if (expected == 1)
+            {
+                expected = predictor.Next(1) == 0 ? 0 : 1;
+                if (predictor.Next(2) == 0)
+                {
+                    expected = 2;
+                }
+            }
             router.Publish(Publish()).ShouldBe(1, $"message {message}");
             for (int i = 0; i < links.Length; i++)
             {
@@ -56,6 +65,78 @@ public sealed class TopicRouterSharedPolicyTests
 
         picked[0].ShouldBeGreaterThan(0);
         picked[2].ShouldBeGreaterThan(0);
+    }
+
+    /// <summary>
+    /// Proves that the random policy spreads messages evenly over the members left after a run of members left: the
+    /// first 47 of 64 members leave, which leaves their slots empty in the group's array, and each of the 17 that stay
+    /// takes about a seventeenth of 6,400 messages, not the member after the empty slots most of them.
+    /// </summary>
+    [Fact]
+    public void Publish_RandomPolicyAfterARunOfMembersLeft_SpreadsTheMessagesEvenly()
+    {
+        // Arrange
+        const int joined = 64;
+        const int left = 47;
+        const int messages = 6_400;
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new(Options(MqttSharedSubscriptionPolicy.Random), TimeProvider.System, new Random(44));
+        TestConnection[] links = JoinGroup(harness, router, joined);
+        for (int i = 0; i < left; i++)
+        {
+            router.Unsubscribe(links[i].Connection.ShouldNotBeNull(), Shared).ShouldBeTrue();
+        }
+
+        int deliveryLength = ServerPackets.Delivery(s_hi).Length;
+
+        // Act
+        for (int message = 0; message < messages; message++)
+        {
+            router.Publish(Publish()).ShouldBe(1, $"message {message}");
+        }
+
+        // Assert: 376 each on average; five standard deviations either side, about 19 each, are 282 and 471.
+        int total = 0;
+        for (int i = 0; i < joined; i++)
+        {
+            int received = links[i].TakeWritten().Length / deliveryLength;
+            total += received;
+            if (i < left)
+            {
+                received.ShouldBe(0, $"member {i}");
+            }
+            else
+            {
+                received.ShouldBeInRange(282, 471, $"member {i}");
+            }
+        }
+
+        total.ShouldBe(messages);
+    }
+
+    /// <summary>
+    /// Proves that the least queued policy does not pick the connection a publish leaves out: of three members, the
+    /// first is idle and left out, the second holds two messages and the third none, so the third takes the message
+    /// and not the second, which the turn would reach after the first.
+    /// </summary>
+    [Fact]
+    public void Publish_LeastQueuedPolicyLeavingOutAnIdleMember_SendsToTheOtherIdleMember()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = new(Options(MqttSharedSubscriptionPolicy.LeastQueued));
+        TestConnection[] links = JoinGroup(harness, router, 3);
+        Hold(links[1], messages: 2);
+
+        // Act
+        int taken = router.Publish(Publish(), except: links[0].Connection);
+
+        // Assert
+        taken.ShouldBe(1);
+        links[0].TakeWritten().ShouldBeEmpty();
+        links[2].TakeWritten().ShouldBe(ServerPackets.Delivery(s_hi));
+        links[1].CompleteHeldWrites();
+        links[1].TakeWritten().ShouldBe([.. ServerPackets.Delivery(s_hi), .. ServerPackets.Delivery(s_hi)]);
     }
 
     /// <summary>

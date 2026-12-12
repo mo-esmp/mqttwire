@@ -39,4 +39,29 @@ internal sealed class ShareGroup(MqttTopic filter, TopicRoute parent) : TopicRou
     /// moment. It may be past the members a publish reads, which the pick takes as 0.
     /// </summary>
     public int Cursor { get; set; }
+
+    /// <summary>
+    /// Tells whether the group has a member other than one connection, as a publish reads its members: with no lock,
+    /// so a member that joins or leaves meanwhile may or may not be seen.
+    /// </summary>
+    /// <param name="connection">
+    /// The connection to leave out.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when a slot holds another connection, whether or not its client is connected;
+    /// <see langword="false"/> when the group has no member or only <paramref name="connection"/>.
+    /// </returns>
+    public bool HasMemberBesides(MqttWireConnection connection)
+    {
+        foreach (ref RouteMember member in Members)
+        {
+            object? target = Volatile.Read(ref member.Target);
+            if (target is not null && !ReferenceEquals(target, connection))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

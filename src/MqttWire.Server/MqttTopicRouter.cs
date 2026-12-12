@@ -539,8 +539,7 @@ public sealed partial class MqttTopicRouter
             // One byte, read once: the QoS and the two options are those of one subscribe. A group's is 0.
             byte options = member.Options;
             MqttWireConnection? connection = target as MqttWireConnection;
-            if (connection is not null && (ReferenceEquals(connection, except)
-                    || ((options & SubscribeCodec.NoLocalFlag) != 0 && IsSameClient(connection, publisher))))
+            if (IsLeftOut(target, connection, options, copy, except, publisher))
             {
                 continue;
             }
@@ -577,6 +576,41 @@ public sealed partial class MqttTopicRouter
 
         return taken;
     }
+
+    /// <summary>
+    /// Tells whether a publish leaves out a slot of its topic: a subscriber that is the connection left out, or that
+    /// asked for No Local and is the publisher's client; or, while the payload is still to be copied, a group whose
+    /// one member is the connection left out, which has nobody to send to and so is not worth the copy. A group that
+    /// has another member is not left out here, whether or not that member can take the message.
+    /// </summary>
+    /// <param name="target">
+    /// What the slot holds: a connection or a group.
+    /// </param>
+    /// <param name="connection">
+    /// <paramref name="target"/> as a connection, or <see langword="null"/> for a group.
+    /// </param>
+    /// <param name="options">
+    /// The subscription's options; 0 for a group.
+    /// </param>
+    /// <param name="copy">
+    /// Whether the payload is still to be copied.
+    /// </param>
+    /// <param name="except">
+    /// The connection left out, or <see langword="null"/>.
+    /// </param>
+    /// <param name="publisher">
+    /// The connection that published, or <see langword="null"/> when No Local is not looked at.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the slot is skipped.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsLeftOut(object target, MqttWireConnection? connection, byte options, bool copy,
+        MqttWireConnection? except, MqttWireConnection? publisher) =>
+        connection is not null
+            ? ReferenceEquals(connection, except)
+                || ((options & SubscribeCodec.NoLocalFlag) != 0 && IsSameClient(connection, publisher))
+            : copy && except is not null && !((ShareGroup)target).HasMemberBesides(except);
 
     /// <summary>
     /// Hands a message to one subscriber, at the lower of the message's QoS and the QoS the subscription was granted,

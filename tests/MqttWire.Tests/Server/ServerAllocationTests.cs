@@ -693,6 +693,43 @@ public sealed class ServerAllocationTests
     }
 
     /// <summary>
+    /// Proves that a client's publish to a topic whose one subscription is a group, whose one member is the publisher
+    /// left out, allocates nothing: the group has nobody to send to, so the payload is not copied.
+    /// </summary>
+    [Fact]
+    public void RouterPublish_ClientMessageToAGroupOfThePublisherOnly_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { SharedSubscriptions = true });
+        router.Subscribe(server, "$share/g/a/b", MqttQoS.AtMostOnce).ShouldBeTrue();
+        int taken = 0;
+        harness.Handler.Publish = (publisher, in publish) =>
+        {
+            taken += router.Publish(publish, except: publisher);
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        link.TakeWritten();
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        if (s_serverIsOptimized)
+        {
+            (after - before).ShouldBe(0);
+        }
+
+        taken.ShouldBe(0);
+        link.TakeWritten().ShouldBeEmpty();
+        router.SharedMessagesDropped.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that a client's publish to a topic with a plain subscriber and a group of shared subscribers allocates
     /// one thing in an optimized build, as it does without the group: the copy of the payload, which the plain
     /// subscriber and the group's member share. Picking the member allocates nothing.

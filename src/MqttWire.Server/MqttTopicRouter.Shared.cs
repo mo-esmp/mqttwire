@@ -277,7 +277,7 @@ public sealed partial class MqttTopicRouter
         // Once around the group from the start for the connected members; a second time for every member when one
         // was not connected, so that a session whose client is away parks the message, or a member whose client came
         // back meanwhile takes it.
-        int start = PickStart(group, members);
+        int start = PickStart(group, members, except);
         int steps = count;
         bool tried = false;
         for (int step = 0; step < steps; step++)
@@ -327,7 +327,8 @@ public sealed partial class MqttTopicRouter
     }
 
     /// <summary>
-    /// Picks the member a group's message is tried on first, by the router's policy.
+    /// Picks the member a group's message is tried on first, by the router's policy. A candidate is a connected
+    /// member other than the connection left out; the walk tries the others after it.
     /// </summary>
     /// <param name="group">
     /// The group.
@@ -335,16 +336,19 @@ public sealed partial class MqttTopicRouter
     /// <param name="members">
     /// The group's filled slots as the publish read them; at least one.
     /// </param>
+    /// <param name="except">
+    /// A connection that is skipped as a member, or <see langword="null"/>.
+    /// </param>
     /// <returns>
-    /// The index of the slot to begin at, below the number of <paramref name="members"/>. It may be an empty slot:
-    /// the walk goes on from there.
+    /// The index of the slot to begin at, below the number of <paramref name="members"/>. It is a candidate's when
+    /// the group has one; otherwise it may be an empty slot, and the walk goes on from there.
     /// </returns>
-    private int PickStart(ShareGroup group, Span<RouteMember> members)
+    private int PickStart(ShareGroup group, Span<RouteMember> members, MqttWireConnection? except)
     {
         int count = members.Length;
         if (_policy == MqttSharedSubscriptionPolicy.Random)
         {
-            return _random.Next(count);
+            return PickAtRandom(members, except);
         }
 
         int cursor = group.Cursor;
@@ -372,7 +376,8 @@ public sealed partial class MqttTopicRouter
             }
 
             MqttWireConnection? connection = (MqttWireConnection?)Volatile.Read(ref members[index].Target);
-            if (connection is not null && connection.TryGetHeldBytes(out int held) && held < fewest)
+            if (connection is not null && !ReferenceEquals(connection, except)
+                && connection.TryGetHeldBytes(out int held) && held < fewest)
             {
                 fewest = held;
                 best = index;
@@ -385,4 +390,61 @@ public sealed partial class MqttTopicRouter
 
         return best;
     }
+
+    /// <summary>
+    /// Draws the member a group's message is tried on first, each candidate as likely as the others: a slot is
+    /// drawn, and when it holds no candidate (it is empty, it is the connection left out, or its client is away) one
+    /// candidate is drawn among all of them, by reservoir sampling. Going on from the drawn slot instead would give
+    /// a run of empty slots to the member after it.
+    /// </summary>
+    /// <param name="members">
+    /// The group's filled slots as the publish read them; at least one.
+    /// </param>
+    /// <param name="except">
+    /// A connection that is skipped as a member, or <see langword="null"/>.
+    /// </param>
+    /// <returns>
+    /// The index of a candidate's slot; the slot drawn first when the group has no candidate, from which the walk
+    /// tries the members that are away.
+    /// </returns>
+    private int PickAtRandom(Span<RouteMember> members, MqttWireConnection? except)
+    {
+        int drawn = _random.Next(members.Length);
+        if (IsCandidate(ref members[drawn], except))
+        {
+            return drawn;
+        }
+
+        // The slot drawn is no candidate, so it is not among those counted here. Each of the candidates seen so far
+        // is kept with the same chance, 1 in their number.
+        int chosen = drawn;
+        int seen = 0;
+        for (int index = 0; index < members.Length; index++)
+        {
+            if (IsCandidate(ref members[index], except) && _random.Next(++seen) == 0)
+            {
+                chosen = index;
+            }
+        }
+
+        return chosen;
+    }
+
+    /// <summary>
+    /// Tells whether a slot of a group holds a member that a message is tried on in the first pass.
+    /// </summary>
+    /// <param name="member">
+    /// The slot.
+    /// </param>
+    /// <param name="except">
+    /// A connection that is skipped as a member, or <see langword="null"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> for a connected member other than <paramref name="except"/>; <see langword="false"/>
+    /// for an empty slot, that connection, or a member whose client is away.
+    /// </returns>
+    private static bool IsCandidate(ref RouteMember member, MqttWireConnection? except) =>
+        Volatile.Read(ref member.Target) is MqttWireConnection connection
+        && !ReferenceEquals(connection, except)
+        && connection.IsConnected;
 }

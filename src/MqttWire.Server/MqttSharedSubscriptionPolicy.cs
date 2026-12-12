@@ -24,8 +24,10 @@ public enum MqttSharedSubscriptionPolicy
     LeastQueued = 1,
 
     /// <summary>
-    /// Each message begins at a member drawn at random. Even over many messages, without the state round-robin
-    /// shares between publishes.
+    /// Each message begins at a connected member drawn at random, each as likely as the others, also when members
+    /// that left have left gaps in the group. Even over many messages, without the state round-robin shares between
+    /// publishes. A pick is one draw when the slot drawn holds a connected member, and reads every member when it
+    /// does not.
     /// </summary>
     Random = 2,
 }

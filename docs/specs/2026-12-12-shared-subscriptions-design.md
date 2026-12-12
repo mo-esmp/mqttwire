@@ -198,20 +198,33 @@ section 6 relies on.
 
 A publish that reaches a group's slot calls the pick with the payload already copied (the one
 copy every recipient shares, router design 5) and everything else by value, so that the plain
-walk's locals stay in registers. The pick returns whether a member took the message, or whether
+walk's locals stay in registers. When the payload is still to be copied and the publish leaves a
+connection out (`except`), a group whose one member is that connection is skipped before the
+copy: it has nobody to send to, so `Publish(publish, except: member)` to a topic with only that
+group allocates nothing. A group with another member is not skipped, whether or not that member
+can take the message. The pick returns whether a member took the message, or whether
 its lifetime had passed, which ends the whole fan-out as it does for plain subscribers.
 
-1. **Read the group's filled slots once**, and choose where to start:
+1. **Read the group's filled slots once**, and choose where to start. A candidate is a connected
+   member other than `except`:
    - **Round-robin**: at the cursor. After a member takes the message the cursor moves to the
      slot after it, so empty slots do not give the member behind them a double share. The
      cursor is read and written without an interlocked operation: two publishes at once can
      start at one member, so the spread is even over many messages, not over each one. The
      report measures an interlocked cursor beside it, under four publishers.
    - **Random**: at a slot drawn from `Random.Shared` (the tests give the router a seeded one,
-     through the internal constructor that already takes their clock). From there the walk is
-     the same ring, so a draw that lands on an empty slot needs no second draw.
-   - **Least queued**: at the connected member that holds the fewest bytes for its client, the
-     first from the cursor among equals, so that ties rotate. The bytes are those of the
+     through the internal constructor that already takes their clock), when it holds a
+     candidate. When it does not (an empty slot, `except`, or a member whose client is away),
+     one candidate is drawn among all of them by reservoir sampling, in one pass over the slots
+     and allocating nothing, so every candidate is as likely as the others. Going on from the
+     drawn slot instead would give a run of empty slots to the member after it: with 64 members
+     of which the first 47 left, the first of the 17 left would start 48 of every 64 picks. With
+     no candidate, the walk starts at the drawn slot and reaches the away members in its
+     second pass. *(Amended in review: the first version walked on from the drawn slot.)*
+   - **Least queued**: at the candidate that holds the fewest bytes for its client, the first
+     from the cursor among equals, so that ties rotate. `except` is not ranked: an idle
+     publisher would otherwise win the pick, be skipped, and leave the message to the next
+     member however busy. *(Amended in review.)* The bytes are those of the
      member's current link, waiting and being written: for a session, the handle the router
      holds follows the session to its current link, as `IsConnected` does, reading
      `session.Current` once. The read takes no lock and may be a moment old. Its cost grows with
@@ -325,9 +338,10 @@ Unit tests over the in-memory link, with real connections of a server
   that comes back between the two passes is not staged: nothing in a publish runs between the
   check of the first pass and the second, so the second pass, which sends to every member
   whatever its state, is what covers it;
-- the policies: a seeded random draw, and the walk on from an empty slot; least queued, with
-  ties rotating, and a resumed member whose new link is busy losing to an idle member while the
-  cursor points at it;
+- the policies: a seeded random draw, and a draw among the candidates after one of an empty
+  slot; an even spread over the 17 members left of 64 after the first 47 left; least queued,
+  with ties rotating, a resumed member whose new link is busy losing to an idle member while the
+  cursor points at it, and `except` not ranked;
 - during a fan-out (the hook in the in-memory link's write): a member that leaves and joins
   again, and a group that loses its last member and is made again, get the message at most once.
   Joining again can rebuild the group's array, which moves the slots, so the member after the
@@ -341,7 +355,8 @@ Unit tests over the in-memory link, with real connections of a server
   message reaches the group once.
 
 Allocation (`ServerAllocationTests`): a client's message to a group allocates only the copy of
-its payload, and a host's message nothing; the router's existing cases keep their numbers.
+its payload, and a host's message nothing; a client's message to a group whose one member is the
+publisher left out allocates nothing; the router's existing cases keep their numbers.
 Memory (`TopicRouterCostTests`): the existing bounds hold, and a group and a member are
 measured.
 
