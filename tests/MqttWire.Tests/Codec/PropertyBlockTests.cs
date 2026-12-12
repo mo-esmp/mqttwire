@@ -168,8 +168,9 @@ public sealed class PropertyBlockTests
         {
             foreach (PropertyContext context in s_contexts)
             {
-                bool repeatable = id == (byte)PropertyId.UserProperty
-                    || (id == (byte)PropertyId.SubscriptionIdentifier && context == PropertyContext.Publish);
+                // The Subscription Identifier repeats in a PUBLISH, and its repeat in a SUBSCRIBE is a protocol error
+                // with a test of its own.
+                bool repeatable = id is (byte)PropertyId.UserProperty or (byte)PropertyId.SubscriptionIdentifier;
                 if ((allowedIn & context) != 0 && !repeatable)
                 {
                     yield return [id, value, (ushort)context];
@@ -381,12 +382,19 @@ public sealed class PropertyBlockTests
     }
 
     /// <summary>
-    /// A subscription identifier may repeat in a publish but not in a subscribe.
+    /// Proves that a subscription identifier may repeat in a publish, and that a second one in a subscribe is a
+    /// protocol error, as MQTT 5, 3.8.2.1.2 names it, where every other property sent twice is malformed.
     /// </summary>
+    /// <param name="context">
+    /// The context, as the underlying type of <see cref="PropertyContext"/>.
+    /// </param>
+    /// <param name="expected">
+    /// The result the block is read with.
+    /// </param>
     [Theory]
     [InlineData((ushort)PropertyContext.Publish, MqttReasonCode.Success)]
-    [InlineData((ushort)PropertyContext.Subscribe, MqttReasonCode.MalformedPacket)]
-    public void TryRead_SubscriptionIdentifierTwice_RepeatsOnlyInPublish(ushort context, MqttReasonCode expected)
+    [InlineData((ushort)PropertyContext.Subscribe, MqttReasonCode.ProtocolError)]
+    public void TryRead_SubscriptionIdentifierTwice_RepeatsInPublishAndIsAProtocolErrorInSubscribe(ushort context, MqttReasonCode expected)
     {
         // Arrange
         MqttReader reader = new(Hex.Parse("04 0B 01 0B 02"));
@@ -396,6 +404,123 @@ public sealed class PropertyBlockTests
 
         // Assert
         result.ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that a subscription identifier whose variable byte integer is cut short, or runs to a fifth byte, is
+    /// malformed in a subscribe, not a protocol error.
+    /// </summary>
+    /// <param name="block">
+    /// The property block, its length first, as hex.
+    /// </param>
+    [Theory]
+    [InlineData("02 0B 80")]
+    [InlineData("06 0B 80 80 80 80 01")]
+    public void TryRead_SubscriptionIdentifierCutShortOrTooLong_IsMalformed(string block)
+    {
+        // Arrange
+        MqttReader reader = new(Hex.Parse(block));
+
+        // Act
+        MqttReasonCode result = PropertyBlock.TryRead(ref reader, PropertyContext.Subscribe, out _);
+
+        // Assert
+        result.ShouldBe(MqttReasonCode.MalformedPacket);
+    }
+
+    /// <summary>
+    /// Proves that a subscription identifier is read at each length of its variable byte integer.
+    /// </summary>
+    /// <param name="block">
+    /// The property block, its length first, as hex.
+    /// </param>
+    /// <param name="expected">
+    /// The identifier.
+    /// </param>
+    [Theory]
+    [InlineData("02 0B 01", 1u)]
+    [InlineData("02 0B 7F", 127u)]
+    [InlineData("03 0B 80 01", 128u)]
+    [InlineData("03 0B FF 7F", 16_383u)]
+    [InlineData("04 0B 80 80 01", 16_384u)]
+    [InlineData("04 0B FF FF 7F", 2_097_151u)]
+    [InlineData("05 0B 80 80 80 01", 2_097_152u)]
+    [InlineData("05 0B FF FF FF 7F", 268_435_455u)]
+    public void SubscriptionIdentifiers_EachLengthOfTheInteger_YieldsTheValue(string block, uint expected)
+    {
+        // Arrange
+        MqttReader reader = new(Hex.Parse(block));
+
+        // Act
+        MqttReasonCode result = PropertyBlock.TryRead(ref reader, PropertyContext.Publish, out PropertyBlock properties);
+        List<uint> identifiers = [];
+        foreach (uint identifier in properties.SubscriptionIdentifiers)
+        {
+            identifiers.Add(identifier);
+        }
+
+        // Assert
+        result.ShouldBe(MqttReasonCode.Success);
+        identifiers.ShouldBe([expected]);
+    }
+
+    /// <summary>
+    /// Proves that several subscription identifiers of one publish are yielded in the order they came, a repeated
+    /// value as often as it came, and that the properties between them are skipped.
+    /// </summary>
+    /// <param name="block">
+    /// The property block, its length first, as hex.
+    /// </param>
+    /// <param name="expected">
+    /// The identifiers, in order.
+    /// </param>
+    [Theory]
+    [InlineData("04 0B 07 0B 0C", new uint[] { 7, 12 })]
+    [InlineData("04 0B 07 0B 07", new uint[] { 7, 7 })]
+    [InlineData("13 26 00 01 6B 00 01 76 0B 80 01 02 00 00 00 05 0B 07 01 01", new uint[] { 128, 7 })]
+    public void SubscriptionIdentifiers_SeveralInOneBlock_YieldsEachInOrder(string block, uint[] expected)
+    {
+        // Arrange
+        MqttReader reader = new(Hex.Parse(block));
+
+        // Act
+        MqttReasonCode result = PropertyBlock.TryRead(ref reader, PropertyContext.Publish, out PropertyBlock properties);
+        List<uint> identifiers = [];
+        foreach (uint identifier in properties.SubscriptionIdentifiers)
+        {
+            identifiers.Add(identifier);
+        }
+
+        // Assert
+        result.ShouldBe(MqttReasonCode.Success);
+        identifiers.ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that a block without a subscription identifier, and the empty block, yield none.
+    /// </summary>
+    [Fact]
+    public void SubscriptionIdentifiers_BlockWithoutOne_YieldsNothing()
+    {
+        // Arrange
+        MqttReader reader = new(Hex.Parse("0C 26 00 01 6B 00 01 76 02 00 00 00 05"));
+        MqttReasonCode result = PropertyBlock.TryRead(ref reader, PropertyContext.Publish, out PropertyBlock properties);
+
+        // Act
+        int found = 0;
+        foreach (uint _ in properties.SubscriptionIdentifiers)
+        {
+            found++;
+        }
+
+        foreach (uint _ in PropertyBlock.Empty.SubscriptionIdentifiers)
+        {
+            found++;
+        }
+
+        // Assert
+        result.ShouldBe(MqttReasonCode.Success);
+        found.ShouldBe(0);
     }
 
     /// <summary>
