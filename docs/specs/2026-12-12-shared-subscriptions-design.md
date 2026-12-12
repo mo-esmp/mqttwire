@@ -361,3 +361,8 @@ group beside four on one topic, with the plain cursor and, in a build patched fo
 measurement only, the interlocked one. The memory of a group and of a member, and the size of
 `TopicRoute` on both runtimes. The results are in
 [the report](../bench/2026-12-shared-subscriptions.md).
+
+Measured: the plain path costs about 0.5 to 1.3 ns more per subscriber, on both runtimes and
+with the option off. A variant with a flag bit and `Unsafe.As` in place of the type test showed
+no gain that held, so the type test stays. The interlocked cursor was no faster under four
+publishers, so the plain cursor stays.

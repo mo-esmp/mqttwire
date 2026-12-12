@@ -212,8 +212,9 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   - Changed, with the option on: a connection subscribed to a topic plainly and through groups
     gets one copy for each subscription (MQTT 4.8.2), and `Publish` returns the number of
     deliveries taken. With it off, nothing changes: a `$share/` filter is refused, as before.
-  - A publish to a topic without groups costs what it did; a member costs the router what a
-    plain subscription does
+  - A member costs the router what a plain subscription does, and a publish to a group what
+    one to a single subscriber does. The publish walk now tells a group from a connection,
+    which costs about 1 ns per subscriber, with the option on or off
   ([the design](docs/specs/2026-12-12-shared-subscriptions-design.md),
   [the measurement](docs/bench/2026-12-shared-subscriptions.md)).
 - **Fixed: a message whose encoding throws is not sent on resume** (#44): `TrySend` answers

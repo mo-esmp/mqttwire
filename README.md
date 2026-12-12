@@ -316,7 +316,9 @@ above stays as it is.
   `$share/workers/jobs`. With the option off, the router refuses every `$share/` filter, as
   before; MQTT's code for a server that offers none is `0x9E`.
 - **It costs what a plain subscription does:** a member takes 165 to 195 bytes, and a group of
-  its own about 380 to 410, and a publish to a topic without groups costs what it did
+  its own about 380 to 410. A publish to a group costs what one to a single subscriber does.
+  The publish walk tells a group from a connection, which costs about 1 ns per subscriber,
+  whether or not the option is on
   ([the measurements](https://github.com/mo-esmp/mqttwire/blob/main/docs/bench/2026-12-shared-subscriptions.md)).
 
 ### Retained messages
