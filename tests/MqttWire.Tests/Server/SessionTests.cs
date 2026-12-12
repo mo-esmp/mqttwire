@@ -878,6 +878,46 @@ public sealed class SessionTests
     }
 
     /// <summary>
+    /// Proves that a QoS 1 or 2 delivery whose encoding throws on a connection with a session, after its exchange
+    /// record was taken, is held nowhere once <c>TrySend</c> has answered <see cref="MqttSendResult.NotOpen"/>: the
+    /// fault keeps the session, and the link that resumes it is sent nothing of the message. Before the record was
+    /// taken back, the session parked it and sent it again with DUP 1, so a message the host was told was not taken
+    /// reached the client anyway (the design of shared subscriptions, 5).
+    /// </summary>
+    /// <param name="qos">
+    /// The QoS of the delivery.
+    /// </param>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Theory]
+    [InlineData(MqttQoS.AtLeastOnce)]
+    [InlineData(MqttQoS.ExactlyOnce)]
+    public async Task TrySend_EncodingThrowsOnASession_HoldsNothingForTheResumedLink(MqttQoS qos)
+    {
+        // Arrange
+        ThrowingPool pool = new();
+        ServerHarness harness = ServerHarness.Create(
+            static options => options.MaxSessionExpiryInterval = TimeSpan.FromHours(1), pool);
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        pool.ThrowOnRent(which: 1);
+
+        // Act
+        MqttSendResult result = handle.TrySend(ServerHarness.Topic, "m1"u8.ToArray(), qos);
+        await first.RunEnded();
+        TestConnection second = harness.Accept();
+        second.Deliver(ConnectFor(cleanStart: false));
+        byte[] written = second.TakeWritten();
+
+        // Assert
+        result.ShouldBe(MqttSendResult.NotOpen);
+        pool.HasThrown.ShouldBeTrue();
+        written.ShouldBe(s_connAckSessionPresent);
+        handle.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Creates a harness whose server keeps sessions for up to an hour.
     /// </summary>
     /// <param name="configure">
