@@ -100,6 +100,31 @@ public sealed class ClientSessionTests
     }
 
     /// <summary>
+    /// Proves that a CONNACK with Session Present 1 that the link holds before the client encodes its CONNECT
+    /// resumes the session: the read loop reads it at once, and whether the client asks to resume is decided before.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_SessionPresent1HeldBeforeTheConnect_ResumesTheSession()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        await LoseConnectionAsync(await ConnectedAsync(session));
+        ClientHarness second = ClientHarness.Create(session: session);
+        second.Connector.Opening = static link => link.Deliver(ClientPackets.ConnAckSessionPresent);
+
+        // Act
+        MqttConnectAck ack = await second.Client.ConnectAsync().Within("The resumed connect");
+
+        // Assert
+        ack.IsConnected.ShouldBeTrue();
+        ack.SessionPresent.ShouldBeTrue();
+        DecodeConnect(second.NextPacket()).CleanStart.ShouldBeFalse();
+    }
+
+    /// <summary>
     /// Proves that after a CONNACK with Session Present 1 the client sends the PUBREL of a publish past its PUBREC
     /// first, then the publish that had no PUBACK again with DUP 1 and its identifier, and that a new publish takes an
     /// identifier not in use.

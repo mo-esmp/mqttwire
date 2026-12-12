@@ -57,7 +57,7 @@ public sealed partial class MqttWireClient : IAsyncDisposable
 
     /// <summary>
     /// Whether the CONNECT asked to resume the session (Clean Start 0), so that a CONNACK with Session Present 1 is
-    /// accepted; set when the CONNECT is encoded.
+    /// accepted; set before the read loop starts, which checks the CONNACK against it.
     /// </summary>
     private bool _resuming;
 

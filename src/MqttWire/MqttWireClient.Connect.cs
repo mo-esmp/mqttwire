@@ -135,6 +135,10 @@ public sealed partial class MqttWireClient
         CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(s_connectCanceled, this);
         try
         {
+            // Decided before the read loop starts, since the CONNACK it reads is checked against it: a CONNACK the
+            // link holds already is read before the CONNECT is encoded. The first connection of a session starts
+            // clean; every later one asks to resume (the design of sessions, 5.1).
+            _resuming = Session?.HasConnected == true;
             _ = ReadLoopAsync(link);
             byte[] connect = RentConnect(out int length);
 
@@ -187,8 +191,6 @@ public sealed partial class MqttWireClient
     /// </returns>
     private byte[] RentConnect(out int length)
     {
-        // The first connection of a session starts clean; every later one asks to resume (the design of sessions, 5.1).
-        _resuming = Session?.HasConnected == true;
         ConnectFields fields = new()
         {
             ClientId = Options.ClientId,
