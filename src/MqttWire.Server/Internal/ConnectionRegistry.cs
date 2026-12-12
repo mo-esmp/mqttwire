@@ -52,6 +52,19 @@ internal sealed class ConnectionRegistry
     private List<MqttWireConnection>? _abandoned;
 
     /// <summary>
+    /// The sessions whose client is away (the design of sessions, 4.4), in no order; <see langword="null"/> until the
+    /// first. Each keeps its handle in the client-id table, and no slot, and its place here in
+    /// <see cref="ServerSession.AwayIndex"/>.
+    /// </summary>
+    private List<ServerSession>? _away;
+
+    /// <summary>
+    /// How many ended away sessions have their <see cref="IMqttWireHandler.OnClosed"/> queued and not yet returned;
+    /// the stop waits for them as it waits for the slots.
+    /// </summary>
+    private int _reports;
+
+    /// <summary>
     /// Completes when no slot is taken that the stop waits for, or <see langword="null"/> when no one waits.
     /// </summary>
     private TaskCompletionSource? _empty;
@@ -147,6 +160,127 @@ internal sealed class ConnectionRegistry
     }
 
     /// <summary>
+    /// Removes a connection's table entry, as <see cref="RemoveFromTable"/> does, for a caller that holds
+    /// <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="connection">
+    /// The connection; one that is not in the table changes nothing.
+    /// </param>
+    public void RemoveFromTableLocked(MqttWireConnection connection)
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        if (_table.TryGetValue(connection.ClientId, out MqttWireConnection? current)
+            && ReferenceEquals(current, connection))
+        {
+            _table.Remove(connection.ClientId);
+        }
+    }
+
+    /// <summary>
+    /// Records that a session's client went away. The caller holds <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="session">
+    /// The session, which is not recorded yet.
+    /// </param>
+    public void AddAwayLocked(ServerSession session)
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        List<ServerSession> away = _away ??= [];
+        session.AwayIndex = away.Count;
+        away.Add(session);
+    }
+
+    /// <summary>
+    /// Forgets a session that was away: its client came back, or it ended. The caller holds <see cref="Gate"/>. The
+    /// last session takes its place, found by <see cref="ServerSession.AwayIndex"/>, so a removal costs the same
+    /// however many sessions are away, and the sweep or the stop that ends many at once holds the lock for as many
+    /// steps.
+    /// </summary>
+    /// <param name="session">
+    /// The session; one that is not recorded changes nothing.
+    /// </param>
+    public void RemoveAwayLocked(ServerSession session)
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        int index = session.AwayIndex;
+        if (_away is not { } away || index < 0)
+        {
+            return;
+        }
+
+        // In no order, so the last takes its place and nothing moves.
+        ServerSession last = away[^1];
+        away[index] = last;
+        last.AwayIndex = index;
+        away.RemoveAt(away.Count - 1);
+        session.AwayIndex = -1;
+    }
+
+    /// <summary>
+    /// Gets the number of sessions whose client is away, for the tests.
+    /// </summary>
+    public int AwayCount
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _away?.Count ?? 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the away session at an index, for a walk of them under <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="index">
+    /// The index, below <see cref="AwayCountLocked"/>.
+    /// </param>
+    /// <returns>
+    /// The session.
+    /// </returns>
+    public ServerSession AwayAtLocked(int index)
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        return _away![index]; // Within AwayCountLocked, which is 0 while the list does not exist.
+    }
+
+    /// <summary>
+    /// Gets the number of sessions whose client is away, for a caller that holds <see cref="Gate"/>.
+    /// </summary>
+    public int AwayCountLocked => _away?.Count ?? 0;
+
+    /// <summary>
+    /// Counts the <see cref="IMqttWireHandler.OnClosed"/> of an ended away session as one the stop waits for, until
+    /// <see cref="ReportDone"/>. The caller holds <see cref="Gate"/>.
+    /// </summary>
+    public void AddReportLocked()
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        _reports++;
+    }
+
+    /// <summary>
+    /// Records that the <see cref="IMqttWireHandler.OnClosed"/> of an ended away session has returned. Completes
+    /// <see cref="WhenEmptyAsync"/> when nothing else is waited for.
+    /// </summary>
+    public void ReportDone()
+    {
+        TaskCompletionSource? empty = null;
+        lock (Gate)
+        {
+            _reports--;
+            if (_taken + _reports == (_abandoned?.Count ?? 0))
+            {
+                empty = _empty;
+                _empty = null;
+            }
+        }
+
+        empty?.TrySetResult();
+    }
+
+    /// <summary>
     /// Frees a connection's slot, the last step of its end. Completes <see cref="WhenEmptyAsync"/> when this was
     /// the last slot taken that the stop waits for. The table entry is not touched: <see cref="RemoveFromTable"/>
     /// removed it before.
@@ -165,7 +299,7 @@ internal sealed class ConnectionRegistry
             _free[_freeCount++] = slot;
             _taken--;
             _abandoned?.Remove(connection);
-            if (_taken == (_abandoned?.Count ?? 0))
+            if (_taken + _reports == (_abandoned?.Count ?? 0))
             {
                 empty = _empty;
                 _empty = null;
@@ -199,7 +333,7 @@ internal sealed class ConnectionRegistry
 
             _abandoned ??= [];
             _abandoned.Add(connection);
-            if (_taken == _abandoned.Count)
+            if (_taken + _reports == _abandoned.Count)
             {
                 empty = _empty;
                 _empty = null;
@@ -285,7 +419,7 @@ internal sealed class ConnectionRegistry
     {
         lock (Gate)
         {
-            if (_taken == (_abandoned?.Count ?? 0))
+            if (_taken + _reports == (_abandoned?.Count ?? 0))
             {
                 return Task.CompletedTask;
             }

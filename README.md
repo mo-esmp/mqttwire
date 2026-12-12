@@ -50,8 +50,10 @@ What it does not do:
 - **No routing between clients in the server.** It keeps no subscription table, matches no
   wildcard and does no fan-out. Your handler does that on top, by itself or with
   `MqttTopicRouter`, an optional table for exact topics ([below](#routing-between-clients)).
-- **No sessions that survive a reconnect.** Nothing is stored for a client that is away, and
-  nothing is sent a second time. QoS 1 and 2 are complete exchanges inside one connection.
+- **Sessions only when you turn them on, and only in memory.** By default nothing is stored for
+  a client that is away, and nothing is sent a second time: QoS 1 and 2 are complete exchanges
+  inside one connection. With `MaxSessionExpiryInterval` set, a client that asks for a session
+  keeps it across a reconnect ([below](#sessions)); a stop of the server ends every session.
 - **No retained messages in the server.** It stores none: it passes the retain flag of a publish
   and the retain options of a subscription to your handler, which keeps them itself or with
   `MqttTopicRouter` ([below](#retained-messages)).
@@ -178,6 +180,7 @@ come before the endpoint.
 | `MaxOutgoingBytes` | 1,048,576 | How many bytes may wait for one client, at least 65,536: the topic, the properties and the payload of every message taken and not yet written, and the acknowledgements that wait. A client that falls further behind is disconnected. |
 | `MaxConnections` | `null` (no limit) | How many connections the server admits at once, at least 1. A client past it is refused with CONNACK `0x97` after your `OnConnectAsync` accepts it and before `OnAdmit`, so an unauthenticated client cannot learn which client ids are connected; one that takes over its own client id is always let in. |
 | `MaxTotalOutgoingBytes` | `null` (no limit) | How many bytes may wait for all clients together, at least `MaxOutgoingBytes`: the messages and acknowledgements queued behind each client's write in progress. A message written at once does not count. Past it, the clients that have the most waiting are disconnected first, until there is room. |
+| `MaxSessionExpiryInterval` | `TimeSpan.Zero` (no sessions) | The longest the server keeps the session of a client that is away, in whole seconds; a client's Session Expiry Interval is capped to it ([below](#sessions)). |
 
 An invalid option throws `OptionsValidationException` when the server is first resolved (in a
 `WebApplication`, at `MapMqttWire`), or at the latest when the host starts, which then does not
@@ -371,6 +374,38 @@ public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish
   packet's size; a message they make too large is `TooLarge`.
 - A host that keeps none pays nothing: a message without properties is written as before.
 
+### Sessions
+
+Sessions are off until you set `MaxSessionExpiryInterval`. Then a client that connects with a
+Session Expiry Interval over 0 keeps its session while it is away, for that interval at most:
+
+```csharp
+builder.Services.AddMqttWireServer<ChatHandler>(options =>
+    options.MaxSessionExpiryInterval = TimeSpan.FromMinutes(10));
+```
+
+- **Your handler changes nothing.** The `MqttWireConnection` you were given in `OnAdmit` stays
+  the same object while the client is away and after it comes back, so the subscriptions you
+  keep against it, in `MqttTopicRouter` or in your own table, stay in force. `TrySend` to it
+  while the client is away is taken and waits, QoS 0 included, within `MaxOutgoingMessages`
+  and `MaxOutgoingBytes`.
+- **When the client comes back** with Clean Start 0, it gets Session Present 1, then what was in
+  flight again (a PUBREL for a QoS 2 message past its PUBREC, the unacknowledged messages with
+  DUP 1), then what waited, in order. The new connection has `SessionPresent` true in `OnAdmit`
+  and gets `OnClosed(SessionResumed)` once the session is its own; publishes and subscribes on it
+  reach your handler with the connection you already hold.
+- **A session ends** with one `OnClosed` for your connection: `SessionExpired` when nobody came
+  back in time, `TakenOver` for a client that connects with Clean Start 1, `OutgoingLimitPassed`
+  when a waiting message would pass a limit (`TrySend` answers `Evicted`), `ClosedByHost` for
+  your own `Close`, `ServerStopping` when the host stops. A client that disconnects with a
+  Session Expiry Interval of 0 ends its session too.
+- An away session counts in `MaxConnections`. What it holds is outside `MaxTotalOutgoingBytes`
+  while the client is away.
+
+`MqttConnectRequest.CleanStart` and `SessionExpiryInterval` tell `OnConnectAsync` what the client
+asked for. [The design](https://github.com/mo-esmp/mqttwire/blob/main/docs/specs/2026-12-09-sessions-design.md)
+has the details.
+
 ### Sample: a group chat
 
 [`samples/GroupChat`](https://github.com/mo-esmp/mqttwire/tree/main/samples/GroupChat) is a chat with a topic per group and every member
@@ -390,8 +425,8 @@ the packages.
 ## Client
 
 `MqttWireClient` is a general MQTT 5 client over WebSockets. One instance is one connection. It
-never reconnects, never re-sends and keeps no session, so nothing of a broken connection
-survives into the next one.
+never reconnects, and without a session ([below](#client-sessions)) it re-sends nothing, so
+nothing of a broken connection survives into the next one.
 
 ```csharp
 await using MqttWireClient client = new(new MqttWireClientOptions
@@ -465,7 +500,7 @@ if (message.CorrelationData.SequenceEqual(requestId))
   it. `PublishAsync` has copied the payload before it returns.
 - `TryPublish` is for a caller that does not care about the acknowledgement. It returns `true`
   when the message was taken, and `false` with the reason (one of the statuses above that mean
-  "not sent") when it was not; the payload is copied before it returns, and the messages of both
+  "not sent") when it was not, in which case a session does not send it later either; the payload is copied before it returns, and the messages of both
   methods go out in the order of the calls. A QoS 1 or 2 message is acknowledged as usual, but
   nobody is told how the exchange ended, so a server's refusal is not reported. In the steady
   state it allocates nothing at any QoS: what a connection allocates once, such as the record of
@@ -482,6 +517,31 @@ if (message.CorrelationData.SequenceEqual(requestId))
   read the messages as one byte stream, as MQTT over WebSockets requires. Any MQTT 5 broker
   does.
 
+### Client sessions
+
+An `MqttClientSession` holds the client's side of a session across `MqttWireClient` instances.
+Give the same one to each client you connect, one at a time:
+
+```csharp
+MqttClientSession session = new(TimeSpan.FromMinutes(10));
+
+await using MqttWireClient client = new(new MqttWireClientOptions
+{
+    Uri = new Uri("wss://example.com/mqtt"),
+    ClientId = "my-client",
+    Session = session,
+});
+MqttConnectAck ack = await client.ConnectAsync(cancellationToken);
+bool resumed = ack.SessionPresent;
+```
+
+The first connection asks for a clean start, the later ones for the session. While connected,
+the client keeps a copy of each QoS 1 and 2 publish until it is acknowledged; when the server
+says Session Present 1, it sends those again with DUP 1 before `ConnectAsync` completes, and the
+server's subscriptions are still in force. With Session Present 0 the session starts empty. A
+publish sent again completed with `ConnectionLost` when its connection was lost: its second
+acknowledgement is not reported.
+
 ### Reconnecting client
 
 `MqttWireReconnectingClient` is opt-in. It makes a new `MqttWireClient` for every attempt, calls
@@ -489,9 +549,12 @@ your `ClientOptions` callback before each one (so an expired token can be replac
 between attempts, and subscribes again to what you subscribed to through it. It stops when
 retrying cannot help, such as a bad password.
 
-It does not bring back messages missed while disconnected, does not queue publishes while
-disconnected, and does not send anything a second time. `OnConnected` with `IsReconnect` is your
-signal to catch up by your own means.
+By default it does not bring back messages missed while disconnected, does not queue publishes
+while disconnected, and does not send anything a second time. `OnConnected` with `IsReconnect`
+is your signal to catch up by your own means. With `SessionExpiryInterval` set, it keeps one
+session for its lifetime: a server that kept it sends the messages missed meanwhile, the client
+sends again what was in flight, and on Session Present 1 (`OnConnected`'s
+`info.Ack.SessionPresent`) it does not subscribe again.
 
 ### Blazor WebAssembly
 

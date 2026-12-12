@@ -61,8 +61,7 @@ public sealed partial class MqttWireConnection
                 return false;
             }
 
-            MqttConnectRequest? request =
-                DecodeConnect(length, out bool announceKeepAlive, out bool sessionExpiryAsked);
+            MqttConnectRequest? request = DecodeConnect(length, out bool announceKeepAlive);
             _readBuffer.ConsumeCleared(length);
             if (request is null)
             {
@@ -82,22 +81,22 @@ public sealed partial class MqttWireConnection
             }
 
             State = result.State;
-            if (!Admit())
+            (Task? away, MqttWireConnection? moved) = Admit();
+            if (_state != ConnectionState.Active)
             {
                 // Refused, or closed in or after its admission: no CONNACK; an admitted one gets OnClosed at its end.
                 return false;
             }
 
-            SendConnAck(new ConnAckFields
+            if (away is not null && !await TryAttachAfterWaitAsync(away, moved).ConfigureAwait(false))
             {
-                ReasonCode = MqttReasonCode.Success,
-                SessionExpiryInterval = sessionExpiryAsked ? 0u : null,
-                ReceiveMaximum = ServerLimits.ReceiveMaximum,
-                MaximumQoS = _server.Options.MaxQoS == MqttQoS.AtLeastOnce ? 1 : null,
-                SubscriptionIdentifiersAvailable = false,
-                ServerKeepAlive = announceKeepAlive ? _keepAliveSeconds : null,
-                UserProperties = result.UserProperties,
-            });
+                // The session ended while its previous link did: this one was closed without a CONNACK, and gives
+                // up the send path the admission reserved for it.
+                ContinueSending(returned: null, failed: false, InlineWrites);
+                return false;
+            }
+
+            SendAcceptingConnAck(result, announceKeepAlive);
 
             // A CONNACK whose write failed at once has moved the connection on to Closing.
             active = _state == ConnectionState.Active;
@@ -110,6 +109,37 @@ public sealed partial class MqttWireConnection
                 // Every read has ended here, so the buffer can go back, cleared; one not held does nothing.
                 _readBuffer.ReturnCleared(_server.Pool);
             }
+        }
+    }
+
+    /// <summary>
+    /// Writes the CONNACK of an admitted connection, with Session Present and the Session Expiry Interval the server
+    /// uses; then, for a connection that resumed a session, tells the host it stands for the session no more
+    /// (<see cref="ReportResumed"/>).
+    /// </summary>
+    /// <param name="result">
+    /// The host's acceptance, whose user properties the CONNACK carries.
+    /// </param>
+    /// <param name="announceKeepAlive">
+    /// Whether the CONNACK carries Server Keep Alive.
+    /// </param>
+    private void SendAcceptingConnAck(in MqttConnectResult result, bool announceKeepAlive)
+    {
+        SendConnAck(new ConnAckFields
+        {
+            ReasonCode = MqttReasonCode.Success,
+            SessionPresent = SessionPresent,
+            SessionExpiryInterval = GetConnAckSessionExpiry(),
+            ReceiveMaximum = ServerLimits.ReceiveMaximum,
+            MaximumQoS = _server.Options.MaxQoS == MqttQoS.AtLeastOnce ? 1 : null,
+            SubscriptionIdentifiersAvailable = false,
+            ServerKeepAlive = announceKeepAlive ? _keepAliveSeconds : null,
+            UserProperties = result.UserProperties,
+        });
+
+        if (SessionPresent)
+        {
+            ReportResumed();
         }
     }
 
@@ -127,18 +157,13 @@ public sealed partial class MqttWireConnection
     /// <see langword="true"/> when the client asked for no keep-alive or for more than 60 seconds, so the CONNACK
     /// carries Server Keep Alive; meaningless when the result is <see langword="null"/>.
     /// </param>
-    /// <param name="sessionExpiryAsked">
-    /// <see langword="true"/> when the client asked for a Session Expiry Interval over 0, so the CONNACK carries 0;
-    /// meaningless when the result is <see langword="null"/>.
-    /// </param>
     /// <returns>
     /// The request for the host; <see langword="null"/> when the CONNECT is malformed or not acceptable, and the
     /// close has begun with a CONNACK that carries why.
     /// </returns>
-    private MqttConnectRequest? DecodeConnect(int length, out bool announceKeepAlive, out bool sessionExpiryAsked)
+    private MqttConnectRequest? DecodeConnect(int length, out bool announceKeepAlive)
     {
         announceKeepAlive = false;
-        sessionExpiryAsked = false;
         MqttReasonCode code = ConnectCodec.TryDecode(_readBuffer.GetData()[..length], out ConnectPacket connect);
         if (code != MqttReasonCode.Success)
         {
@@ -168,8 +193,9 @@ public sealed partial class MqttWireConnection
         _problemInformation =
             !properties.TryGetInteger(PropertyId.RequestProblemInformation, out uint problemInformation)
             || problemInformation != 0;
-        sessionExpiryAsked = properties.TryGetInteger(PropertyId.SessionExpiryInterval, out uint sessionExpiry)
-                             && sessionExpiry > 0;
+        // The session the client asks for is decided in the admission step (the design of sessions, 4.2).
+        SetSessionRequest(connect.CleanStart,
+            properties.TryGetInteger(PropertyId.SessionExpiryInterval, out uint sessionExpiry) ? sessionExpiry : 0);
 
         ClientId = Encoding.UTF8.GetString(connect.ClientId);
         return CreateRequest(connect);
@@ -314,7 +340,11 @@ public sealed partial class MqttWireConnection
             address is null ? null : new IPEndPoint(address, RunningContext.Connection.RemotePort);
         return new MqttConnectRequest(ClientId, userName, password,
             userProperties ?? (IReadOnlyList<MqttWireUserProperty>)[], remoteEndPoint, RunningContext.Request.IsHttps,
-            RunningContext);
+            RunningContext)
+        {
+            CleanStart = _cleanStart,
+            SessionExpiryInterval = TimeSpan.FromSeconds(_askedSessionExpiry),
+        };
     }
 
     /// <summary>
@@ -412,29 +442,32 @@ public sealed partial class MqttWireConnection
     /// CONNACK: that close found the send path reserved for the CONNACK and aborted the link, so no packet was
     /// written, and the send path is given up here. The reservation never outlives this method unless the CONNACK is
     /// to be written: should the close of the replaced connection throw, which it does not, this connection ends as
-    /// a fault (event 20) and gives the path up like one closed in the step.
+    /// a fault (event 20) and gives the path up like one closed in the step. A resumption whose session's link is
+    /// still connected closes that link itself, once it has the step's answer (<see cref="TryAttachAfterWaitAsync"/>).
     /// </summary>
     /// <returns>
-    /// <see langword="true"/> when the connection was admitted and is Active: the send path is reserved for its
-    /// CONNACK, which the caller writes now. <see langword="false"/> when it was refused, or was admitted and has
-    /// begun to close: the close has begun, the send path is not reserved, and no CONNACK is to be written; an
-    /// admitted connection gets <see cref="IMqttWireHandler.OnClosed"/> at its end.
+    /// The connection is Active when it was admitted: the send path is reserved for its CONNACK, which the caller
+    /// writes now, or once it has attached to its session when <c>Away</c> is not <see langword="null"/>, after
+    /// closing <c>Moved</c>. It is not Active when it was refused, or was admitted and has begun to close: the close
+    /// has begun, the send path is not reserved, and no CONNACK is to be written; an admitted connection gets
+    /// <see cref="IMqttWireHandler.OnClosed"/> at its end.
     /// </returns>
-    private bool Admit()
+    private (Task? Away, MqttWireConnection? Moved) Admit()
     {
         MqttAdmitResult admission;
         MqttWireConnection? replaced;
         bool full;
+        Task? away;
         try
         {
-            admission = _server.Admit(this, out replaced, out full);
+            admission = _server.Admit(this, out replaced, out full, out away);
         }
         catch (Exception exception)
         {
             BeginClose(CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError, reasonString: null);
             LogEnd(CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError, payloadLength: 0,
                 nameof(IMqttWireHandler.OnAdmit), exception);
-            return false;
+            return (null, null);
         }
 
         if (!admission.IsAccepted)
@@ -446,12 +479,15 @@ public sealed partial class MqttWireConnection
             }
 
             BeginClose(cause, admission.ReasonCode, admission.ReasonString);
-            return false;
+            return (null, null);
         }
 
         try
         {
-            replaced?.BeginClose(CloseCause.TakenOver, MqttReasonCode.SessionTakenOver, reasonString: null);
+            if (away is null)
+            {
+                replaced?.BeginClose(CloseCause.TakenOver, MqttReasonCode.SessionTakenOver, reasonString: null);
+            }
         }
         catch (Exception exception)
         {
@@ -463,11 +499,11 @@ public sealed partial class MqttWireConnection
         if (_state == ConnectionState.Active)
         {
             // A close from here on finds the send path taken until the CONNACK's write has ended, and aborts.
-            return true;
+            return (away, away is null ? null : replaced);
         }
 
         ContinueSending(returned: null, failed: false, InlineWrites);
-        return false;
+        return (null, null);
     }
 
     /// <summary>

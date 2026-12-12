@@ -49,6 +49,10 @@ internal static class RunRole
     /// <param name="tls">
     /// Whether the servers serve TLS.
     /// </param>
+    /// <param name="session">
+    /// Whether the server keeps sessions and every MQTT connection asks for one, which the churn ends with a
+    /// Session Expiry Interval of 0.
+    /// </param>
     /// <param name="dumps">
     /// A folder for heap dumps of MqttWire's server, idle and after activity, at both counts, taken with
     /// <c>dotnet-gcdump</c>, which must be installed; or <see langword="null"/> for none. Whether taking a dump
@@ -60,7 +64,7 @@ internal static class RunRole
     /// the run is inconclusive because the floor or MqttWire's idle state was measured while its heap was still
     /// moving.
     /// </returns>
-    public static async Task<int> RunAsync(int smallCount, int largeCount, bool tls, string? dumps)
+    public static async Task<int> RunAsync(int smallCount, int largeCount, bool tls, bool session, string? dumps)
     {
         // 64-bit, so that four times a large small count cannot wrap around.
         if (smallCount <= 0 || largeCount < 4L * smallCount)
@@ -72,19 +76,19 @@ internal static class RunRole
         }
 
         Stopwatch watch = Stopwatch.StartNew();
-        Log($"Idle-memory benchmark: {smallCount:N0} and {largeCount:N0} connections{(tls ? ", TLS" : string.Empty)}.");
+        Log($"Idle-memory benchmark: {smallCount:N0} and {largeCount:N0} connections{(tls ? ", TLS" : string.Empty)}{(session ? ", with sessions" : string.Empty)}.");
         if (dumps is not null)
         {
             Directory.CreateDirectory(dumps);
             Log($"Heap dumps go to {Path.GetFullPath(dumps)}; a dump taken between two states may change the later ones.");
         }
 
-        Measurement floorSmall = (await MeasureTargetAsync(ServerRole.FloorPath, smallCount, tls, dumps: null))[0];
-        Measurement floorLarge = (await MeasureTargetAsync(ServerRole.FloorPath, largeCount, tls, dumps: null))[0];
-        Measurement[] trafficSmall = await MeasureTargetAsync(ServerRole.TrafficPath, smallCount, tls, dumps: null);
-        Measurement[] trafficLarge = await MeasureTargetAsync(ServerRole.TrafficPath, largeCount, tls, dumps: null);
-        Measurement[] small = await MeasureTargetAsync(ServerRole.MqttPath, smallCount, tls, dumps);
-        Measurement[] large = await MeasureTargetAsync(ServerRole.MqttPath, largeCount, tls, dumps);
+        Measurement floorSmall = (await MeasureTargetAsync(ServerRole.FloorPath, smallCount, tls, session, dumps: null))[0];
+        Measurement floorLarge = (await MeasureTargetAsync(ServerRole.FloorPath, largeCount, tls, session, dumps: null))[0];
+        Measurement[] trafficSmall = await MeasureTargetAsync(ServerRole.TrafficPath, smallCount, tls, session, dumps: null);
+        Measurement[] trafficLarge = await MeasureTargetAsync(ServerRole.TrafficPath, largeCount, tls, session, dumps: null);
+        Measurement[] small = await MeasureTargetAsync(ServerRole.MqttPath, smallCount, tls, session, dumps);
+        Measurement[] large = await MeasureTargetAsync(ServerRole.MqttPath, largeCount, tls, session, dumps);
 
         string report = Figures.Report(smallCount, largeCount,
             new State("Floor, idle", floorSmall, floorLarge),
@@ -118,6 +122,10 @@ internal static class RunRole
     /// <param name="tls">
     /// Whether the server serves TLS.
     /// </param>
+    /// <param name="session">
+    /// Whether the server keeps sessions and every MQTT connection asks for one, which the churn ends with a
+    /// Session Expiry Interval of 0.
+    /// </param>
     /// <param name="dumps">
     /// A folder for heap dumps of the server after its idle and its after-activity measurement, or
     /// <see langword="null"/> for none.
@@ -130,7 +138,7 @@ internal static class RunRole
     /// The server did not start, did not hold exactly <paramref name="count"/> connections when it was measured,
     /// or something else happened than the benchmark expects.
     /// </exception>
-    private static async Task<Measurement[]> MeasureTargetAsync(string path, int count, bool tls, string? dumps)
+    private static async Task<Measurement[]> MeasureTargetAsync(string path, int count, bool tls, bool session, string? dumps)
     {
         EndpointKind kind = path switch
         {
@@ -145,14 +153,14 @@ internal static class RunRole
             _ => "the floor",
         };
         await WaitForPortsAsync(count);
-        using Process server = StartServer(tls, out Task<int> listening);
+        using Process server = StartServer(tls, session, out Task<int> listening);
         IdleClients? clients = null;
         try
         {
             int port = await listening.WaitAsync(s_serverLimit);
             string authority = string.Create(CultureInfo.InvariantCulture, $"127.0.0.1:{port}");
             using HttpClient http = CreateHttpClient(new Uri($"{(tls ? "https" : "http")}://{authority}"));
-            clients = new IdleClients(new Uri($"{(tls ? "wss" : "ws")}://{authority}{path}"), kind);
+            clients = new IdleClients(new Uri($"{(tls ? "wss" : "ws")}://{authority}{path}"), kind, session);
 
             await clients.OpenAsync(count);
             Log($"{target}, {count:N0}: connected.");
@@ -358,6 +366,9 @@ internal static class RunRole
     /// <param name="tls">
     /// Whether the server serves TLS.
     /// </param>
+    /// <param name="session">
+    /// Whether the server keeps sessions.
+    /// </param>
     /// <param name="listening">
     /// Completes with the port once the server has printed its <c>LISTENING</c> line; fails when the process
     /// ends without it.
@@ -365,7 +376,7 @@ internal static class RunRole
     /// <returns>
     /// The server's process, for the caller to end.
     /// </returns>
-    private static Process StartServer(bool tls, out Task<int> listening)
+    private static Process StartServer(bool tls, bool session, out Task<int> listening)
     {
         string program = Environment.ProcessPath
             ?? throw new InvalidOperationException("The path of this process is not known.");
@@ -383,6 +394,11 @@ internal static class RunRole
         if (tls)
         {
             start.ArgumentList.Add("--tls");
+        }
+
+        if (session)
+        {
+            start.ArgumentList.Add("--session");
         }
 
         Process server = Process.Start(start)

@@ -1,6 +1,6 @@
 # Roadmap
 
-Last updated: 2026-12-07
+Last updated: 2026-12-09
 
 Which release delivers what, for GrainWire and for MqttWire, the MQTT library it will run on.
 It records decisions that have been made; it has no dates, and the version numbers after the
@@ -26,7 +26,7 @@ MqttWire lives in this repository; its design moved here from GrainWire on 2026-
 | **0.1.0-preview.3** (published on nuget.org on 2026-11-28, by CI from the tag `v0.1.0-preview.3`; [what changed](../CHANGELOG.md#010-preview3-2026-11-28)) | Everything in 0.1.0-preview.2, with both packages built for .NET 11 as well as .NET 10: each carries a `net10.0` and a `net11.0` assembly from the same source (#47). A package icon (#32). |
 | **0.1.0-preview.4** (published on nuget.org on 2026-11-30, by CI from the tag `v0.1.0-preview.4`; [what changed](../CHANGELOG.md#010-preview4-2026-11-30)) | Everything in 0.1.0-preview.3, and `TryPublish`, a publish that keeps nothing for its acknowledgement (#53). `DisposeAsync` no longer completes before the task of the `ConnectAsync` it ends (#55). |
 | **0.1.0-preview.5** (tagged `v0.1.0-preview.5` on 2026-12-01; [what changed](../CHANGELOG.md#010-preview5-2026-12-01)) | Everything in 0.1.0-preview.4, and `MqttTopicRouter`: an optional table of exact topics and the fan-out on top of the handler, which a host calls after its own checks (#36, [its design](specs/2026-12-01-topic-router-design.md)). |
-| **0.1.0-preview.6** (not released yet; [what changed](../CHANGELOG.md#010-preview6)) | Everything in 0.1.0-preview.5, and retained messages (#37, [their design](specs/2026-12-01-retained-messages-design.md)). The server passes the options of a SUBSCRIBE and the Message Expiry Interval of a PUBLISH to the host, and `TrySend` takes a retain flag: what a host needs to keep retained messages itself. `MqttTopicRouter` keeps them for a host that calls it: one message for a topic, in memory, within limits and no longer than its lifetime, sent to a subscriber as its Retain Handling says; and it honours Retain As Published and No Local. A breaking change for every host: `OnSubscribe` takes the options in place of the QoS. And the properties of a PUBLISH (#38, [their design](specs/2026-12-03-publish-properties-design.md)): the host and the client read them, `TrySend` and the client write them, and `MqttTopicRouter` sends them on, unaltered, with what is left of a message's lifetime, live and retained. And limits across connections (#40, [their design](specs/2026-12-07-limits-across-connections-design.md)): a cap on the connections admitted and on the bytes waiting for all of them, both off by default. |
+| **0.1.0-preview.6** (not released yet; [what changed](../CHANGELOG.md#010-preview6)) | Everything in 0.1.0-preview.5, and retained messages (#37, [their design](specs/2026-12-01-retained-messages-design.md)). The server passes the options of a SUBSCRIBE and the Message Expiry Interval of a PUBLISH to the host, and `TrySend` takes a retain flag: what a host needs to keep retained messages itself. `MqttTopicRouter` keeps them for a host that calls it: one message for a topic, in memory, within limits and no longer than its lifetime, sent to a subscriber as its Retain Handling says; and it honours Retain As Published and No Local. A breaking change for every host: `OnSubscribe` takes the options in place of the QoS. And the properties of a PUBLISH (#38, [their design](specs/2026-12-03-publish-properties-design.md)): the host and the client read them, `TrySend` and the client write them, and `MqttTopicRouter` sends them on, unaltered, with what is left of a message's lifetime, live and retained. And limits across connections (#40, [their design](specs/2026-12-07-limits-across-connections-design.md)): a cap on the connections admitted and on the bytes waiting for all of them, both off by default. And sessions across a reconnect (#43, [their design](specs/2026-12-09-sessions-design.md)), off by default: the server keeps the session of a client that asks for one, in memory, within the outgoing limits and for at most `MaxSessionExpiryInterval`, with the host's connection object, and sends again what was in flight; the client and the reconnecting client keep their side in an `MqttClientSession`. |
 | **Later, each needing its own design** | Retained messages from MqttWire's own client: the retain flag of a publish and the options of a subscribe (no issue yet). Metrics (#39). Wildcards in the router, if a host comes to need them. |
 | **Only if a measurement asks for it** | Own WebSocket framing, if what Kestrel and .NET's WebSocket cost per connection turns out to be most of the total (#41). |
 | **After Unity 7** | A .NET Standard 2.1 build of the client (#42). |
@@ -34,9 +34,10 @@ MqttWire lives in this repository; its design moved here from GrainWire on 2026-
 
 Not planned: a raw TCP endpoint, MQTT 3.x, Will messages, topic aliases, Native AOT and trimming
 annotations (the owner, 2026-11-27; #29). Also not planned, but each with an issue that holds
-the case for it, should the owner change that decision: stored sessions (#43), shared
-subscriptions as a server feature (#44), subscription identifiers (#45) and enhanced
-authentication (#46).
+the case for it, should the owner change that decision: shared subscriptions as a server
+feature (#44), subscription identifiers (#45) and enhanced authentication (#46). Sessions across
+a reconnect (#43) left this list for 0.1.0-preview.6; sessions that outlive the server's
+process are still not planned.
 
 ## GrainWire
 

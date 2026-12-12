@@ -72,15 +72,19 @@ internal sealed class MqttNetBroker : IAsyncDisposable
     /// Decides whether a user name and password may connect; <see langword="null"/> accepts everyone. A
     /// <see langword="false"/> answer refuses the connection with bad user name or password.
     /// </param>
+    /// <param name="persistentSessions">
+    /// Whether the broker keeps the session of a client that asks for one; MQTTnet keeps none by default.
+    /// </param>
     /// <returns>
     /// The running broker.
     /// </returns>
-    public static async Task<MqttNetBroker> StartAsync(Func<string, string, bool>? validate = null)
+    public static async Task<MqttNetBroker> StartAsync(Func<string, string, bool>? validate = null,
+        bool persistentSessions = false)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Services.AddHostedMqttServer(options => options.Build());
+        builder.Services.AddHostedMqttServer(options => options.WithPersistentSessions(persistentSessions).Build());
         builder.Services.AddMqttConnectionHandler();
         builder.Services.AddConnections();
 

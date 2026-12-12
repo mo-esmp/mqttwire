@@ -521,4 +521,67 @@ internal static partial class ServerLog
     [LoggerMessage(EventId = 24, Level = LogLevel.Debug,
         Message = "The bytes waiting for all clients reached the server's limit and client {ClientId} held the most; the connection was evicted.")]
     public static partial void ServerOutgoingLimitPassed(ILogger logger, string clientId);
+
+    /// <summary>
+    /// Logs that a client's link ended for a reason that keeps its session, which waits for the client to come back
+    /// (the design of sessions, 10). The end of the link has a line of its own.
+    /// </summary>
+    /// <param name="logger">
+    /// The server's logger.
+    /// </param>
+    /// <param name="clientId">
+    /// The client identifier of the session.
+    /// </param>
+    /// <param name="expiryInterval">
+    /// The session's Session Expiry Interval, in seconds.
+    /// </param>
+    [LoggerMessage(EventId = 25, Level = LogLevel.Debug,
+        Message = "The session of client {ClientId} is kept for {ExpiryInterval} seconds while the client is away.")]
+    public static partial void SessionKept(ILogger logger, string clientId, uint expiryInterval);
+
+    /// <summary>
+    /// Logs that a new link of a client took over the session the server kept for it.
+    /// </summary>
+    /// <param name="logger">
+    /// The server's logger.
+    /// </param>
+    /// <param name="clientId">
+    /// The client identifier of the session.
+    /// </param>
+    /// <param name="resent">
+    /// How many deliveries the new link sends again, PUBLISHes and PUBRELs.
+    /// </param>
+    [LoggerMessage(EventId = 26, Level = LogLevel.Debug,
+        Message = "Client {ClientId} resumed its session; {Resent} deliveries are sent again.")]
+    public static partial void SessionResumed(ILogger logger, string clientId, int resent);
+
+    /// <summary>
+    /// Logs that a session's client did not come back within its Session Expiry Interval, and the session was
+    /// removed.
+    /// </summary>
+    /// <param name="logger">
+    /// The server's logger.
+    /// </param>
+    /// <param name="clientId">
+    /// The client identifier of the session.
+    /// </param>
+    [LoggerMessage(EventId = 27, Level = LogLevel.Debug, Message = "The session of client {ClientId} expired.")]
+    public static partial void SessionExpired(ILogger logger, string clientId);
+
+    /// <summary>
+    /// Logs that a session whose client was away ended for a reason other than its expiry: the host closed it, a
+    /// bound was passed, a clean start took the client id over, or the server stopped.
+    /// </summary>
+    /// <param name="logger">
+    /// The server's logger.
+    /// </param>
+    /// <param name="clientId">
+    /// The client identifier of the session.
+    /// </param>
+    /// <param name="reason">
+    /// Why it ended, as <see cref="IMqttWireHandler.OnClosed"/> is told.
+    /// </param>
+    [LoggerMessage(EventId = 28, Level = LogLevel.Debug,
+        Message = "The session of client {ClientId} ended while the client was away: {Reason}.")]
+    public static partial void AwaySessionEnded(ILogger logger, string clientId, MqttCloseReason reason);
 }

@@ -38,7 +38,7 @@ public sealed class CloseCauseTests
         }
 
         // Assert
-        reasons.Length.ShouldBe(15);
+        reasons.Length.ShouldBe(17);
         missing.ShouldBeEmpty();
     }
 
@@ -84,6 +84,10 @@ public sealed class CloseCauseTests
             else if (cause == CloseCause.ServerOutgoingLimitPassed)
             {
                 reason.ShouldBe(MqttCloseReason.OutgoingLimitPassed);
+            }
+            else if (cause == CloseCause.SessionMoved)
+            {
+                reason.ShouldBe(MqttCloseReason.TakenOver);
             }
             else if (!beforeAdmission)
             {

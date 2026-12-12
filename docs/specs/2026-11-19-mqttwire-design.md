@@ -9,9 +9,11 @@ Amended by [the client writes its answers when it runs out of input](2026-11-24-
 (6.9), [the client's send path](2026-11-25-client-send-path-design.md) (6.5, 6.9),
 [two target frameworks](2026-11-27-net11-target-design.md) (4; 10, item 12),
 [`TryPublish`](2026-11-29-client-try-publish-design.md) (6.3, 6.9),
-[the topic router](2026-12-01-topic-router-design.md) (3, 6.2, 6.10, 6.11, 6.13) and
+[the topic router](2026-12-01-topic-router-design.md) (3, 6.2, 6.10, 6.11, 6.13),
 [the properties of a PUBLISH](2026-12-03-publish-properties-design.md) (3, 6.2, 6.3, 6.4, 6.6,
-6.7, 6.8, 6.9, 6.11, 6.13, 6.14).
+6.7, 6.8, 6.9, 6.11, 6.13, 6.14) and
+[sessions across a reconnect](2026-12-09-sessions-design.md) (3, 6.2, 6.3, 6.4, 6.6, 6.9, 6.12,
+6.13, 6.14).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.

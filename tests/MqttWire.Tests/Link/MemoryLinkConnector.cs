@@ -1,4 +1,4 @@
-using MqttWire.Link;
+﻿using MqttWire.Link;
 
 namespace MqttWire.Tests.Link;
 
@@ -28,6 +28,12 @@ internal sealed class MemoryLinkConnector : IMqttLinkConnector
             }
         }
     }
+
+    /// <summary>
+    /// Gets or sets what is done with each new link before it is handed out, such as delivering bytes that the
+    /// client then finds waiting when its read loop starts; <see langword="null"/> for nothing.
+    /// </summary>
+    public Action<MemoryLink>? Opening { get; set; }
 
     /// <summary>
     /// Gets the number of held calls still pending.
@@ -86,6 +92,7 @@ internal sealed class MemoryLinkConnector : IMqttLinkConnector
     public ValueTask<LinkConnectResult> ConnectAsync(MqttWireClientOptions options, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        MemoryLink link;
         lock (_gate)
         {
             if (_holdConnects)
@@ -98,10 +105,12 @@ internal sealed class MemoryLinkConnector : IMqttLinkConnector
                 return new ValueTask<LinkConnectResult>(new LinkConnectResult(null, error));
             }
 
-            MemoryLink link = new();
+            link = new MemoryLink();
             _links.Add(link);
-            return new ValueTask<LinkConnectResult>(new LinkConnectResult(link, null));
         }
+
+        Opening?.Invoke(link);
+        return new ValueTask<LinkConnectResult>(new LinkConnectResult(link, null));
     }
 
     /// <summary>

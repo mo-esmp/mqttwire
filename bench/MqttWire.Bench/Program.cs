@@ -15,8 +15,9 @@ internal static class Program
     /// Runs the role the first argument names.
     /// </summary>
     /// <param name="args">
-    /// <c>server [--port &lt;p&gt;] [--tls]</c>, or
-    /// <c>run [--small &lt;n&gt;] [--large &lt;n&gt;] [--tls] [--dumps &lt;folder&gt;]</c>.
+    /// <c>server [--port &lt;p&gt;] [--tls] [--session]</c>, or
+    /// <c>run [--small &lt;n&gt;] [--large &lt;n&gt;] [--tls] [--session] [--dumps &lt;folder&gt;]</c>. With
+    /// <c>--session</c> the server keeps sessions and every MQTT connection asks for one.
     /// </param>
     /// <returns>
     /// 0 when the role ran to its end; 1 when the arguments name no role, or the run found something that makes
@@ -28,17 +29,18 @@ internal static class Program
         switch (role)
         {
             case "server":
-                await ServerRole.RunAsync(GetInt32(args, "--port", fallback: 0), HasFlag(args, "--tls"));
+                await ServerRole.RunAsync(GetInt32(args, "--port", fallback: 0), HasFlag(args, "--tls"), HasFlag(args, "--session"));
                 return 0;
             case "run":
                 return await RunRole.RunAsync(
                     GetInt32(args, "--small", fallback: 3_000),
                     GetInt32(args, "--large", fallback: 12_000),
                     HasFlag(args, "--tls"),
+                    HasFlag(args, "--session"),
                     GetString(args, "--dumps"));
             default:
-                Console.Error.WriteLine("Usage: MqttWire.Bench server [--port <p>] [--tls]");
-                Console.Error.WriteLine("       MqttWire.Bench run [--small <n>] [--large <n>] [--tls] [--dumps <folder>]");
+                Console.Error.WriteLine("Usage: MqttWire.Bench server [--port <p>] [--tls] [--session]");
+                Console.Error.WriteLine("       MqttWire.Bench run [--small <n>] [--large <n>] [--tls] [--session] [--dumps <folder>]");
                 return 1;
         }
     }

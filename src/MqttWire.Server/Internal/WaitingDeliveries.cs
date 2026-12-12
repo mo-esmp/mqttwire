@@ -69,6 +69,25 @@ internal sealed class WaitingDeliveries
     }
 
     /// <summary>
+    /// Reads a delivery by its place in the queue, without taking it.
+    /// </summary>
+    /// <param name="index">
+    /// The place, from 0, the first, to <see cref="Count"/> less one.
+    /// </param>
+    /// <returns>
+    /// The delivery.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// The place is not in the queue (a caller bug); nothing changes.
+    /// </exception>
+    public ref readonly PendingDelivery PeekAt(int index)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(index);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(index, Count);
+        return ref _items[(_head + index) & (_items.Length - 1)];
+    }
+
+    /// <summary>
     /// Removes the oldest delivery and drops its references to the topic and the payload.
     /// </summary>
     /// <exception cref="InvalidOperationException">

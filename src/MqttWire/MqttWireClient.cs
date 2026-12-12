@@ -54,6 +54,13 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// </summary>
     private readonly ArrayPool<byte> _pool;
 
+
+    /// <summary>
+    /// Whether the CONNECT asked to resume the session (Clean Start 0), so that a CONNACK with Session Present 1 is
+    /// accepted; set before the read loop starts, which checks the CONNACK against it.
+    /// </summary>
+    private bool _resuming;
+
     /// <summary>
     /// The read loop's buffer.
     /// </summary>
@@ -159,6 +166,28 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// DISCONNECT included (MQTT 5, 3.2.2.3.6).
     /// </summary>
     private uint _serverMaximumPacketSize = uint.MaxValue;
+
+    /// <summary>
+    /// The kept publishes of a resumed session not yet handed to the send path, in the order they were first sent,
+    /// under <see cref="_gate"/> (the design of sessions, 5.2): their identifiers are in use and they count as in
+    /// flight. Each is copied from the session and handed over only when the server's Receive Maximum has a place
+    /// for it and the bytes waiting to be written leave room for it, within
+    /// <see cref="ClientLimits.MaxPendingPublishBytes"/>; a new publish is refused while any waits, so none goes
+    /// before them. <see langword="null"/> when none waits, which the end of a write reads without the lock.
+    /// </summary>
+    private Queue<KeptResend>? _resends;
+
+    /// <summary>
+    /// Whether a thread is handing resends over (<see cref="ScheduleResends"/>), under <see cref="_gate"/>: one at a
+    /// time, so they go in order.
+    /// </summary>
+    private bool _schedulingResends;
+
+    /// <summary>
+    /// Whether room was freed while another thread was handing resends over, which then looks again; under
+    /// <see cref="_gate"/>.
+    /// </summary>
+    private bool _resendRoomFreed;
 
     /// <summary>
     /// The bytes of the PUBLISH packets waiting in the send path or being written. A publish adds its size under
@@ -346,6 +375,17 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     internal MqttWireClientOptions Options { get; }
 
     /// <summary>
+    /// Gets the session the client connects with, or <see langword="null"/> for none: the one the reconnecting client
+    /// sets for its whole lifetime, or else <see cref="MqttWireClientOptions.Session"/>. Set only by an object
+    /// initializer, before the client is used.
+    /// </summary>
+    internal MqttClientSession? Session
+    {
+        get => field ?? Options.Session;
+        init;
+    }
+
+    /// <summary>
     /// Gets the keep-alive interval rounded up to whole seconds.
     /// </summary>
     internal TimeSpan KeepAlive { get; }
@@ -429,6 +469,12 @@ public sealed partial class MqttWireClient : IAsyncDisposable
             {
                 return Task.FromException<MqttConnectAck>(
                     new InvalidOperationException("ConnectAsync can be called once: a client serves one connection."));
+            }
+
+            if (Session is { } session && !session.TryAcquire(this))
+            {
+                return Task.FromException<MqttConnectAck>(new InvalidOperationException(
+                    "The session is held by another client, which has not ended yet: a session serves one client at a time."));
             }
 
             _phase = Phase.Connecting;

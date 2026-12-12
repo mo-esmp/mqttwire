@@ -67,4 +67,21 @@ public sealed class MqttWireServerOptions
     /// within the close deadline.
     /// </summary>
     public long? MaxTotalOutgoingBytes { get; set; }
+
+    /// <summary>
+    /// Gets or sets the longest the server keeps a session for a client that is away: the Session Expiry Interval
+    /// a client asks for is capped to it, and the CONNACK says the interval the server uses whenever it differs from
+    /// what the client asked. The default, <see cref="TimeSpan.Zero"/>, keeps no session: a client that asks for one
+    /// is told 0, and every connection starts and ends empty. Whole seconds, at most 4,294,967,295, which MQTT means
+    /// as "never expires" when the client asks for it too.
+    /// </summary>
+    /// <remarks>
+    /// A session keeps the connection the host was given, so the host's subscriptions stay in force across a
+    /// reconnect; the deliveries the client had not acknowledged, sent again when it comes back; and the messages
+    /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS)"/> hands it while it is away,
+    /// within <see cref="MaxOutgoingMessages"/> and <see cref="MaxOutgoingBytes"/>. An away session counts in
+    /// <see cref="MaxConnections"/>; what it parks is outside <see cref="MaxTotalOutgoingBytes"/> until the client
+    /// comes back.
+    /// </remarks>
+    public TimeSpan MaxSessionExpiryInterval { get; set; }
 }

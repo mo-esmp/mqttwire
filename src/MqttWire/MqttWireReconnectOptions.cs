@@ -33,6 +33,18 @@ public sealed class MqttWireReconnectOptions
     public TimeSpan MaxDelay { get; init; } = TimeSpan.FromSeconds(15);
 
     /// <summary>
+    /// Gets the Session Expiry Interval to ask the server for: <see cref="TimeSpan.Zero"/>, the default, for no
+    /// session, as before; over zero, in whole seconds, for one <see cref="MqttClientSession"/> the reconnecting
+    /// client keeps for its lifetime and connects every attempt with. On a CONNACK with Session Present 1 the
+    /// remembered subscriptions are not made again, since the server kept them; with Session Present 0 they are.
+    /// </summary>
+    /// <remarks>
+    /// The options the <see cref="ClientOptions"/> callback returns must then leave
+    /// <see cref="MqttWireClientOptions.Session"/> <see langword="null"/>.
+    /// </remarks>
+    public TimeSpan SessionExpiryInterval { get; init; }
+
+    /// <summary>
     /// Gets the callback for each connection made, after the remembered subscriptions were made again, or
     /// <see langword="null"/>.
     /// </summary>

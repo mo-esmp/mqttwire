@@ -1,4 +1,5 @@
-﻿using MqttWire.Server.Internal;
+﻿using MqttWire.Server;
+using MqttWire.Server.Internal;
 
 namespace MqttWire.Tests.Server;
 
@@ -241,5 +242,57 @@ public sealed class ExchangeRecordsTests
         secondOwner.ShouldBe((ushort)1);
         firstOwnersThird.ShouldBe((ushort)3);
         firstOwner.ShouldBe((ushort)3);
+    }
+
+    /// <summary>
+    /// Proves that records that keep no messages may outgrow the array of messages a session left in the pooled
+    /// object: removing the first of 17 deliveries, after a session's 16 were cleared, does not read past it.
+    /// </summary>
+    [Fact]
+    public void RemoveDeliveryAt_AfterASessionsSmallerMessageArray_RemovesTheRecord()
+    {
+        // Arrange
+        ExchangeRecords records = new() { KeepsMessages = true };
+        PendingDelivery message = new(MqttTopic.Create("a/b"), new byte[1], MqttQoS.AtLeastOnce);
+        ushort last = 0;
+        for (int i = 0; i < 16; i++)
+        {
+            records.AddDelivery(ExchangePhase.DeliveryAwaitingPubAck, now: 1, ref last, message);
+        }
+
+        records.Clear();
+        for (int i = 0; i < 17; i++)
+        {
+            records.AddDelivery(ExchangePhase.DeliveryAwaitingPubAck, now: 2, ref last);
+        }
+
+        // Act
+        records.RemoveDeliveryAt(0);
+
+        // Assert
+        records.DeliveryCount.ShouldBe(16);
+        records.HeldBytes.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the bytes of the kept messages are counted past what an <see cref="int"/> holds: 256 deliveries of
+    /// a 9 MiB payload, the window's most, hold about 2.4 GB.
+    /// </summary>
+    [Fact]
+    public void AddDelivery_KeptMessagesPastInt32_CountsThemAll()
+    {
+        // Arrange
+        ExchangeRecords records = new() { KeepsMessages = true };
+        PendingDelivery message = new(MqttTopic.Create("a/b"), new byte[9 * 1_048_576], MqttQoS.AtLeastOnce);
+        ushort last = 0;
+
+        // Act
+        for (int i = 0; i < 256; i++)
+        {
+            records.AddDelivery(ExchangePhase.DeliveryAwaitingPubAck, now: 1, ref last, message);
+        }
+
+        // Assert
+        records.HeldBytes.ShouldBe(256L * message.Charge);
     }
 }

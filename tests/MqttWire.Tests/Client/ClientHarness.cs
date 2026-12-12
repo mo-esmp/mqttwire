@@ -99,6 +99,9 @@ internal sealed class ClientHarness
     /// <param name="maxIncomingPacketBytes">
     /// The largest packet the client accepts, or <see langword="null"/> for the default.
     /// </param>
+    /// <param name="session">
+    /// The session the client connects with, or <see langword="null"/> for none.
+    /// </param>
     /// <returns>
     /// The harness.
     /// </returns>
@@ -107,7 +110,8 @@ internal sealed class ClientHarness
         ArrayPool<byte>? pool = null,
         MqttMessageHandler? onMessage = null,
         Action<MqttClientCloseInfo>? onClosed = null,
-        int? maxIncomingPacketBytes = null)
+        int? maxIncomingPacketBytes = null,
+        MqttClientSession? session = null)
     {
         MqttWireClientOptions options = new()
         {
@@ -117,6 +121,7 @@ internal sealed class ClientHarness
             Password = "p",
             KeepAlive = keepAlive ?? TimeSpan.FromSeconds(15),
             MaxIncomingPacketBytes = maxIncomingPacketBytes ?? 1_048_576,
+            Session = session,
         };
         List<MqttClientCloseInfo> closed = [];
         MemoryLinkConnector connector = new();

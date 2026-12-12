@@ -1,8 +1,8 @@
 // MQTT.js against MqttWire's server (design 6.13 item 7): an independent MQTT 5 client checks the
-// server at QoS 0, 1 and 2 in both directions, retained messages with the subscription options
-// that govern them, the properties of a publish and a request with its answer, No Local, and the ends a client sees: a refusal, a takeover, a publish over
-// the limit and the host stopping. The server is tests/MqttWire.TestHost, started as a process of
-// its own by host.mjs.
+// server at QoS 0, 1 and 2 in both directions, retained messages with the subscription options that
+// govern them, the properties of a publish and a request with its answer, No Local, a resumed
+// session, and the ends a client sees: a refusal, a takeover, a publish over the limit and the host
+// stopping. The server is tests/MqttWire.TestHost, started as a process of its own by host.mjs.
 
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -413,6 +413,32 @@ test("two hundred QoS 2 publishes in a row all arrive once", { timeout }, async 
   const payloads = (await received).map((message) => message.payload.toString());
   const expected = Array.from({ length: count }, (_, i) => `m${i}`);
   assert.deepEqual(payloads, [...expected, "end"]);
+});
+
+test("a resumed session keeps its subscription and sends what was published while it was away", { timeout }, async (t) => {
+  // Arrange: a host of its own that keeps sessions, stopped whatever happens next.
+  const sessionHost = await startHost(["--max-session-expiry-seconds", "3600"]);
+  t.after(() => sessionHost.stop());
+  const topic = "t/js/session";
+  const session = { clientId: "js-session", clean: false, properties: { sessionExpiryInterval: 60 } };
+  const { client: first, connack: firstConnack } = await connect(sessionHost.url, session);
+  await first.subscribeAsync(topic, { qos: 1 });
+  await first.endAsync();
+  const { client: publisher } = await connect(sessionHost.url);
+  await publisher.publishAsync(topic, "while away", { qos: 1 });
+
+  // Act: a new client with the same id and Clean Start 0; it does not subscribe.
+  const second = open(sessionHost.url, session);
+  const received = messages(second, 1);
+  const [connack] = await once(second, "connect");
+
+  // Assert
+  assert.equal(firstConnack.sessionPresent, false);
+  assert.equal(connack.sessionPresent, true);
+  const [message] = await received;
+  assert.equal(message.topic, topic);
+  assert.equal(message.payload.toString(), "while away");
+  assert.equal(message.packet.qos, 1);
 });
 
 test("the client is told 0x8B when the host stops", { timeout }, async (t) => {

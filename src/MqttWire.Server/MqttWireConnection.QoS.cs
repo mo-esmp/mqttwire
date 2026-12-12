@@ -135,13 +135,7 @@ public sealed partial class MqttWireConnection
                 return false;
             }
 
-            ExchangeRecords? records = _records;
-            if (records is null)
-            {
-                records = _server.Pools.Records.Get();
-                Volatile.Write(ref _records, records);
-            }
-
+            ExchangeRecords records = _records ?? RentRecords();
             records.AddIncoming(packetIdentifier, now);
             return true;
         }
@@ -287,10 +281,17 @@ public sealed partial class MqttWireConnection
             }
             else
             {
-                outcome = MoveDelivery(ref records.DeliveryAt(index), type, failed, now);
+                ref ExchangeRecord record = ref records.DeliveryAt(index);
+                ExchangePhase phase = record.Phase;
+                outcome = MoveDelivery(ref record, type, failed, now);
                 if (outcome == DeliveryAckOutcome.Ended)
                 {
                     drain = EndDeliveryAt(records, index, out emptied);
+                }
+                else if (phase != record.Phase)
+                {
+                    // Past its PUBREC: a session sends it again as a PUBREL alone, so its message is let go.
+                    records.ReleaseMessageAt(index);
                 }
             }
         }
@@ -385,7 +386,7 @@ public sealed partial class MqttWireConnection
             Volatile.Write(ref _records, value: null);
         }
 
-        if (_waiting is null || _writing || _state != ConnectionState.Active)
+        if ((_waiting is null && !HasResendPending) || _writing || _state != ConnectionState.Active)
         {
             return false;
         }
@@ -413,8 +414,9 @@ public sealed partial class MqttWireConnection
     /// the first record takes the records object from the server's pool. Called under the lock, with the connection
     /// Active and <see cref="HasWindowRoom"/> true. A delivery at QoS 0 takes nothing.
     /// </summary>
-    /// <param name="qos">
-    /// The delivery's QoS, already lowered to <see cref="MqttWireServerOptions.MaxQoS"/>.
+    /// <param name="delivery">
+    /// The delivery, its QoS already lowered to <see cref="MqttWireServerOptions.MaxQoS"/>; a session's link keeps it
+    /// beside the record until its PUBACK or PUBREC, to send it again on the session's next link.
     /// </param>
     /// <param name="now">
     /// The time, a timestamp of the server's clock.
@@ -422,25 +424,99 @@ public sealed partial class MqttWireConnection
     /// <returns>
     /// The packet identifier at QoS 1 and 2; 0 at QoS 0.
     /// </returns>
-    private ushort TakeDeliveryRecord(MqttQoS qos, long now)
+    private ushort TakeDeliveryRecord(in PendingDelivery delivery, long now)
     {
         Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
+        MqttQoS qos = delivery.QoS;
         if (qos == MqttQoS.AtMostOnce)
         {
             return 0;
         }
 
-        ExchangeRecords? records = _records;
-        if (records is null)
-        {
-            records = _server.Pools.Records.Get();
-            Volatile.Write(ref _records, records);
-        }
-
+        ExchangeRecords records = _records ?? RentRecords();
         ExchangePhase phase = qos == MqttQoS.AtLeastOnce
             ? ExchangePhase.DeliveryAwaitingPubAck
             : ExchangePhase.DeliveryAwaitingPubRec;
-        return records.AddDelivery(phase, now, ref _lastDeliveryIdentifier);
+        return records.AddDelivery(phase, now, ref _lastDeliveryIdentifier, delivery);
+    }
+
+    /// <summary>
+    /// Takes the records object from the server's pool for the connection's first exchange; a session's link has it
+    /// keep the messages of its deliveries. Called under the lock.
+    /// </summary>
+    /// <returns>
+    /// The records, empty, now the connection's.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The pool threw; nothing changed.
+    /// </exception>
+    private ExchangeRecords RentRecords()
+    {
+        Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
+        ExchangeRecords records = _server.Pools.Records.Get();
+        records.KeepsMessages = _session is not null;
+        Volatile.Write(ref _records, records);
+        return records;
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether a resumed session's deliveries are still to be sent again on this link;
+    /// read under the lock. Always <see langword="false"/> for a connection without a session, at the cost of one
+    /// null check.
+    /// </summary>
+    private bool HasResendPending => _session is not null && _records is { ResendCount: > 0 };
+
+    /// <summary>
+    /// Takes the next delivery of a resumed session to send again, when the client's window has room for it; called
+    /// in the hold of <see cref="TakeOpenStep"/> while <see cref="HasResendPending"/>. A caller that has made its
+    /// writes takes nothing and hands over.
+    /// </summary>
+    /// <param name="now">
+    /// The time, a timestamp of the server's clock: the deadline of the delivery taken starts again.
+    /// </param>
+    /// <param name="handOver">
+    /// Whether the caller has made its writes on its thread.
+    /// </param>
+    /// <param name="delivery">
+    /// The message to send again when the result is <see cref="SendStep.Resend"/>.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The delivery's packet identifier when the result is <see cref="SendStep.Resend"/> or
+    /// <see cref="SendStep.Release"/>; otherwise 0.
+    /// </param>
+    /// <returns>
+    /// <see cref="SendStep.Release"/>, <see cref="SendStep.Resend"/>, <see cref="SendStep.HandOver"/>, or
+    /// <see cref="SendStep.Idle"/> with the send path given up when the window has no room; an acknowledgement that
+    /// frees a place takes the path again (<see cref="EndDeliveryAt"/>).
+    /// </returns>
+    private SendStep TakeResendStep(long now, bool handOver, out PendingDelivery delivery, out ushort packetIdentifier)
+    {
+        Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
+        delivery = default;
+        packetIdentifier = 0;
+        ExchangeRecords records = _records!; // HasResendPending found them.
+        if (handOver)
+        {
+            return SendStep.HandOver;
+        }
+
+        if (!records.TryTakeResend(_clientWindow, now, out int index))
+        {
+            _writing = false;
+            return SendStep.Idle;
+        }
+
+        ref ExchangeRecord record = ref records.DeliveryAt(index);
+        packetIdentifier = record.PacketIdentifier;
+        if (record.Phase == ExchangePhase.DeliveryAwaitingPubComp)
+        {
+            return SendStep.Release;
+        }
+
+        // Kept beside the record and counted with it, not as a waiting delivery: nothing to count as writing.
+        delivery = records.MessageAt(index);
+        _writingBytes = 0;
+        return SendStep.Resend;
     }
 
     /// <summary>

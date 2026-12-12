@@ -1,8 +1,7 @@
 ﻿namespace MqttWire.Codec;
 
 /// <summary>
-/// What a server writes into a CONNACK. Session present is always written as 0, and a <see langword="null"/> field
-/// writes no property.
+/// What a server writes into a CONNACK. A <see langword="null"/> field writes no property.
 /// </summary>
 internal readonly ref struct ConnAckFields
 {
@@ -10,6 +9,12 @@ internal readonly ref struct ConnAckFields
     /// The reason code.
     /// </summary>
     public MqttReasonCode ReasonCode { get; init; }
+
+    /// <summary>
+    /// The Session Present flag: <see langword="true"/> when the server resumed the session the client asked for
+    /// (MQTT 5, 3.2.2.1.1); <see langword="false"/>, the default, writes 0. A refusal never claims a session.
+    /// </summary>
+    public bool SessionPresent { get; init; }
 
     /// <summary>
     /// The Session Expiry Interval property in seconds, or <see langword="null"/> to write none.

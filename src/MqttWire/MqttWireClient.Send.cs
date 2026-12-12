@@ -814,9 +814,6 @@ public sealed partial class MqttWireClient
                 // The shared pool hands this array to the next renter as it is, credentials included.
                 write.Buffer.AsSpan(0, write.Length).Clear();
                 break;
-            case SendKind.Publish:
-                Interlocked.Add(ref _pendingPublishBytes, -write.Length);
-                break;
             case SendKind.PingRequest:
                 Volatile.Write(ref _pingQueued, 0);
                 break;
@@ -833,7 +830,13 @@ public sealed partial class MqttWireClient
         finally
         {
             // Also when the pool threw, so that nobody is left waiting: whoever caught it gives the path up.
-            if (write.Kind == SendKind.Disconnect)
+            if (write.Kind == SendKind.Publish)
+            {
+                // Only now that the buffer is back: whatever takes this room for a resumed session's next publish,
+                // the end of this write below or an acknowledgement on the read loop, rents its copy after it.
+                Interlocked.Add(ref _pendingPublishBytes, -write.Length);
+            }
+            else if (write.Kind == SendKind.Disconnect)
             {
                 Volatile.Read(ref _disconnectWritten)?.TrySetResult(succeeded);
             }
@@ -841,6 +844,13 @@ public sealed partial class MqttWireClient
             {
                 CountDownAnswers(write.Answers);
             }
+        }
+
+        // The room this publish gave back goes to a resumed session's next publish. Read without the lock: the
+        // hand-over looks again under it.
+        if (write.Kind == SendKind.Publish && Volatile.Read(ref _resends) is not null)
+        {
+            ScheduleResends();
         }
     }
 

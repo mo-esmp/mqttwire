@@ -130,6 +130,8 @@ public sealed class MqttWireServer
         Pool = pool;
         Pools = pools ?? new ServerPools();
         OutgoingBudget = options.MaxTotalOutgoingBytes is long limit ? new OutgoingBudget(limit) : null;
+        SessionExpiryCap = (uint)Math.Clamp(options.MaxSessionExpiryInterval.Ticks / TimeSpan.TicksPerSecond, 0,
+            uint.MaxValue);
         ConnectDeadlineLength = ToTimestampLength(ServerLimits.ConnectDeadline, time);
         AuthenticationDeadlineLength = ToTimestampLength(ServerLimits.AuthenticationDeadline, time);
         CloseDeadlineLength = ToTimestampLength(ServerLimits.CloseDeadline, time);
@@ -208,6 +210,12 @@ public sealed class MqttWireServer
     /// connections, and a connection's send path does no more than read this property.
     /// </summary>
     internal OutgoingBudget? OutgoingBudget { get; }
+
+    /// <summary>
+    /// Gets the longest Session Expiry Interval the server grants, in seconds, from
+    /// <see cref="MqttWireServerOptions.MaxSessionExpiryInterval"/>; 0 when it keeps no session.
+    /// </summary>
+    internal uint SessionExpiryCap { get; }
 
     /// <summary>
     /// Gets a value indicating whether the server is stopping: from the first call of <see cref="StopAsync"/> on, the
@@ -345,6 +353,13 @@ public sealed class MqttWireServer
             }
 
             Registry.MarkStopping();
+
+            // No session is parked after this: a link that ends now finds the server stopping.
+            while (Registry.AwayCountLocked > 0)
+            {
+                _ = EndAwaySession(Registry.AwayAtLocked(Registry.AwayCountLocked - 1), CloseCause.ServerStopping);
+            }
+
             _stopped = stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             sweepTimer = _sweepTimer;
         }
@@ -436,6 +451,14 @@ public sealed class MqttWireServer
     /// it one after the other, and the second sees the first as the one it replaces. The caller closes the replaced
     /// connection once the lock is released.
     /// </summary>
+    /// <remarks>
+    /// With sessions (the design of sessions, 4.2): a CONNECT with Clean Start 0 whose client id has a session that
+    /// has not ended resumes it. The new connection's <see cref="MqttWireConnection.SessionPresent"/> is set before
+    /// the host is asked; on acceptance the session's handle stays in the table, and the new connection becomes the
+    /// session's link: now, when the client is away, or once the session's link that is still connected has parked
+    /// it (<paramref name="away"/>). Any other CONNECT ends the session it finds, as a takeover, and gets a session
+    /// of its own when it asks for one and the server grants it.
+    /// </remarks>
     /// <param name="connection">
     /// The new connection, which the host's <see cref="IMqttWireHandler.OnConnectAsync"/> accepted.
     /// </param>
@@ -448,6 +471,11 @@ public sealed class MqttWireServer
     /// <see cref="MqttWireServerOptions.MaxConnections"/> connections and this one would replace none; otherwise
     /// <see langword="false"/>.
     /// </param>
+    /// <param name="away">
+    /// For a resumption whose session's link is still connected: what to wait on before the new connection is
+    /// attached, <paramref name="replaced"/> being that link, to close with <see cref="CloseCause.SessionMoved"/>.
+    /// Otherwise <see langword="null"/>.
+    /// </param>
     /// <returns>
     /// The host's answer. A refusal with <see cref="MqttReasonCode.ServerShuttingDown"/>, without asking the host,
     /// when the server is stopping or the connection is no longer Authenticating (it has begun to close); a refusal
@@ -458,10 +486,12 @@ public sealed class MqttWireServer
     /// <see cref="IMqttWireHandler.OnAdmit"/> threw (the host's bug), or the clock or the table did; the lock is
     /// released, the send path is no longer reserved, and the connection was not admitted.
     /// </exception>
-    internal MqttAdmitResult Admit(MqttWireConnection connection, out MqttWireConnection? replaced, out bool full)
+    internal MqttAdmitResult Admit(MqttWireConnection connection, out MqttWireConnection? replaced, out bool full,
+        out Task? away)
     {
         replaced = null;
         full = false;
+        away = null;
         lock (Registry.Gate)
         {
             // Entering the step reserves the connection's send path for its CONNACK; a refusal gives it up again.
@@ -473,7 +503,9 @@ public sealed class MqttWireServer
             bool accepted = false;
             try
             {
-                MqttWireConnection? existing = Registry.Find(connection.ClientId);
+                MqttWireConnection? existing = FindForAdmission(connection.ClientId);
+                ServerSession? session = existing?.Session;
+                connection.MarkResuming(session is not null && !connection.AsksCleanStart && CanResume(session));
                 if (existing is null && Options.MaxConnections is int maxConnections
                     && !Registry.HasPlaceForNew(maxConnections))
                 {
@@ -493,10 +525,9 @@ public sealed class MqttWireServer
                 // has: whatever throws here (the clock, the table) leaves the connection refused, its send path
                 // given up by the finally below.
                 long now = Time.GetTimestamp();
-                Registry.SetCurrent(connection);
+                replaced = TakeClientId(connection, existing, session, now, out away);
                 connection.MarkAdmitted(now);
                 accepted = true;
-                replaced = existing;
                 return result;
             }
             finally
@@ -507,6 +538,45 @@ public sealed class MqttWireServer
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Finds the connection a client id is taken by, for an admission; an away session whose interval has passed
+    /// and that the sweep has not reached yet is ended now, with <see cref="CloseCause.SessionExpired"/>, so that
+    /// it is never resumed (only reclaiming the memory of one nobody asks for waits for the sweep). The caller holds
+    /// the registry's lock.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id.
+    /// </param>
+    /// <returns>
+    /// The connection, or <see langword="null"/> when the id is free, an expired session's included.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The clock threw; nothing changed.
+    /// </exception>
+    private MqttWireConnection? FindForAdmission(string clientId)
+    {
+        MqttWireConnection? existing = Registry.Find(clientId);
+        if (existing?.Session is not { } session)
+        {
+            return existing;
+        }
+
+        long now = Time.GetTimestamp();
+        bool expired;
+        lock (session.Gate)
+        {
+            expired = session.HasExpired(now, Time.TimestampFrequency);
+        }
+
+        if (!expired)
+        {
+            return existing;
+        }
+
+        _ = EndAwaySession(session, CloseCause.SessionExpired);
+        return Registry.Find(clientId);
     }
 
     /// <summary>
@@ -758,6 +828,7 @@ public sealed class MqttWireServer
     internal void Sweep()
     {
         long now = Time.GetTimestamp();
+        ExpireAwaySessions(now);
         MqttWireConnection?[] slots = Registry.Slots;
         for (int i = 0; i < slots.Length; i++)
         {
@@ -778,6 +849,185 @@ public sealed class MqttWireServer
         }
 
         Volatile.Write(ref _lastSweepTicks, Time.GetTimestamp() - now);
+    }
+
+    /// <summary>
+    /// Gives an accepted connection the client id's place, in the admission step under the registry's lock: it
+    /// resumes the session it found, whose handle stays in the table, or takes the table's entry and gets a session
+    /// of its own when it asks for one.
+    /// </summary>
+    /// <param name="connection">
+    /// The accepted connection.
+    /// </param>
+    /// <param name="existing">
+    /// The connection the table had for the client id, or <see langword="null"/>.
+    /// </param>
+    /// <param name="session">
+    /// That connection's session, or <see langword="null"/>.
+    /// </param>
+    /// <param name="now">
+    /// The time, a timestamp of the server's clock.
+    /// </param>
+    /// <param name="away">
+    /// What a resumption waits on before it attaches; <see langword="null"/> otherwise.
+    /// </param>
+    /// <returns>
+    /// The connection to close: with <see cref="CloseCause.SessionMoved"/> when <paramref name="away"/> is not
+    /// <see langword="null"/>, otherwise with <see cref="CloseCause.TakenOver"/>; <see langword="null"/> for none.
+    /// </returns>
+    private MqttWireConnection? TakeClientId(MqttWireConnection connection, MqttWireConnection? existing,
+        ServerSession? session, long now, out Task? away)
+    {
+        away = null;
+        MqttWireConnection? replaced;
+        if (session is not null && connection.SessionPresent && CanResume(session))
+        {
+            // The handle stays in the table: the host keeps the connection it had for the client.
+            connection.BeginResume(session, now, out replaced, out away);
+            return replaced;
+        }
+
+        Registry.SetCurrent(connection);
+        replaced = session is null ? existing : EndForCleanStart(session);
+        connection.StartSession();
+        return replaced;
+    }
+
+    /// <summary>
+    /// Tells whether a session can be resumed: it has not ended, and nothing has asked it to end with its link. The
+    /// caller holds the registry's lock.
+    /// </summary>
+    /// <param name="session">
+    /// The session.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when a CONNECT with Clean Start 0 resumes it.
+    /// </returns>
+    private static bool CanResume(ServerSession session)
+    {
+        lock (session.Gate)
+        {
+            return !session.Ended && session.PendingEnd is null;
+        }
+    }
+
+    /// <summary>
+    /// Ends the session of a client id that a clean start takes over (the design of sessions, 4.2): an away session
+    /// ends now, with <see cref="IMqttWireHandler.OnClosed"/> queued; a connected one ends with its link, which the
+    /// caller closes. The caller holds the registry's lock, and the new connection is in the table already.
+    /// </summary>
+    /// <param name="session">
+    /// The session.
+    /// </param>
+    /// <returns>
+    /// The session's link, to close with <see cref="CloseCause.TakenOver"/>; <see langword="null"/> when the client
+    /// was away or the session had ended.
+    /// </returns>
+    private MqttWireConnection? EndForCleanStart(ServerSession session)
+    {
+        MqttWireConnection? link;
+        lock (session.Gate)
+        {
+            link = session.Current;
+            if (link is not null)
+            {
+                session.PendingEnd ??= CloseCause.TakenOver;
+                return link;
+            }
+        }
+
+        _ = EndAwaySession(session, CloseCause.TakenOver);
+        return null;
+    }
+
+    /// <summary>
+    /// Ends a session whose client is away (the design of sessions, 4.4): it leaves the away list and the client-id
+    /// table, what it parked goes back to the pools, and <see cref="IMqttWireHandler.OnClosed"/> is queued to the
+    /// thread pool, since this may run on the sweep's thread, under the registry's lock, or inside a host's call. The
+    /// stop waits for that report as it waits for a connection's.
+    /// </summary>
+    /// <param name="session">
+    /// The session.
+    /// </param>
+    /// <param name="cause">
+    /// Why it ends.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when this call ended it, or it had ended; <see langword="false"/> when its client is
+    /// connected again (a link took it over meanwhile), and nothing changed.
+    /// </returns>
+    internal bool EndAwaySession(ServerSession session, CloseCause cause)
+    {
+        WaitingDeliveries? waiting;
+        ExchangeRecords? records;
+        lock (Registry.Gate)
+        {
+            lock (session.Gate)
+            {
+                if (session.Ended)
+                {
+                    return true;
+                }
+
+                if (session.Current is not null)
+                {
+                    return false;
+                }
+
+                session.TakeParked(out waiting, out _, out records);
+                session.TryEnd(cause);
+                Registry.RemoveAwayLocked(session);
+                Registry.RemoveFromTableLocked(session.Handle);
+                Registry.AddReportLocked();
+            }
+        }
+
+        MqttWireConnection handle = session.Handle;
+        handle.ReleaseHeld(waiting, records);
+        _ = MqttWireConnection.TryNarrow(cause, out MqttCloseReason reason);
+        if (cause == CloseCause.SessionExpired)
+        {
+            ServerLog.SessionExpired(Logger, handle.ClientId);
+        }
+        else
+        {
+            ServerLog.AwaySessionEnded(Logger, handle.ClientId, reason);
+        }
+
+        ThreadPool.UnsafeQueueUserWorkItem(static ended => ended.Handle.ReportAwaySessionEnd(), session,
+            preferLocal: false);
+        return true;
+    }
+
+    /// <summary>
+    /// Ends the away sessions whose Session Expiry Interval has passed; called by the sweep, under the registry's
+    /// lock. The list is walked from its end, so that the removal of one, which moves the last into its place, skips
+    /// none.
+    /// </summary>
+    /// <param name="now">
+    /// The time, a timestamp of the server's clock.
+    /// </param>
+    private void ExpireAwaySessions(long now)
+    {
+        long frequency = Time.TimestampFrequency;
+        lock (Registry.Gate)
+        {
+            for (int i = Registry.AwayCountLocked - 1; i >= 0; i--)
+            {
+                // Ending one removes it only; the ones before it stay where they are.
+                ServerSession session = Registry.AwayAtLocked(Math.Min(i, Registry.AwayCountLocked - 1));
+                bool expired;
+                lock (session.Gate)
+                {
+                    expired = session.HasExpired(now, frequency);
+                }
+
+                if (expired)
+                {
+                    _ = EndAwaySession(session, CloseCause.SessionExpired);
+                }
+            }
+        }
     }
 
     /// <summary>

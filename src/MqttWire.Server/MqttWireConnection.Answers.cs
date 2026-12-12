@@ -358,8 +358,11 @@ public sealed partial class MqttWireConnection
     /// two (<see cref="ServerLimits.MaxEncodingBufferBytes"/>).
     /// </param>
     /// <param name="packetIdentifier">
-    /// The packet identifier its exchange record took, at QoS 1 and 2; 0 at QoS 0. DUP is never set: nothing is sent
-    /// a second time inside a connection.
+    /// The packet identifier its exchange record took, at QoS 1 and 2; 0 at QoS 0.
+    /// </param>
+    /// <param name="dup">
+    /// Whether the PUBLISH is written with DUP 1: only a delivery of a resumed session sent again on its new link
+    /// (the design of sessions, 4.2); nothing is sent a second time inside one link.
     /// </param>
     /// <param name="buffer">
     /// The rented buffer that holds the piece; the completion of its write returns it.
@@ -371,13 +374,14 @@ public sealed partial class MqttWireConnection
     /// The pool, or the payload's memory, threw (a fault inside MqttWire, or memory the host let go of): the buffer,
     /// if one was rented, is back in the pool, and <see cref="_remainingPayload"/> holds no reference to the payload.
     /// </exception>
-    private ReadOnlyMemory<byte> EncodeDelivery(in PendingDelivery delivery, ushort packetIdentifier,
+    private ReadOnlyMemory<byte> EncodeDelivery(in PendingDelivery delivery, ushort packetIdentifier, bool dup,
         out byte[] buffer)
     {
         PublishFields fields = new()
         {
             Topic = delivery.Topic.Utf8,
             QoS = delivery.QoS,
+            Dup = dup,
             Retain = delivery.Retain,
             PacketIdentifier = packetIdentifier,
             IsTopicValidated = true,
@@ -407,6 +411,31 @@ public sealed partial class MqttWireConnection
             _server.Pool.Return(buffer);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Encodes the PUBREL of a resumed session's delivery that had its PUBREC, sent again on the session's new link
+    /// (MQTT 5, 4.4); called by whoever holds the send path.
+    /// </summary>
+    /// <param name="packetIdentifier">
+    /// The delivery's packet identifier.
+    /// </param>
+    /// <param name="buffer">
+    /// The rented buffer that holds the packet; the completion of its write returns it.
+    /// </param>
+    /// <returns>
+    /// The packet.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The pool threw; nothing was rented.
+    /// </exception>
+    private ReadOnlyMemory<byte> EncodePubRel(ushort packetIdentifier, out byte[] buffer)
+    {
+        int size = AckCodec.GetSize(MqttReasonCode.Success, reasonString: null);
+        buffer = _server.Pool.Rent(size);
+        int length = AckCodec.Write(buffer, PacketType.PubRel, packetIdentifier, MqttReasonCode.Success,
+            reasonString: null);
+        return buffer.AsMemory(start: 0, length);
     }
 
     /// <summary>

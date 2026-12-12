@@ -1,6 +1,7 @@
 ﻿using System.Buffers;
 using System.Diagnostics;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using MqttWire.Codec;
 using MqttWire.Link;
 using MqttWire.Server.Internal;
@@ -26,6 +27,14 @@ public sealed partial class MqttWireConnection
     private const int InlineWrites = 16;
 
     /// <summary>
+    /// The answer of a session's link that is no longer Active to <see cref="TakeLinkDelivery"/>: no member of
+    /// <see cref="MqttSendResult"/>, and never given to the host, it tells <see cref="TakeSessionDelivery"/> that
+    /// nothing changed and that the session decides instead. An answer rather than an out parameter, so that the
+    /// send path of a connection without a session carries nothing for it.
+    /// </summary>
+    private const MqttSendResult Redirected = (MqttSendResult)(-1);
+
+    /// <summary>
     /// What the holder of the send path does next, decided in one hold of the lock by <see cref="TakeNextStep"/>.
     /// </summary>
     private enum SendStep : byte
@@ -44,6 +53,16 @@ public sealed partial class MqttWireConnection
         /// A waiting delivery was taken and is to be encoded and written.
         /// </summary>
         Deliver,
+
+        /// <summary>
+        /// A delivery of a resumed session is to be written again, with DUP 1 and its first packet identifier.
+        /// </summary>
+        Resend,
+
+        /// <summary>
+        /// The PUBREL of a resumed session's delivery that had its PUBREC is to be written again.
+        /// </summary>
+        Release,
 
         /// <summary>
         /// The WebSocket close of a connection that is Closing is to be handed to the link.
@@ -99,15 +118,40 @@ public sealed partial class MqttWireConnection
     /// (an object pool or the buffer pool throws, <see cref="FaultSendPath"/>) is not thrown: it ends the connection,
     /// and the result is <see cref="MqttSendResult.NotOpen"/>.
     /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private MqttSendResult TakeDelivery(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
         uint expiresAtSecond, MqttMessageProperties properties)
     {
+        // A connection with a session sends through the session's current link, or parks while its client is away;
+        // one without pays this one null check.
+        if (_session is { } session)
+        {
+            return TakeSessionDelivery(session,
+                new PendingDelivery(topic, payload, qos, retain, expiresAtSecond, properties));
+        }
+
+        return TakeLinkDelivery(new PendingDelivery(topic, payload, qos, retain, expiresAtSecond, properties));
+    }
+
+    /// <summary>
+    /// Takes a message for the client of this link or refuses it, as <see cref="TakeDelivery"/> says; the link of a
+    /// session is asked by <see cref="TakeSessionDelivery"/>, and answers <see cref="Redirected"/> when it is no
+    /// longer Active.
+    /// </summary>
+    /// <param name="delivery">
+    /// The message.
+    /// </param>
+    /// <returns>
+    /// As for <see cref="TakeDelivery"/>; or, on a session's link that is no longer Active, <see cref="Redirected"/>:
+    /// nothing changed, and the caller asks the session again, which parks the message or refuses it.
+    /// </returns>
+    private MqttSendResult TakeLinkDelivery(in PendingDelivery delivery)
+    {
         MqttWireServerOptions options = _server.Options;
-        int payloadLength = payload.Length;
-        bool tooLarge = IsTooLargeToSend(topic.Utf8.Length, payloadLength, qos, options.MaxOutgoingBytes,
-            _clientMaxPacketSize, hasMessageExpiry: expiresAtSecond != 0, properties.Length);
-        long now = qos == MqttQoS.AtMostOnce ? 0 : _server.Time.GetTimestamp();
-        PendingDelivery delivery = new(topic, payload, qos, retain, expiresAtSecond, properties);
+        bool tooLarge = IsTooLargeToSend(delivery.Topic.Utf8.Length, delivery.Payload.Length, delivery.QoS,
+            options.MaxOutgoingBytes, _clientMaxPacketSize, hasMessageExpiry: delivery.ExpiresAtSecond != 0,
+            delivery.Properties.Length);
+        long now = delivery.QoS == MqttQoS.AtMostOnce ? 0 : _server.Time.GetTimestamp();
         MqttSendResult result;
         bool write;
         ushort packetIdentifier;
@@ -140,26 +184,46 @@ public sealed partial class MqttWireConnection
             }
         }
 
+        return ActOnDecision(result, write, delivery, packetIdentifier);
+    }
+
+    /// <summary>
+    /// Acts, outside the lock, on what <see cref="DecideDelivery"/> decided: a refusal for size or for a limit
+    /// begins the close, and a delivery this caller is to write is written.
+    /// </summary>
+    /// <param name="result">
+    /// The decision.
+    /// </param>
+    /// <param name="write">
+    /// Whether this caller holds the send path for the delivery.
+    /// </param>
+    /// <param name="delivery">
+    /// The delivery.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The packet identifier its record took, at QoS 1 and 2; otherwise 0.
+    /// </param>
+    /// <returns>
+    /// The result for the host.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private MqttSendResult ActOnDecision(MqttSendResult result, bool write, in PendingDelivery delivery,
+        ushort packetIdentifier)
+    {
         switch (result)
         {
             // Outside the lock: a close writes or aborts, and a write may take as long as the link does.
             case MqttSendResult.TooLarge:
                 _ = BeginCloseWithStatus(CloseCause.MessageTooLargeToSend, MqttReasonCode.PacketTooLarge,
-                    reasonString: null, WebSocketCloseStatus.NormalClosure, payloadLength, onlyWithQueuedBytes: false);
-                break;
+                    reasonString: null, WebSocketCloseStatus.NormalClosure, delivery.Payload.Length,
+                    onlyWithQueuedBytes: false);
+                return result;
             case MqttSendResult.Evicted:
                 BeginClose(CloseCause.OutgoingLimitPassed, MqttReasonCode.QuotaExceeded, reasonString: null);
-                break;
+                return result;
             default:
-                if (write)
-                {
-                    result = WriteTakenDelivery(delivery, packetIdentifier);
-                }
-
-                break;
+                return write ? WriteTakenDelivery(delivery, packetIdentifier) : result;
         }
-
-        return result;
     }
 
     /// <summary>
@@ -193,7 +257,9 @@ public sealed partial class MqttWireConnection
     /// caller does not act on.
     /// </param>
     /// <returns>
-    /// <see cref="MqttSendResult.Taken"/> when the message is written now or waits; otherwise why it was refused.
+    /// <see cref="MqttSendResult.Taken"/> when the message is written now or waits; otherwise why it was refused. A
+    /// session's link that is no longer Active answers <see cref="Redirected"/>, and nothing changed: the session
+    /// decides instead.
     /// </returns>
     /// <exception cref="Exception">
     /// An object pool threw; nothing changed, what was counted was taken back, and the send path was not taken.
@@ -209,7 +275,7 @@ public sealed partial class MqttWireConnection
         {
             if (_state != ConnectionState.Active)
             {
-                return MqttSendResult.NotOpen;
+                return _session is null ? MqttSendResult.NotOpen : Redirected;
             }
 
             if (tooLarge)
@@ -220,12 +286,12 @@ public sealed partial class MqttWireConnection
             // The topic, the payload and the properties: the same number is taken away when the delivery's write
             // has ended.
             int charge = GetCharge(delivery);
-            if (!_writing && _waiting is null && HasWindowRoom(delivery.QoS))
+            if (!_writing && _waiting is null && HasWindowRoom(delivery.QoS) && !HasResendPending)
             {
                 // This caller writes the message; its record is in place before its packet is handed to the link,
                 // and is taken first, so that a pool that throws leaves the path free. A message written at once
                 // does not wait, so the server's total does not count it, and this path touches nothing shared.
-                packetIdentifier = TakeDeliveryRecord(delivery.QoS, now);
+                packetIdentifier = TakeDeliveryRecord(delivery, now);
                 _writing = true;
                 _writingBytes = charge;
                 _outgoingBytes += charge;
@@ -304,7 +370,7 @@ public sealed partial class MqttWireConnection
         byte[] buffer;
         try
         {
-            piece = EncodeDelivery(delivery, packetIdentifier, out buffer);
+            piece = EncodeDelivery(delivery, packetIdentifier, dup: false, out buffer);
         }
         catch (Exception exception)
         {
@@ -391,8 +457,7 @@ public sealed partial class MqttWireConnection
     /// <returns>
     /// The bytes charged.
     /// </returns>
-    private static int GetCharge(in PendingDelivery delivery) =>
-        delivery.Topic.Utf8.Length + delivery.Payload.Length + delivery.Properties.Length;
+    private static int GetCharge(in PendingDelivery delivery) => delivery.Charge;
 
     /// <summary>
     /// Counts a delivery taken off the queue as the one being written: it stays in this connection's count until its
@@ -876,8 +941,15 @@ public sealed partial class MqttWireConnection
                     return true;
 
                 case SendStep.Deliver:
-                    piece = EncodeDelivery(delivery, packetIdentifier, out byte[] encoded);
+                case SendStep.Resend:
+                    piece = EncodeDelivery(delivery, packetIdentifier, dup: step == SendStep.Resend,
+                        out byte[] encoded);
                     buffer = encoded;
+                    return true;
+
+                case SendStep.Release:
+                    piece = EncodePubRel(packetIdentifier, out byte[] release);
+                    buffer = release;
                     return true;
 
                 case SendStep.HandOver:
@@ -999,13 +1071,20 @@ public sealed partial class MqttWireConnection
         {
             if (_state >= ConnectionState.Closing)
             {
-                // Read under the lock, under which every move to Closing is made: nothing is added after this.
-                emptied = _waiting;
-                _waiting = null;
+                // Read under the lock, under which every move to Closing is made: nothing is added after this. A
+                // session's link keeps its waiting deliveries and its records for the end of its run, which parks
+                // them in the session or, when the session ends with it, drops them (EndSessionRun).
+                emptied = null;
+                if (_session is null)
+                {
+                    emptied = _waiting;
+                    _waiting = null;
+                    records = _records;
+                    Volatile.Write(ref _records, value: null);
+                }
+
                 dropped = _control;
                 _control = default;
-                records = _records;
-                Volatile.Write(ref _records, value: null);
                 step = TakeClosingStep(failed, out closeStatus, out idle);
             }
             else
@@ -1117,16 +1196,7 @@ public sealed partial class MqttWireConnection
         emptied = null;
         if (!_remainingPayload.IsEmpty)
         {
-            if (handOver)
-            {
-                return SendStep.HandOver;
-            }
-
-            // With the last piece taken, the reference to the host's memory goes too (design 6.8 rule 2).
-            int length = Math.Min(_remainingPayload.Length, ServerLimits.MaxEncodingBufferBytes);
-            piece = _remainingPayload[..length];
-            _remainingPayload = length == _remainingPayload.Length ? default : _remainingPayload[length..];
-            return SendStep.Write;
+            return handOver ? SendStep.HandOver : TakeRemainingPiece(out piece);
         }
 
         // Done in a hold that hands over too: the next hold then finds nothing more to take away.
@@ -1145,6 +1215,13 @@ public sealed partial class MqttWireConnection
             return SendStep.Write;
         }
 
+        // A resumed session's deliveries in flight go again before anything that waits, PUBRELs first (the design of
+        // sessions, 4.2); while one still has to go, nothing that waits is taken.
+        if (HasResendPending)
+        {
+            return TakeResendStep(now, handOver, out delivery, out packetIdentifier);
+        }
+
         if (DropExpiredDeliveries(now, ref emptied) is not { } waiting || !HasWindowRoom(waiting.Peek().QoS))
         {
             _writing = false;
@@ -1158,7 +1235,7 @@ public sealed partial class MqttWireConnection
 
         // The record first: should its pool throw, the delivery still waits, for the fault path to drop.
         delivery = waiting.Peek();
-        packetIdentifier = TakeDeliveryRecord(delivery.QoS, now);
+        packetIdentifier = TakeDeliveryRecord(delivery, now);
         waiting.Dequeue();
         CountAsWriting(delivery);
         if (waiting.Count == 0)
@@ -1168,6 +1245,26 @@ public sealed partial class MqttWireConnection
         }
 
         return SendStep.Deliver;
+    }
+
+    /// <summary>
+    /// Takes the next piece of a large payload whose PUBLISH is being written in pieces; called in the hold of
+    /// <see cref="TakeOpenStep"/>. With the last piece taken, the reference to the host's memory goes too (design
+    /// 6.8 rule 2).
+    /// </summary>
+    /// <param name="piece">
+    /// The piece, of the host's memory.
+    /// </param>
+    /// <returns>
+    /// <see cref="SendStep.Write"/>, always.
+    /// </returns>
+    private SendStep TakeRemainingPiece(out ReadOnlyMemory<byte> piece)
+    {
+        Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
+        int length = Math.Min(_remainingPayload.Length, ServerLimits.MaxEncodingBufferBytes);
+        piece = _remainingPayload[..length];
+        _remainingPayload = length == _remainingPayload.Length ? default : _remainingPayload[length..];
+        return SendStep.Write;
     }
 
     /// <summary>
