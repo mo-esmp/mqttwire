@@ -291,6 +291,38 @@ public sealed class TopicRouterSharedTests
     }
 
     /// <summary>
+    /// Proves that removing a connection with nine subscriptions and memberships, held in an array of sixteen
+    /// entries, removes every one of them: the routes it empties shrink their own arrays, which never lowers the
+    /// number of the connection's entries that the removal walks.
+    /// </summary>
+    [Fact]
+    public void Remove_NineSubscriptionsAndMembershipsInASparseArray_RemovesEveryOne()
+    {
+        // Arrange: five plain topics and four groups, so the connection's entries grow to sixteen.
+        ServerHarness harness = ServerHarness.Create();
+        MqttTopicRouter router = SharedRouter();
+        (_, MqttWireConnection connection) = Open(harness, "c1");
+        for (int i = 0; i < 5; i++)
+        {
+            router.Subscribe(connection, $"t/{i}", MqttQoS.AtMostOnce).ShouldBeTrue();
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            router.Subscribe(connection, $"$share/g{i}/t/{i}", MqttQoS.AtMostOnce).ShouldBeTrue();
+        }
+
+        // Act
+        int removed = router.Remove(connection);
+
+        // Assert
+        removed.ShouldBe(9);
+        router.GroupCount.ShouldBe(0);
+        router.TopicCount.ShouldBe(0);
+        router.ConnectionCount.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that <c>CountSubscribers</c> counts the plain subscribers of a topic only, and reads the same number
     /// throughout while groups of the topic are made and emptied from another thread.
     /// </summary>

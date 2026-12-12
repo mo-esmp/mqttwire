@@ -40,15 +40,14 @@ public static class Program
         string? url = Argument(args, "--url");
         string? clientId = Argument(args, "--client-id");
         string? filter = Argument(args, "--filter");
-        if (url is null || clientId is null || filter is null)
+        if (url is null || clientId is null || filter is null
+            || !TryReadQoS(Argument(args, "--qos"), out MqttQualityOfServiceLevel qos))
         {
             await Console.Error.WriteLineAsync("Usage: --url <ws://...> --client-id <id> --filter <filter> [--qos 0|1|2]")
                 .ConfigureAwait(false);
             return 1;
         }
 
-        MqttQualityOfServiceLevel qos = (MqttQualityOfServiceLevel)int.Parse(Argument(args, "--qos") ?? "1",
-            CultureInfo.InvariantCulture);
         using IMqttClient client = new MqttClientFactory().CreateMqttClient();
         client.ApplicationMessageReceivedAsync += static received =>
         {
@@ -78,6 +77,37 @@ public static class Program
 
         await client.DisconnectAsync().ConfigureAwait(false);
         return 0;
+    }
+
+    /// <summary>
+    /// Reads the value of <c>--qos</c>.
+    /// </summary>
+    /// <param name="value">
+    /// The value given, or <see langword="null"/> when the option was left out.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS read; QoS 1 when the option was left out.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the value is not 0, 1 or 2; <paramref name="qos"/> is then QoS 0 and means
+    /// nothing.
+    /// </returns>
+    private static bool TryReadQoS(string? value, out MqttQualityOfServiceLevel qos)
+    {
+        if (value is null)
+        {
+            qos = MqttQualityOfServiceLevel.AtLeastOnce;
+            return true;
+        }
+
+        if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int level) && level is >= 0 and <= 2)
+        {
+            qos = (MqttQualityOfServiceLevel)level;
+            return true;
+        }
+
+        qos = MqttQualityOfServiceLevel.AtMostOnce;
+        return false;
     }
 
     /// <summary>

@@ -396,7 +396,9 @@ public sealed partial class MqttWireConnection
     /// Takes back the exchange record of a delivery whose PUBLISH was never handed to the link, by the holder of the
     /// send path that took it, before the fault ends the connection. Nothing was sent with the identifier, so no
     /// acknowledgement can come for it, and while the path is held nothing sends it again; once the record is gone,
-    /// the session the fault keeps has nothing of the message to park.
+    /// the session the fault keeps has nothing of the message to park. The records are still the connection's here:
+    /// the end of a run moves them to the session only once the send path is idle (<see cref="TryEndRun"/> waits
+    /// for it), and the holder gives the path up after this, in <see cref="FaultSendPath"/>.
     /// </summary>
     /// <param name="packetIdentifier">
     /// The identifier the record took, not 0.
