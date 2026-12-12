@@ -1,4 +1,5 @@
-﻿using MqttWire.Codec;
+﻿using MqttWire.Client;
+using MqttWire.Codec;
 using MqttWire.Tests.Link;
 
 namespace MqttWire.Tests.Client;
@@ -474,6 +475,372 @@ public sealed class ReconnectSessionTests
     }
 
     /// <summary>
+    /// Proves that a subscribe to a filter that is remembered already, whose answer never came, is made certain
+    /// when the session is resumed: the server may have replaced the subscription's QoS and Subscription Identifier
+    /// or kept the old ones, so the resumed connection subscribes to the filter again as it is remembered, before
+    /// <c>OnConnected</c>, and to no other filter; the connection after that subscribes to nothing.
+    /// </summary>
+    /// <param name="replacement">
+    /// What the unanswered subscribe was: "changed", with another identifier, and "cleared", without one, both cut
+    /// short by the connection's end; or "cancelled", with another identifier and its wait cancelled.
+    /// </param>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Theory]
+    [InlineData("changed")]
+    [InlineData("cleared")]
+    [InlineData("cancelled")]
+    public async Task Reconnect_SessionPresent1AfterAReplacementHadNoAnswer_SubscribesAgainAsRemembered(
+        string replacement)
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        await harness.SubscribeAsync(first, "b/+", MqttQoS.AtLeastOnce, 2, subscriptionIdentifier: 8);
+        int writes = first.WriteCount;
+        using CancellationTokenSource cancel = new();
+        ValueTask<MqttRequestResult> replace = replacement == "cleared"
+            ? harness.Client.SubscribeAsync("a/+", MqttQoS.ExactlyOnce, cancel.Token)
+            : harness.Client.SubscribeAsync("a/+", MqttQoS.ExactlyOnce, 9, cancel.Token);
+        await first.WhenWrittenAsync(writes + 1);
+        if (replacement == "cancelled")
+        {
+            await cancel.CancelAsync();
+        }
+        else
+        {
+            first.EndFromPeer();
+        }
+
+        Exception? thrown = await Record.ExceptionAsync(() => replace.AsTask().Within("The replacement"));
+        if (replacement == "cancelled")
+        {
+            first.EndFromPeer();
+        }
+
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await second.WhenWrittenAsync(2);
+        bool connectedBeforeTheAnswer = harness.Log.Events.Contains("connected again");
+        second.Deliver(ReconnectHarness.SubAck(1, 0x01));
+        await harness.Log.WhenAsync("connected again");
+        List<byte[]> resumed = ReconnectHarness.Packets(second.TakeWritten());
+        second.EndFromPeer();
+        await harness.AdvanceAsync(s_initial * 2);
+        MemoryLink third = await harness.LinkAsync(3);
+        third.Deliver(ClientPackets.ConnAckSessionPresent);
+        await harness.Log.WhenAsync("connected again", 2);
+
+        // Assert
+        (thrown is OperationCanceledException).ShouldBe(replacement == "cancelled");
+        connectedBeforeTheAnswer.ShouldBeFalse();
+        resumed.Count.ShouldBe(2);
+        resumed[1].ShouldBe(ReconnectHarness.Subscribe(1, "a/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 7));
+        ReconnectHarness.Packets(third.TakeWritten()).Count.ShouldBe(1);
+        harness.Log.Events.ShouldNotContain(entry => entry.StartsWith("refused", StringComparison.Ordinal));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a subscription remembered without a Subscription Identifier, whose replacement with one had no
+    /// answer, is subscribed again without one when the session is resumed, which removes the identifier the
+    /// server may have taken.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AfterAnIdentifierWasAddedWithoutAnAnswer_SubscribesAgainWithoutIt()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1);
+        int writes = first.WriteCount;
+        ValueTask<MqttRequestResult> replace = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, 7);
+        await first.WhenWrittenAsync(writes + 1);
+        first.EndFromPeer();
+        MqttRequestResult lost = await replace.AsTask().Within("The replacement");
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await second.WhenWrittenAsync(2);
+        second.Deliver(ReconnectHarness.SubAck(1, 0x01));
+        await harness.Log.WhenAsync("connected again");
+
+        // Assert
+        lost.Status.ShouldBe(MqttRequestStatus.ConnectionLost);
+        List<byte[]> packets = ReconnectHarness.Packets(second.TakeWritten());
+        packets.Count.ShouldBe(2);
+        packets[1].ShouldBe(ReconnectHarness.Subscribe(1, "a/+", MqttQoS.AtLeastOnce));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a replacement the server answered with a refusal leaves nothing uncertain: the earlier grant
+    /// stands in the server and in what is remembered, so the resumed connection sends no SUBSCRIBE.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AfterAReplacementWasRefused_SubscribesNothing()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        int writes = first.WriteCount;
+        ValueTask<MqttRequestResult> replace = harness.Client.SubscribeAsync("a/+", MqttQoS.ExactlyOnce, 9);
+        await first.WhenWrittenAsync(writes + 1);
+        first.Deliver(ReconnectHarness.SubAck(2, 0x87));
+        MqttRequestResult refused = await replace.AsTask().Within("The replacement");
+        first.EndFromPeer();
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await harness.Log.WhenAsync("connected again");
+        List<byte[]> resumed = ReconnectHarness.Packets(second.TakeWritten());
+        second.EndFromPeer();
+        await harness.AdvanceAsync(s_initial * 2);
+        MemoryLink third = await harness.LinkAsync(3);
+        third.Deliver(ClientPackets.ConnAckAccepted);
+        await third.WhenWrittenAsync(2);
+
+        // Assert: the session resumed with no SUBSCRIBE, and a new session is given the grant that stands.
+        refused.IsSuccess.ShouldBeFalse();
+        resumed.Count.ShouldBe(1);
+        List<byte[]> rebuilt = ReconnectHarness.Packets(third.TakeWritten());
+        rebuilt.Count.ShouldBe(2);
+        rebuilt[1].ShouldBe(ReconnectHarness.Subscribe(1, "a/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 7));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a new session after an unanswered replacement subscribes to each remembered filter once, as it
+    /// is remembered, and that the session resumed after that subscribes to nothing: the new session left nothing
+    /// uncertain.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent0AfterAReplacementHadNoAnswer_SubscribesOnceAsRemembered()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        int writes = first.WriteCount;
+        ValueTask<MqttRequestResult> replace = harness.Client.SubscribeAsync("a/+", MqttQoS.ExactlyOnce, 9);
+        await first.WhenWrittenAsync(writes + 1);
+        first.EndFromPeer();
+        await replace.AsTask().Within("The replacement");
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckAccepted);
+        await second.WhenWrittenAsync(2);
+        second.Deliver(ReconnectHarness.SubAck(1, 0x01));
+        await harness.Log.WhenAsync("connected again");
+        List<byte[]> rebuilt = ReconnectHarness.Packets(second.TakeWritten());
+        second.EndFromPeer();
+        await harness.AdvanceAsync(s_initial * 2);
+        MemoryLink third = await harness.LinkAsync(3);
+        third.Deliver(ClientPackets.ConnAckSessionPresent);
+        await harness.Log.WhenAsync("connected again", 2);
+
+        // Assert
+        rebuilt.Count.ShouldBe(2);
+        rebuilt[1].ShouldBe(ReconnectHarness.Subscribe(1, "a/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 7));
+        ReconnectHarness.Packets(third.TakeWritten()).Count.ShouldBe(1);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a filter being made certain again stays uncertain when the connection ends before its SUBACK:
+    /// the next connection that resumes the session subscribes to it again.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AfterTheSubscribeAgainWasCutShort_SubscribesAgainOnTheNext()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        int writes = first.WriteCount;
+        ValueTask<MqttRequestResult> replace = harness.Client.SubscribeAsync("a/+", MqttQoS.ExactlyOnce, 9);
+        await first.WhenWrittenAsync(writes + 1);
+        first.EndFromPeer();
+        await replace.AsTask().Within("The replacement");
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await second.WhenWrittenAsync(2);
+        second.EndFromPeer();
+        await harness.AdvanceAsync(s_initial * 2);
+        MemoryLink third = await harness.LinkAsync(3);
+
+        // Act
+        third.Deliver(ClientPackets.ConnAckSessionPresent);
+        await third.WhenWrittenAsync(2);
+        bool connectedBeforeTheAnswer = harness.Log.Events.Contains("connected again");
+        third.Deliver(ReconnectHarness.SubAck(1, 0x01));
+        await harness.Log.WhenAsync("connected again");
+
+        // Assert
+        connectedBeforeTheAnswer.ShouldBeFalse();
+        List<byte[]> packets = ReconnectHarness.Packets(third.TakeWritten());
+        packets.Count.ShouldBe(2);
+        packets[1].ShouldBe(ReconnectHarness.Subscribe(1, "a/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 7));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a filter the server refuses when it is made certain again is reported with
+    /// <c>OnSubscriptionRefused</c>, forgotten, and unsubscribed on that connection before <c>OnConnected</c>,
+    /// since the session still keeps a subscription to it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1AndTheSubscribeAgainIsRefused_ForgetsAndUnsubscribes()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        int writes = first.WriteCount;
+        ValueTask<MqttRequestResult> replace = harness.Client.SubscribeAsync("a/+", MqttQoS.ExactlyOnce, 9);
+        await first.WhenWrittenAsync(writes + 1);
+        first.EndFromPeer();
+        await replace.AsTask().Within("The replacement");
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresent);
+        await second.WhenWrittenAsync(2);
+        second.Deliver(ReconnectHarness.SubAck(1, 0x87));
+        await harness.Log.WhenAsync("connected again");
+
+        // Assert
+        harness.Log.Events.ShouldBe(
+        [
+            "connected first",
+            "disconnected ConnectionLost",
+            "refused a/+ NotAuthorized",
+            "connected again",
+        ]);
+        List<byte[]> packets = ReconnectHarness.Packets(second.TakeWritten());
+        packets.Count.ShouldBe(3);
+        packets[1].ShouldBe(ReconnectHarness.Subscribe(1, "a/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 7));
+        packets[2].ShouldBe(ReconnectHarness.Unsubscribe(2, "a/+"));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a server which resumes the whole session and now announces that it supports no subscription
+    /// identifiers refuses nothing: no SUBSCRIBE is made, so nothing is reported and the subscription stays
+    /// remembered with its identifier, which a later new session is subscribed with.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionPresent1FromAServerWithoutSubscriptionIdentifiers_ReportsNothing()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        first.EndFromPeer();
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckSessionPresentNoSubscriptionIdentifiers);
+        await harness.Log.WhenAsync("connected again");
+        List<byte[]> resumed = ReconnectHarness.Packets(second.TakeWritten());
+        second.EndFromPeer();
+        await harness.AdvanceAsync(s_initial * 2);
+        MemoryLink third = await harness.LinkAsync(3);
+        third.Deliver(ClientPackets.ConnAckAccepted);
+        await third.WhenWrittenAsync(2);
+
+        // Assert
+        resumed.Count.ShouldBe(1);
+        harness.Log.Events.ShouldNotContain(entry => entry.StartsWith("refused", StringComparison.Ordinal));
+        List<byte[]> rebuilt = ReconnectHarness.Packets(third.TakeWritten());
+        rebuilt.Count.ShouldBe(2);
+        rebuilt[1].ShouldBe(ReconnectHarness.Subscribe(1, "a/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 7));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves what a session that was being rebuilt does on a server that now announces it supports no subscription
+    /// identifiers: the filter remembered with one is not sent, is reported once with <c>OnSubscriptionRefused</c>
+    /// and forgotten, and is unsubscribed on that connection, since the session keeps the subscription the cut-short
+    /// rebuild made; the filter without one beside it is subscribed again and stays.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SessionBeingRebuiltOnAServerWithoutSubscriptionIdentifiers_ForgetsOnlyTheIdentified()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: s_interval);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        await harness.SubscribeAsync(first, "b/+", MqttQoS.AtLeastOnce, 2);
+        first.EndFromPeer();
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+        second.Deliver(ClientPackets.ConnAckAccepted);
+        await second.WhenWrittenAsync(2);
+        second.Deliver(ReconnectHarness.SubAck(1, 0x01));
+        await second.WhenWrittenAsync(3);
+        second.EndFromPeer();
+        await harness.AdvanceAsync(s_initial * 2);
+        MemoryLink third = await harness.LinkAsync(3);
+
+        // Act
+        third.Deliver(ClientPackets.ConnAckSessionPresentNoSubscriptionIdentifiers);
+        await third.WhenWrittenAsync(2);
+        third.Deliver(ReconnectHarness.SubAck(1, 0x01));
+        await harness.Log.WhenAsync("connected again");
+
+        // Assert
+        harness.Log.Events.ShouldBe(
+        [
+            "connected first",
+            "disconnected ConnectionLost",
+            "refused a/+ UnspecifiedError",
+            "connected again",
+        ]);
+        List<byte[]> packets = ReconnectHarness.Packets(third.TakeWritten());
+        packets.Count.ShouldBe(3);
+        packets[1].ShouldBe(ReconnectHarness.Subscribe(1, "b/+", MqttQoS.AtLeastOnce));
+        packets[2].ShouldBe(ReconnectHarness.Unsubscribe(2, "a/+"));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
     /// Proves that what the server may keep with a session is every remembered filter and every filter whose
     /// unsubscribe had no answer, each once and in one list sized for them all, so that nothing grows or is copied
     /// twice under the client's lock.
@@ -482,11 +849,11 @@ public sealed class ReconnectSessionTests
     public void SessionSnapshot_AFilterRememberedAndUnanswered_HoldsItOnce()
     {
         // Arrange
-        OrderedDictionary<string, MqttQoS> subscriptions = new(StringComparer.Ordinal)
+        OrderedDictionary<string, RememberedSubscription> subscriptions = new(StringComparer.Ordinal)
         {
-            ["a/+"] = MqttQoS.AtLeastOnce,
-            ["b/+"] = MqttQoS.AtMostOnce,
-            ["c/+"] = MqttQoS.ExactlyOnce,
+            ["a/+"] = new RememberedSubscription(MqttQoS.AtLeastOnce),
+            ["b/+"] = new RememberedSubscription(MqttQoS.AtMostOnce, SubscriptionIdentifier: 7),
+            ["c/+"] = new RememberedSubscription(MqttQoS.ExactlyOnce),
         };
         Dictionary<string, int> unsubscribed = new(StringComparer.Ordinal) { ["c/+"] = 1, ["d/+"] = 2 };
 

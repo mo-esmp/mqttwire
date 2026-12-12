@@ -1,5 +1,6 @@
 ﻿using System.Globalization;
 using BenchmarkDotNet.Attributes;
+using MqttWire.Client;
 
 namespace MqttWire.Microbench;
 
@@ -14,7 +15,7 @@ public class SessionSnapshotBenchmarks
     /// <summary>
     /// The remembered subscriptions.
     /// </summary>
-    private readonly OrderedDictionary<string, MqttQoS> _subscriptions = new(StringComparer.Ordinal);
+    private readonly OrderedDictionary<string, RememberedSubscription> _subscriptions = new(StringComparer.Ordinal);
 
     /// <summary>
     /// The filters whose unsubscribe had no answer, each with the number of its unsubscribes.
@@ -42,7 +43,8 @@ public class SessionSnapshotBenchmarks
     {
         for (int i = 0; i < Remembered; i++)
         {
-            _subscriptions[string.Create(CultureInfo.InvariantCulture, $"sensors/{i}/+")] = MqttQoS.AtLeastOnce;
+            _subscriptions[string.Create(CultureInfo.InvariantCulture, $"sensors/{i}/+")] =
+                new RememberedSubscription(MqttQoS.AtLeastOnce);
         }
 
         if (Unanswered >= 1)

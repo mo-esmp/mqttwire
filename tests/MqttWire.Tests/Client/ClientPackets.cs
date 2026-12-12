@@ -104,6 +104,12 @@ internal static class ClientPackets
     public static readonly byte[] ConnAckNoSubscriptionIdentifiers = Hex.Parse("20 05 00 00 02 29 00");
 
     /// <summary>
+    /// An accepting CONNACK with Session Present 1 and Subscription Identifiers Available 0: the server resumed the
+    /// session and supports no subscription identifiers.
+    /// </summary>
+    public static readonly byte[] ConnAckSessionPresentNoSubscriptionIdentifiers = Hex.Parse("20 05 01 00 02 29 00");
+
+    /// <summary>
     /// An accepting CONNACK with Subscription Identifiers Available 1, which says what an absent property says.
     /// </summary>
     public static readonly byte[] ConnAckSubscriptionIdentifiers = Hex.Parse("20 05 00 00 02 29 01");
