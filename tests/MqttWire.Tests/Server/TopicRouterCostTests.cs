@@ -267,7 +267,10 @@ public sealed class TopicRouterCostTests
     }
 
     /// <summary>
-    /// Reads the live bytes of the managed heap after full, blocking collections.
+    /// Reads the live bytes of the managed heap after full, blocking, compacting collections, as the last of them
+    /// found them: the heap's size less its free space. <see cref="GC.GetTotalMemory(bool)"/> counts some of that
+    /// free space as allocated, by an amount that differs between runtimes and machines, which made the figures of
+    /// .NET 10 on macOS too high to read.
     /// </summary>
     /// <returns>
     /// The bytes that are live.
@@ -280,6 +283,7 @@ public sealed class TopicRouterCostTests
             GC.WaitForPendingFinalizers();
         }
 
-        return GC.GetTotalMemory(forceFullCollection: true);
+        GCMemoryInfo info = GC.GetGCMemoryInfo();
+        return info.HeapSizeBytes - info.FragmentedBytes;
     }
 }
