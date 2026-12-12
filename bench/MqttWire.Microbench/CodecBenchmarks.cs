@@ -31,6 +31,12 @@ public class CodecBenchmarks
     private const ushort PublishPacketIdentifier = 7;
 
     /// <summary>
+    /// The Subscription Identifier of <see cref="EncodeSubscribeWithIdentifier"/>: the smallest that takes three
+    /// bytes.
+    /// </summary>
+    private const uint SubscriptionIdentifier = 16_384;
+
+    /// <summary>
     /// The size of the long topic, in bytes.
     /// </summary>
     private const int LongTopicSize = 256;
@@ -117,7 +123,7 @@ public class CodecBenchmarks
     private byte[] _filter = [];
 
     /// <summary>
-    /// The buffer that <see cref="EncodeSubscribe"/> writes into.
+    /// The buffer that <see cref="EncodeSubscribe"/> and <see cref="EncodeSubscribeWithIdentifier"/> write into.
     /// </summary>
     private byte[] _subscribeDestination = [];
 
@@ -143,7 +149,7 @@ public class CodecBenchmarks
         _destinationWithProperties = new byte[_publishWithProperties.Length];
 
         _filter = "sensors/+/temperature"u8.ToArray();
-        _subscribeDestination = new byte[SubscribeCodec.GetSize(_filter)];
+        _subscribeDestination = new byte[SubscribeCodec.GetSize(_filter, SubscriptionIdentifier)];
 
         _longTopic = new byte[LongTopicSize];
         for (int index = 0; index < _longTopic.Length; index++)
@@ -374,6 +380,22 @@ public class CodecBenchmarks
         int size = SubscribeCodec.GetSize(_filter);
 
         return SubscribeCodec.Write(_subscribeDestination.AsSpan(0, size), PublishPacketIdentifier, _filter, MqttQoS.AtLeastOnce);
+    }
+
+    /// <summary>
+    /// Sizes and encodes a SUBSCRIBE with one filter and a Subscription Identifier into a preallocated buffer, as
+    /// the client does for a subscribe with an identifier: <see cref="EncodeSubscribe"/> with the one property.
+    /// </summary>
+    /// <returns>
+    /// The number of bytes written.
+    /// </returns>
+    [Benchmark]
+    public int EncodeSubscribeWithIdentifier()
+    {
+        int size = SubscribeCodec.GetSize(_filter, SubscriptionIdentifier);
+
+        return SubscribeCodec.Write(_subscribeDestination.AsSpan(0, size), PublishPacketIdentifier, _filter,
+            MqttQoS.AtLeastOnce, SubscriptionIdentifier);
     }
 
     /// <summary>

@@ -38,6 +38,13 @@ public class ClientBenchmarks
     private static readonly byte[] s_largestCorrelationData = new byte[65_535];
 
     /// <summary>
+    /// A QoS 0 PUBLISH to "a/b" with payload "hi" and two Subscription Identifiers, 7 and 16,384, as a server sends
+    /// one message that matched two subscriptions: <c>0B 07</c> and <c>0B 80 80 01</c>.
+    /// </summary>
+    private static readonly byte[] s_publishQoS0WithSubscriptionIdentifiers =
+        [0x30, 0x0E, 0x00, 0x03, 0x61, 0x2F, 0x62, 0x06, 0x0B, 0x07, 0x0B, 0x80, 0x80, 0x01, 0x68, 0x69];
+
+    /// <summary>
     /// The payload of every publish, 64 bytes.
     /// </summary>
     private readonly byte[] _payload = new byte[64];
@@ -69,6 +76,12 @@ public class ClientBenchmarks
     /// The lengths of the properties <see cref="ReadProperties"/> read, added up so the reading does real work.
     /// </summary>
     private int _propertyBytes;
+
+    /// <summary>
+    /// The sum of the Subscription Identifiers the handler of <see cref="ReceiveQoS0WithSubscriptionIdentifiers"/>
+    /// has read.
+    /// </summary>
+    private long _identifierSum;
 
     /// <summary>
     /// Connects a client over a new loopback link, with the longest keep-alive, so that no PINGREQ runs during
@@ -109,6 +122,16 @@ public class ClientBenchmarks
         PublishCodec.Write(_publishQoS0WithProperties, fields, "hi"u8);
         return ConnectAsync(ReadProperties);
     }
+
+    /// <summary>
+    /// Connects a client whose handler reads the Subscription Identifiers of each message, for
+    /// <see cref="ReceiveQoS0WithSubscriptionIdentifiers"/>.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the client is connected.
+    /// </returns>
+    [GlobalSetup(Target = nameof(ReceiveQoS0WithSubscriptionIdentifiers))]
+    public Task SetupWithSubscriptionIdentifiersAsync() => ConnectAsync(ReadSubscriptionIdentifiers);
 
     /// <summary>
     /// Disposes the client, which closes the link.
@@ -206,6 +229,20 @@ public class ClientBenchmarks
     }
 
     /// <summary>
+    /// Receives a QoS 0 PUBLISH with two Subscription Identifiers: as <see cref="ReceiveQoS0"/>, and the codec
+    /// validates the two properties and the handler reads both identifiers.
+    /// </summary>
+    /// <returns>
+    /// The sum of the identifiers read so far.
+    /// </returns>
+    [Benchmark]
+    public long ReceiveQoS0WithSubscriptionIdentifiers()
+    {
+        _link.Deliver(s_publishQoS0WithSubscriptionIdentifiers);
+        return _identifierSum;
+    }
+
+    /// <summary>
     /// Connects a client over a new loopback link, with the longest keep-alive, so that no PINGREQ runs during
     /// the measurement.
     /// </summary>
@@ -232,6 +269,21 @@ public class ClientBenchmarks
         if (!ack.IsConnected)
         {
             throw new InvalidOperationException($"The loopback server refused the connection: {ack.Failure}.");
+        }
+    }
+
+    /// <summary>
+    /// The handler of <see cref="ReceiveQoS0WithSubscriptionIdentifiers"/>: reads every Subscription Identifier of
+    /// the message, as a handler that dispatches by them does.
+    /// </summary>
+    /// <param name="message">
+    /// The message received.
+    /// </param>
+    private void ReadSubscriptionIdentifiers(in MqttPublish message)
+    {
+        foreach (uint identifier in message.SubscriptionIdentifiers)
+        {
+            _identifierSum += identifier;
         }
     }
 
