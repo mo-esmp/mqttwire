@@ -693,6 +693,112 @@ public sealed class ServerAllocationTests
     }
 
     /// <summary>
+    /// Proves that a client's publish to a topic with a plain subscriber and a group of shared subscribers allocates
+    /// one thing in an optimized build, as it does without the group: the copy of the payload, which the plain
+    /// subscriber and the group's member share. Picking the member allocates nothing.
+    /// </summary>
+    [Fact]
+    public void RouterPublish_ClientMessageToASubscriberAndAGroup_AllocatesOnlyThePayloadCopy()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { SharedSubscriptions = true });
+        TestConnection[] members = [harness.Connect("c2"), harness.Connect("c3")];
+        router.Subscribe(server, "a/b", MqttQoS.AtMostOnce).ShouldBeTrue();
+        foreach (TestConnection member in members)
+        {
+            router.Subscribe(member.Connection.ShouldNotBeNull(), "$share/g/a/b", MqttQoS.AtMostOnce).ShouldBeTrue();
+        }
+
+        int taken = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            taken += router.Publish(publish);
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        link.TakeWritten();
+        foreach (TestConnection member in members)
+        {
+            member.Link.TakeWritten();
+        }
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, ClientPackets.PublishQoS0);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert: the members take turns, so each is written half of the messages.
+        if (s_serverIsOptimized)
+        {
+            (after - before).ShouldBe(Iterations * PayloadCopyBytes);
+        }
+
+        taken.ShouldBe(2 * 2 * Iterations);
+        link.TakeWritten().ShouldBe(Repeat(ClientPackets.PublishQoS0, Iterations));
+        foreach (TestConnection member in members)
+        {
+            member.Link.TakeWritten().ShouldBe(Repeat(ClientPackets.PublishQoS0, Iterations / 2));
+        }
+
+        router.SharedMessagesDropped.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a message of the host's own, sent through an <see cref="MqttTopicRouter"/> to a group of three
+    /// shared subscribers, allocates nothing in an optimized build, whichever policy picks the member.
+    /// </summary>
+    /// <param name="policy">
+    /// The policy.
+    /// </param>
+    [Theory]
+    [InlineData(MqttSharedSubscriptionPolicy.RoundRobin)]
+    [InlineData(MqttSharedSubscriptionPolicy.LeastQueued)]
+    [InlineData(MqttSharedSubscriptionPolicy.Random)]
+    public void RouterPublish_HostMessageToAGroup_AllocatesNothing(MqttSharedSubscriptionPolicy policy)
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection first, _) = Connect(connect: null);
+        MqttTopicRouter router = new(new MqttTopicRouterOptions
+        {
+            SharedSubscriptions = true,
+            SharedSubscriptionPolicy = policy,
+        });
+        TestConnection[] members = [first, harness.Connect("c2"), harness.Connect("c3")];
+        foreach (TestConnection member in members)
+        {
+            router.Subscribe(member.Connection.ShouldNotBeNull(), "$share/g/a/b", MqttQoS.AtMostOnce).ShouldBeTrue();
+        }
+
+        int taken = 0;
+        for (int i = 0; i < Iterations; i++)
+        {
+            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+        }
+
+        foreach (TestConnection member in members)
+        {
+            member.Link.TakeWritten();
+        }
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        taken.ShouldBe(2 * Iterations);
+        members.Sum(static member => member.Link.TakeWritten().Length).ShouldBe(Iterations * ClientPackets.PublishQoS0.Length);
+        router.SharedMessagesDropped.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that <see cref="MqttTopicRouter.PublishFrom"/> allocates what
     /// <see cref="MqttTopicRouter.Publish(in MqttPublish, MqttWireConnection?)"/> does for a client's publish in an
     /// optimized build: the one copy of the payload. Looking at each subscriber's No Local and Retain As Published
