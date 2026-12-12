@@ -143,10 +143,12 @@ public sealed partial class MqttWireConnection
     }
 
     /// <summary>
-    /// Handles a SUBSCRIBE: a subscription identifier ends the connection with 0xA1, and a SUBACK that could not
+    /// Handles a SUBSCRIBE: a subscription identifier ends the connection with 0xA1 unless
+    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> is on, and a SUBACK that could not
     /// fit the client's Maximum Packet Size even without a reason string ends it with 0x95, both before the host is
     /// called. Otherwise each filter in order is either invalid (0x8F, without the host) or handed to the host's
-    /// <see cref="IMqttWireHandler.OnSubscribe"/> with the QoS and the options the client asked for; a granted QoS above what the
+    /// <see cref="IMqttWireHandler.OnSubscribe"/> with the QoS and the options the client asked for, the packet's
+    /// subscription identifier among them; a granted QoS above what the
     /// client asked for that filter, or above <see cref="MqttWireServerOptions.MaxQoS"/>, is lowered to the lower of
     /// the two. One SUBACK answers, with one code per filter and the reason string of the host's first refusal. The
     /// codes are collected on the stack up to <see cref="MaxStackReasonCodes"/>, and in a rented buffer above that,
@@ -167,12 +169,20 @@ public sealed partial class MqttWireConnection
             return false;
         }
 
+        uint subscriptionIdentifier = 0;
         if (subscribe.Properties.Contains(PropertyId.SubscriptionIdentifier))
         {
-            // CONNACK announced Subscription Identifiers Available 0 (design 6.7).
-            BeginClose(CloseCause.ProtocolError, MqttReasonCode.SubscriptionIdentifiersNotSupported,
-                reasonString: null);
-            return false;
+            if (!_server.Options.SubscriptionIdentifiers)
+            {
+                // CONNACK announced Subscription Identifiers Available 0 (design 6.7).
+                BeginClose(CloseCause.ProtocolError, MqttReasonCode.SubscriptionIdentifiersNotSupported,
+                    reasonString: null);
+                return false;
+            }
+
+            // The codec refused a second one and the value 0 as it decoded the packet, so this is the one, from 1 to
+            // 268,435,455. A SUBSCRIBE without one never comes here, and costs the one look above, as before.
+            subscribe.Properties.TryGetInteger(PropertyId.SubscriptionIdentifier, out subscriptionIdentifier);
         }
 
         int count = subscribe.Count;
@@ -188,7 +198,7 @@ public sealed partial class MqttWireConnection
         try
         {
             codes = codes[..count];
-            if (!DecideSubscriptions(subscribe, codes, out string? reasonString))
+            if (!DecideSubscriptions(subscribe, subscriptionIdentifier, codes, out string? reasonString))
             {
                 return false;
             }
@@ -215,10 +225,14 @@ public sealed partial class MqttWireConnection
     /// what the client asked for that filter and <see cref="MqttWireServerOptions.MaxQoS"/>: a SUBACK never grants
     /// more than the SUBSCRIBE asked for (MQTT 5, 3.9.3), whatever the host answers. The filter is handed over as a
     /// string, which the interface asks for, and the filter's options as the client sent them: the server does
-    /// nothing with No Local, Retain As Published and Retain Handling itself.
+    /// nothing with No Local, Retain As Published, Retain Handling and the Subscription Identifier itself.
     /// </summary>
     /// <param name="subscribe">
     /// The decoded SUBSCRIBE, a view of the read buffer.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier of the packet, which every filter in it is subscribed with (MQTT 5, 3.8.2.1.2),
+    /// from 1 to 268,435,455; 0 when the packet has none.
     /// </param>
     /// <param name="codes">
     /// Where the codes go, one per filter.
@@ -231,7 +245,8 @@ public sealed partial class MqttWireConnection
     /// connection stopped being Active before every filter was decided, and the close has begun: the host is not
     /// called for the filters that are left.
     /// </returns>
-    private bool DecideSubscriptions(in SubscribePacket subscribe, Span<MqttReasonCode> codes, out string? reasonString)
+    private bool DecideSubscriptions(in SubscribePacket subscribe, uint subscriptionIdentifier,
+        Span<MqttReasonCode> codes, out string? reasonString)
     {
         reasonString = null;
         bool refused = false;
@@ -252,9 +267,11 @@ public sealed partial class MqttWireConnection
                 continue;
             }
 
-            // The codec refused a QoS and a Retain Handling of 3 as it decoded the packet, so this never throws.
+            // The codec refused a QoS and a Retain Handling of 3 as it decoded the packet, and an identifier is one
+            // a variable byte integer carries, so this never throws.
             MqttSubscribeOptions options = new(subscription.MaximumQoS, subscription.NoLocal,
-                subscription.RetainAsPublished, (MqttRetainHandling)subscription.RetainHandling);
+                subscription.RetainAsPublished, (MqttRetainHandling)subscription.RetainHandling,
+                subscriptionIdentifier);
             MqttSubscribeResult result;
             try
             {

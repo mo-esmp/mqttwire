@@ -228,7 +228,10 @@ internal sealed class RecordingHandler : IMqttWireHandler
             string retainHandling = options.RetainHandling == MqttRetainHandling.SendOnSubscribe
                 ? string.Empty
                 : $" rh{(int)options.RetainHandling}";
-            Record($"OnSubscribe {connection.ClientId} {topicFilter} q{(int)options.QoS}{noLocal}{retainAsPublished}{retainHandling}");
+            string identifier = options.SubscriptionIdentifier == 0
+                ? string.Empty
+                : string.Create(CultureInfo.InvariantCulture, $" si={options.SubscriptionIdentifier}");
+            Record($"OnSubscribe {connection.ClientId} {topicFilter} q{(int)options.QoS}{noLocal}{retainAsPublished}{retainHandling}{identifier}");
         }
 
         return Subscribe?.Invoke(connection, topicFilter, options) ?? MqttSubscribeResult.Granted(options.QoS);

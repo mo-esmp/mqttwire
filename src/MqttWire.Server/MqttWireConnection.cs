@@ -562,7 +562,7 @@ public sealed partial class MqttWireConnection
     /// <para>
     /// A client that subscribed with a Subscription Identifier
     /// (<see cref="MqttSubscribeOptions.SubscriptionIdentifier"/>, which a host is given only when
-    /// <c>MqttWireServerOptions.SubscriptionIdentifiers</c> is on) is to find that identifier on every message
+    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> is on) is to find that identifier on every message
     /// the subscription delivers, the retained message sent at the subscribe included (MQTT 5, 3.3.4). The server
     /// keeps no subscription, so which identifier a message carries is the host's to know; an
     /// <see cref="MqttTopicRouter"/> does it for a host that uses one. A message carries one identifier: a host

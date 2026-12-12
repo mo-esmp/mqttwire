@@ -84,4 +84,27 @@ public sealed class MqttWireServerOptions
     /// comes back.
     /// </remarks>
     public TimeSpan MaxSessionExpiryInterval { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a client may subscribe with a Subscription Identifier (MQTT 5,
+    /// 3.8.2.1.2). The default, <see langword="false"/>, announces Subscription Identifiers Available 0 in the
+    /// CONNACK, and a SUBSCRIBE that carries one all the same closes the connection with 0xA1 (subscription
+    /// identifiers not supported) before the host is asked.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// With <see langword="true"/> the CONNACK announces 1, and the identifier of a SUBSCRIBE reaches
+    /// <see cref="IMqttWireHandler.OnSubscribe"/> in the options of each of its filters
+    /// (<see cref="MqttSubscribeOptions.SubscriptionIdentifier"/>; 0 for a SUBSCRIBE without one).
+    /// </para>
+    /// <para>
+    /// Turning it on is the host's promise to the client: every message that is sent because of a subscription
+    /// carries that subscription's identifier, the retained message sent at the subscribe included (MQTT 5, 3.3.4).
+    /// The server keeps no subscription, so it cannot do that for the host. An <see cref="MqttTopicRouter"/> does: a
+    /// host that hands it the options it was given needs no other code. A host that routes by itself passes the
+    /// identifier to
+    /// <see cref="MqttWireConnection.TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?, MqttMessageProperties, uint)"/>.
+    /// </para>
+    /// </remarks>
+    public bool SubscriptionIdentifiers { get; set; }
 }
