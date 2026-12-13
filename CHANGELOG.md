@@ -98,7 +98,12 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   not have replaced the subscription in the server's session, and on Session Present 1 the
   client sent no SUBSCRIBE, so the server could keep a QoS, or an identifier, other than the one
   the client remembers. It now subscribes to each such filter again, with what it remembers,
-  before `OnConnected`; a resumed session with no such filter still sends no SUBSCRIBE.
+  before `OnConnected`; a resumed session with no such filter still sends no SUBSCRIBE. A
+  subscribe whose token was cancelled before the call sends nothing and is not such a
+  subscribe. A grant the client notes only after a later connection has resumed the session,
+  or has subscribed again on it, now ends with `ConnectionLost` and is not remembered, since
+  that connection has settled the filter: before, the client could remember a subscription the
+  resumed connection had just unsubscribed.
 
 ### MqttWire.Server
 

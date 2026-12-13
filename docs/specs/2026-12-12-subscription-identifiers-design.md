@@ -356,6 +356,23 @@ public ref struct MqttSubscriptionIdentifierEnumerator
   subscribe whose outcome the application was told was `ConnectionLost` or cancelled; and a
   message the server kept from before carries the identifier it was first sent with (section
   5.4). The same gap exists today for the QoS, and this closes it.
+  - **A subscribe whose token was cancelled before the call is not such a SUBSCRIBE:** nothing
+    is sent for it, so it is not counted, and the resumed session is left as it is. Counted, it
+    would have a filter nothing touched subscribed again, or unsubscribed, and on a server that
+    now announces 0 a subscription with an identifier would be lost to a refusal.
+  - **A grant that is noted too late is not remembered.** The SUBACK of a SUBSCRIBE may have
+    come while the client's note of it was still to run when the connection ended; the filter
+    then counts as not answered, and the connection that resumes the session subscribes to it
+    again as it is remembered, or unsubscribes it when it is not remembered. A grant noted
+    after that connection, or one that subscribes to everything again, has begun to settle the
+    session would leave the client with a subscription the server no longer holds. It is
+    dropped, and the subscribe ends with `ConnectionLost`, which says what happened: the
+    server may have made the subscription, and the next connection settled the filter. A grant
+    noted before that is remembered as any other, and the resumed connection subscribes again
+    with it.
+  - **What it costs when a connection ends:** one lookup for each filter with a request that
+    had no answer, and nothing for a connection with none; resuming a session with nothing to
+    confirm allocates nothing (the benchmark report, section 10).
 
 ### 5.9 The codec, and what changes on each side
 

@@ -302,6 +302,43 @@ public sealed class ClientAllocationTests
     }
 
     /// <summary>
+    /// Proves that the reconnecting client resumes a session with nothing to confirm, the usual reconnect, without
+    /// allocating in an optimized build: the outcome is at hand, and no task is made to carry it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ResumeSubscriptions_NothingToConfirm_AllocatesNothing()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: TimeSpan.FromMinutes(5));
+        MqttWireClient connection = new(ReconnectHarness.DefaultOptions());
+        bool completed = true;
+        for (int i = 0; i < Iterations; i++)
+        {
+            (bool warmedUp, _) = await harness.Client.ResumeSubscriptionsAsync(connection, CancellationToken.None);
+            completed &= warmedUp;
+        }
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            (bool resumed, _) = await harness.Client.ResumeSubscriptionsAsync(connection, CancellationToken.None);
+            completed &= resumed;
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        completed.ShouldBeTrue();
+        await connection.DisposeAsync();
+        await harness.Client.DisposeAsync();
+    }
+
+    /// <summary>
     /// Proves a QoS 0 publish allocates nothing in an optimized build: the topic is encoded on the stack, the packet
     /// into a pooled buffer, and the uncontended send path writes it and returns the buffer before the call returns.
     /// </summary>
