@@ -217,31 +217,28 @@ internal sealed class ReceiveBuffer(ArrayPool<byte> pool, int maxPacketBytes)
     public void Clear()
     {
         byte[]? array = _array;
-        int end = _end;
         _array = null;
         _start = 0;
         _end = 0;
         if (array is not null)
         {
-            Return(array: array, written: end);
+            Return(array: array);
         }
     }
 
     /// <summary>
     /// Returns an array to the pool, cleared first when the buffer clears what leaves it. It is cleared here and
-    /// not by the pool, which need not clear what it is asked to.
+    /// not by the pool, which need not clear what it is asked to; and all of it, since a read that ended with an
+    /// error may have placed bytes it did not report.
     /// </summary>
     /// <param name="array">
     /// The array.
     /// </param>
-    /// <param name="written">
-    /// How many bytes of it, from its start, were written to.
-    /// </param>
-    private void Return(byte[] array, int written)
+    private void Return(byte[] array)
     {
         if (_clearing != Clearing.Nothing)
         {
-            array.AsSpan(start: 0, length: written).Clear();
+            array.AsSpan().Clear();
         }
 
         pool.Return(array: array);
@@ -261,10 +258,9 @@ internal sealed class ReceiveBuffer(ArrayPool<byte> pool, int maxPacketBytes)
 
         // Only TryFrame grows, and only with bytes buffered, so an array is held.
         byte[] old = _array!;
-        int end = _end;
         _array = bigger;
         _start = 0;
         _end = count;
-        Return(array: old, written: end);
+        Return(array: old);
     }
 }
