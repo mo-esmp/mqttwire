@@ -733,8 +733,8 @@ public sealed class PropertyBlockTests
 
     /// <summary>
     /// Proves that the properties a PUBLISH that is sent on carries leave out the Message Expiry Interval, the
-    /// Subscription Identifier and the Topic Alias wherever they lie, keep the rest in the order they came, and are
-    /// measured, copied and compared alike.
+    /// Subscription Identifier, each one of several, and the Topic Alias wherever they lie, keep the rest in the
+    /// order they came, and are measured, copied and compared alike.
     /// </summary>
     /// <param name="block">
     /// The PUBLISH's property block, its length first.
@@ -753,6 +753,7 @@ public sealed class PropertyBlockTests
         "26 00 01 61 00 00 26 00 01 62 00 00 03 00 01 74",
         true)]
     [InlineData("0B 0B 81 01 02 00 00 00 3C 23 00 01", "", true)]
+    [InlineData("12 0B 07 02 00 00 00 3C 26 00 01 6B 00 01 76 0B 0C 0B 07", "26 00 01 6B 00 01 76", true)]
     [InlineData("0E 01 01 26 00 01 6B 00 01 76 02 00 00 00 3C", "01 01 26 00 01 6B 00 01 76", true)]
     [InlineData("0E 01 01 02 00 00 00 3C 26 00 01 6B 00 01 76", "01 01 26 00 01 6B 00 01 76", true)]
     [InlineData("05 02 00 00 00 3C", "", true)]
