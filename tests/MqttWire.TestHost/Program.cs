@@ -7,7 +7,8 @@ namespace MqttWire.TestHost;
 
 /// <summary>
 /// The test host: MqttWire's server with <see cref="ExactTopicHandler"/> at <c>/mqtt</c>. Run as a program, it
-/// listens on the URLs given with <c>--urls</c>, takes <c>--max-publish-payload-bytes &lt;n&gt;</c>, prints
+/// listens on the URLs given with <c>--urls</c>, takes <c>--max-publish-payload-bytes &lt;n&gt;</c>,
+/// <c>--max-session-expiry-seconds &lt;n&gt;</c> and <c>--subscription-identifiers true</c>, prints
 /// <c>LISTENING &lt;port&gt;</c> on standard output once Kestrel is listening, and stops when it reads the line
 /// <c>STOP</c> on standard input. The tests that reference it as a library
 /// build the same application with <see cref="CreateBuilder"/> and <see cref="Configure"/>.
@@ -31,6 +32,14 @@ public static class Program
     /// session, the server's default.
     /// </summary>
     public const string MaxSessionExpirySecondsKey = "max-session-expiry-seconds";
+
+    /// <summary>
+    /// The configuration key, or <c>--subscription-identifiers</c> argument, that sets
+    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/>, <c>true</c> or <c>false</c>; without it the host
+    /// announces that it supports none, the server's default. The host's subscriptions are an
+    /// <see cref="MqttTopicRouter"/>'s, which sends each subscription's identifier with its messages.
+    /// </summary>
+    public const string SubscriptionIdentifiersKey = "subscription-identifiers";
 
     /// <summary>
     /// The line on standard input that stops the host when it runs as a program.
@@ -84,8 +93,10 @@ public static class Program
 
     /// <summary>
     /// Creates the builder of the application with MqttWire's server and <see cref="ExactTopicHandler"/>
-    /// registered, and <see cref="MqttWireServerOptions.MaxPublishPayloadBytes"/> taken from
-    /// <c>--max-publish-payload-bytes</c> when it is given.
+    /// registered, and <see cref="MqttWireServerOptions.MaxPublishPayloadBytes"/>,
+    /// <see cref="MqttWireServerOptions.MaxSessionExpiryInterval"/> and
+    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> taken from <c>--max-publish-payload-bytes</c>,
+    /// <c>--max-session-expiry-seconds</c> and <c>--subscription-identifiers</c> when they are given.
     /// </summary>
     /// <param name="args">
     /// The command line.
@@ -94,13 +105,15 @@ public static class Program
     /// The builder, for the caller to change further before it builds.
     /// </returns>
     /// <exception cref="FormatException">
-    /// <c>--max-publish-payload-bytes</c> is not a whole number.
+    /// <c>--max-publish-payload-bytes</c> or <c>--max-session-expiry-seconds</c> is not a whole number, or
+    /// <c>--subscription-identifiers</c> is neither <c>true</c> nor <c>false</c>.
     /// </exception>
     public static WebApplicationBuilder CreateBuilder(string[] args)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
         string? maxPublishPayloadBytes = builder.Configuration[MaxPublishPayloadBytesKey];
         string? maxSessionExpirySeconds = builder.Configuration[MaxSessionExpirySecondsKey];
+        string? subscriptionIdentifiers = builder.Configuration[SubscriptionIdentifiersKey];
         builder.Services.AddMqttWireServer<ExactTopicHandler>(options =>
         {
             if (maxPublishPayloadBytes is not null)
@@ -112,6 +125,11 @@ public static class Program
             {
                 options.MaxSessionExpiryInterval =
                     TimeSpan.FromSeconds(uint.Parse(maxSessionExpirySeconds, CultureInfo.InvariantCulture));
+            }
+
+            if (subscriptionIdentifiers is not null)
+            {
+                options.SubscriptionIdentifiers = bool.Parse(subscriptionIdentifiers);
             }
         });
         return builder;

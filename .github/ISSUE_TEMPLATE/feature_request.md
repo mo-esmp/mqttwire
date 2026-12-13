@@ -8,9 +8,8 @@ assignees: ''
 
 <!--
 MqttWire is a connection server, not a broker. Some things are not planned: stored sessions,
-Will messages, topic aliases, shared subscriptions, subscription identifiers, enhanced
-authentication, raw TCP and MQTT 3.x. See docs/mqtt-support.md, section 8, and docs/roadmap.md
-before asking for one of them.
+Will messages, topic aliases, enhanced authentication, raw TCP and MQTT 3.x. See
+docs/mqtt-support.md, section 8, and docs/roadmap.md before asking for one of them.
 -->
 
 **What problem does this solve?**

@@ -1,5 +1,7 @@
 ﻿using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Http;
+using MqttWire.Codec;
 using MqttWire.Link;
 using MqttWire.Server.Internal;
 
@@ -455,7 +457,7 @@ public sealed partial class MqttWireConnection
         // The most common send takes no hop through the overloads that carry a lifetime and properties.
         MqttQoS maxQoS = _server.Options.MaxQoS;
         return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond: 0,
-            properties: default);
+            properties: default, subscriptionIdentifier: 0);
     }
 
     /// <summary>
@@ -548,7 +550,112 @@ public sealed partial class MqttWireConnection
     /// 2 (the caller's bug); nothing changes.
     /// </exception>
     public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
-        TimeSpan? expiresIn, MqttMessageProperties properties)
+        TimeSpan? expiresIn, MqttMessageProperties properties) =>
+        SendChecked(topic, payload, qos, retain, expiresIn, properties, subscriptionIdentifier: 0);
+
+    /// <summary>
+    /// Hands a message for this connection to the server with the Subscription Identifier of the subscription it is
+    /// sent for, and returns at once. Everything else is as for
+    /// <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?, MqttMessageProperties)"/>, which
+    /// this is with the identifier 0.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A client that subscribed with a Subscription Identifier
+    /// (<see cref="MqttSubscribeOptions.SubscriptionIdentifier"/>, which a host is given only when
+    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> is on) is to find that identifier on every message
+    /// the subscription delivers, the retained message sent at the subscribe included (MQTT 5, 3.3.4). The server
+    /// keeps no subscription, so which identifier a message carries is the host's to know; an
+    /// <see cref="MqttTopicRouter"/> does it for a host that uses one. A message carries one identifier: a host
+    /// whose client holds several subscriptions that match a message sends one copy for each, each with the
+    /// identifier and the QoS of its subscription, which MQTT allows (MQTT-3.3.4-5).
+    /// </para>
+    /// <para>
+    /// The identifier is written as it is given, whatever the server's option says: one that the client did not ask
+    /// for is the host's bug. It lies in the PUBLISH behind the Message Expiry Interval and before
+    /// <paramref name="properties"/>, and its two to five bytes count against
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> and in the size of the packet, as the properties do. A
+    /// message of a session that is sent again on a new link is sent with the identifier it was first given
+    /// (MQTT 5, 3.8.4).
+    /// </para>
+    /// </remarks>
+    /// <param name="topic">
+    /// The topic of the message.
+    /// </param>
+    /// <param name="payload">
+    /// The payload; it is referenced, not copied.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS to deliver with, which the server lowers only to <see cref="MqttWireServerOptions.MaxQoS"/>.
+    /// </param>
+    /// <param name="retain">
+    /// The retain flag of the PUBLISH the client is written.
+    /// </param>
+    /// <param name="expiresIn">
+    /// What is left of the message's lifetime, counted from this call; <see langword="null"/> for a message that
+    /// does not expire.
+    /// </param>
+    /// <param name="properties">
+    /// The properties the PUBLISH carries; referenced, not copied, and the default value for none.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier of the subscription the message is sent for, from 1 to 268,435,455; 0 for a
+    /// subscription that has none, and the PUBLISH then carries none.
+    /// </param>
+    /// <returns>
+    /// As <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?)"/>.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="subscriptionIdentifier"/> is above 268,435,455, the most MQTT carries (the caller's bug);
+    /// nothing changes.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> is the default value, which holds no topic, or <paramref name="qos"/> is not 0, 1 or
+    /// 2 (the caller's bug); nothing changes.
+    /// </exception>
+    public MqttSendResult TrySend(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
+        TimeSpan? expiresIn, MqttMessageProperties properties, uint subscriptionIdentifier)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(subscriptionIdentifier, (uint)VariableByteInteger.MaxValue);
+        return SendChecked(topic, payload, qos, retain, expiresIn, properties, subscriptionIdentifier);
+    }
+
+    /// <summary>
+    /// Checks a message of the host's and hands it on (<see cref="TakeDelivery"/>): the body of the overloads of
+    /// <c>TrySend</c> that carry a lifetime, properties or a Subscription Identifier. It is compiled into each of
+    /// them: as a call of its own it cost an overload without an identifier up to 3 ns, and the retained message
+    /// sent at a subscribe about 2 (<c>docs/bench/2026-12-subscription-identifiers.md</c>, section 5).
+    /// </summary>
+    /// <param name="topic">
+    /// The topic of the message.
+    /// </param>
+    /// <param name="payload">
+    /// The payload.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS to deliver with.
+    /// </param>
+    /// <param name="retain">
+    /// The retain flag to write.
+    /// </param>
+    /// <param name="expiresIn">
+    /// What is left of the message's lifetime; <see langword="null"/> for a message that does not expire.
+    /// </param>
+    /// <param name="properties">
+    /// The properties the PUBLISH carries.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier, at most 268,435,455, which the caller has checked; 0 for none.
+    /// </param>
+    /// <returns>
+    /// As <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?)"/>.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topic"/> is the default value or <paramref name="qos"/> is not 0, 1 or 2; nothing changes.
+    /// </exception>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private MqttSendResult SendChecked(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
+        TimeSpan? expiresIn, MqttMessageProperties properties, uint subscriptionIdentifier)
     {
         if (topic.IsDefault)
         {
@@ -572,7 +679,8 @@ public sealed partial class MqttWireConnection
         }
 
         MqttQoS maxQoS = _server.Options.MaxQoS;
-        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond, properties);
+        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond, properties,
+            subscriptionIdentifier);
     }
 
     /// <summary>
@@ -601,12 +709,16 @@ public sealed partial class MqttWireConnection
     /// <param name="properties">
     /// The properties to send, which the router keeps unchanged.
     /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier of the member's subscription, from 1 to 268,435,455, which
+    /// <see cref="MqttSubscribeOptions"/> checked when it was made; 0 for none.
+    /// </param>
     /// <returns>
     /// As for <see cref="TrySend(MqttTopic, ReadOnlyMemory{byte}, MqttQoS, bool, TimeSpan?, MqttMessageProperties)"/>;
     /// <see cref="MqttSendResult.Expired"/> when the lifetime has passed, and nothing changes.
     /// </returns>
     internal MqttSendResult SendRouted(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
-        in FanOutLifetime lifetime, MqttMessageProperties properties)
+        in FanOutLifetime lifetime, MqttMessageProperties properties, uint subscriptionIdentifier)
     {
         Debug.Assert(!topic.IsDefault && qos <= MqttQoS.ExactlyOnce, "The router checked the topic and the QoS.");
         uint expiresAtSecond = 0;
@@ -623,7 +735,8 @@ public sealed partial class MqttWireConnection
         }
 
         MqttQoS maxQoS = _server.Options.MaxQoS;
-        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond, properties);
+        return TakeDelivery(topic, payload, qos > maxQoS ? maxQoS : qos, retain, expiresAtSecond, properties,
+            subscriptionIdentifier);
     }
 
     /// <summary>

@@ -76,6 +76,8 @@ public class HeldWriteBenchmarks
         Check(SendPlain, Pooled);
         Check(SendWithLifetime, Pooled);
         Check(SendWithProperties, Pooled);
+        Check(SendWithIdentifier, Pooled);
+        Check(SendWithIdentifier, Burst);
         Check(SendPlain, Burst);
         Check(SendWithLifetime, Burst);
         Check(SendWithProperties, Burst);
@@ -115,6 +117,26 @@ public class HeldWriteBenchmarks
     /// </returns>
     [Benchmark(OperationsPerInvoke = Pooled)]
     public int Pooled_TrySend_WithProperties() => SendWithProperties(Pooled);
+
+    /// <summary>
+    /// Sends a batch that fits a pooled queue, with a Subscription Identifier and nothing else: it is kept in the
+    /// word of each waiting message that holds its QoS, counted when the message is taken and written when it goes
+    /// out.
+    /// </summary>
+    /// <returns>
+    /// The number of messages taken.
+    /// </returns>
+    [Benchmark(OperationsPerInvoke = Pooled)]
+    public int Pooled_TrySend_WithIdentifier() => SendWithIdentifier(Pooled);
+
+    /// <summary>
+    /// Sends a batch that outgrows a pooled queue, with a Subscription Identifier and nothing else.
+    /// </summary>
+    /// <returns>
+    /// The number of messages taken.
+    /// </returns>
+    [Benchmark(OperationsPerInvoke = Burst)]
+    public int Burst_TrySend_WithIdentifier() => SendWithIdentifier(Burst);
 
     /// <summary>
     /// Sends a batch that outgrows a pooled queue, with no lifetime and no property.
@@ -205,6 +227,29 @@ public class HeldWriteBenchmarks
         {
             taken += _connection.TrySend(_topic, _payload, MqttQoS.AtMostOnce, retain: false, _lifetime, _properties)
                 == MqttSendResult.Taken ? 1 : 0;
+        }
+
+        _link.Release();
+        return taken;
+    }
+
+    /// <summary>
+    /// Sends messages with a Subscription Identifier of three bytes behind a held write, then releases it.
+    /// </summary>
+    /// <param name="count">
+    /// The number of messages.
+    /// </param>
+    /// <returns>
+    /// The number of messages taken.
+    /// </returns>
+    private int SendWithIdentifier(int count)
+    {
+        _link.HoldNextWrite();
+        int taken = 0;
+        for (int i = 0; i < count; i++)
+        {
+            taken += _connection.TrySend(_topic, _payload, MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+                properties: default, subscriptionIdentifier: 16_384) == MqttSendResult.Taken ? 1 : 0;
         }
 
         _link.Release();

@@ -351,9 +351,10 @@ public sealed partial class MqttWireConnection
     /// not to scan it again (<see cref="PublishFields.IsTopicValidated"/>): the size and the encoding of a delivery
     /// cost the same whatever the topic's length, apart from the copy of the topic itself. Its retain flag is
     /// written as the host gave it, and what is left of its lifetime, when it has one, as its Message Expiry
-    /// Interval, followed by its properties. The header, the properties with it, is not bounded by the 64 KiB a topic
+    /// Interval, followed by its Subscription Identifier, when it has one (<see cref="EncodeIdentifiedDelivery"/>),
+    /// and its properties. The header, the properties with it, is not bounded by the 64 KiB a topic
     /// alone could take: it is asked for at its own size, which is at most the delivery's charge against
-    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> (its topic and its properties) plus
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> (its topic, its properties and its identifier) plus
     /// <see cref="ServerLimits.MaxPublishFramingBytes"/> of framing, and the pool holds it in the next power of
     /// two (<see cref="ServerLimits.MaxEncodingBufferBytes"/>).
     /// </param>
@@ -377,6 +378,14 @@ public sealed partial class MqttWireConnection
     private ReadOnlyMemory<byte> EncodeDelivery(in PendingDelivery delivery, ushort packetIdentifier, bool dup,
         out byte[] buffer)
     {
+        // The one place a delivery with a Subscription Identifier parts from one without: a delivery without one is
+        // encoded by the code below, which knows of no identifier.
+        uint subscriptionIdentifier = delivery.SubscriptionIdentifier;
+        if (subscriptionIdentifier != 0)
+        {
+            return EncodeIdentifiedDelivery(delivery, subscriptionIdentifier, packetIdentifier, dup, out buffer);
+        }
+
         PublishFields fields = new()
         {
             Topic = delivery.Topic.Utf8,
@@ -402,6 +411,75 @@ public sealed partial class MqttWireConnection
 
             // An empty payload behind a long topic leaves nothing to write, and no reference to the host's memory.
             int length = PublishCodec.WriteHeader(buffer, fields, payloadLength);
+            _remainingPayload = payloadLength == 0 ? default : delivery.Payload;
+            return buffer.AsMemory(start: 0, length);
+        }
+        catch (Exception)
+        {
+            // The buffer was never handed to the link: the code that rented it gives it back (design 6.8).
+            _server.Pool.Return(buffer);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Encodes a delivery that has a Subscription Identifier, as <see cref="EncodeDelivery"/> encodes one that has
+    /// none: the same buffer, the same split into a whole packet or a header and the host's payload, and the
+    /// identifier behind the Message Expiry Interval and before the delivery's properties (MQTT 5, 3.3.2.3.8).
+    /// </summary>
+    /// <param name="delivery">
+    /// The delivery.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The delivery's Subscription Identifier, from 1 to 268,435,455.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The packet identifier its exchange record took, at QoS 1 and 2; 0 at QoS 0.
+    /// </param>
+    /// <param name="dup">
+    /// Whether the PUBLISH is written with DUP 1.
+    /// </param>
+    /// <param name="buffer">
+    /// The rented buffer that holds the piece; the completion of its write returns it.
+    /// </param>
+    /// <returns>
+    /// The first piece to write: the whole packet, or its header.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// As for <see cref="EncodeDelivery"/>: the buffer, if one was rented, is back in the pool, and
+    /// <see cref="_remainingPayload"/> holds no reference to the payload.
+    /// </exception>
+    private ReadOnlyMemory<byte> EncodeIdentifiedDelivery(in PendingDelivery delivery, uint subscriptionIdentifier,
+        ushort packetIdentifier, bool dup, out byte[] buffer)
+    {
+        // The properties are handed to the codec beside the fields, since the identifier lies before them.
+        PublishFields fields = new()
+        {
+            Topic = delivery.Topic.Utf8,
+            QoS = delivery.QoS,
+            Dup = dup,
+            Retain = delivery.Retain,
+            PacketIdentifier = packetIdentifier,
+            IsTopicValidated = true,
+            MessageExpiryInterval = GetSecondsLeft(delivery),
+        };
+        ReadOnlySpan<byte> properties = delivery.Properties.Span;
+        int payloadLength = delivery.Payload.Length;
+        int size = PublishCodec.GetSizeWithSubscriptionIdentifier(fields, subscriptionIdentifier, properties,
+            payloadLength);
+        bool whole = size <= ServerLimits.CopyThresholdBytes;
+        buffer = _server.Pool.Rent(whole ? size : size - payloadLength);
+        try
+        {
+            if (whole)
+            {
+                _remainingPayload = default;
+                return buffer.AsMemory(start: 0, PublishCodec.WriteWithSubscriptionIdentifier(buffer, fields,
+                    subscriptionIdentifier, properties, delivery.Payload.Span));
+            }
+
+            int length = PublishCodec.WriteHeaderWithSubscriptionIdentifier(buffer, fields, subscriptionIdentifier,
+                properties, payloadLength);
             _remainingPayload = payloadLength == 0 ? default : delivery.Payload;
             return buffer.AsMemory(start: 0, length);
         }

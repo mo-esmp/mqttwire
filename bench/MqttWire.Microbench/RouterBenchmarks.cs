@@ -63,6 +63,13 @@ public class RouterBenchmarks
     private MqttTopicRouter _router = null!;
 
     /// <summary>
+    /// A router in which every connection is subscribed to the topic with a Subscription Identifier of its own; the
+    /// subscriptions are made in setup.
+    /// </summary>
+    // Set in [GlobalSetup], before any benchmark runs, so it is never read as null.
+    private MqttTopicRouter _identified = null!;
+
+    /// <summary>
     /// Gets or sets the number of connections subscribed to the topic.
     /// </summary>
     [Params(1, 10, 100)]
@@ -78,13 +85,16 @@ public class RouterBenchmarks
         _properties = [0x02, 0x00, 0x00, 0x0E, 0x10, .. BenchPackets.EncodeProperties()];
         _server = new ServerConnections();
         _router = new MqttTopicRouter(new MqttTopicRouterOptions(), _server.Time);
+        _identified = new MqttTopicRouter(new MqttTopicRouterOptions(), _server.Time);
         for (int i = 0; i < Subscribers; i++)
         {
             MqttWireConnection connection = _server.Connect($"c{i}");
             _publisher ??= connection;
             _locked.Subscribe(Topic, connection, MqttQoS.AtMostOnce);
             _snapshots.Join(Topic, connection, MqttQoS.AtMostOnce);
-            if (!_router.Subscribe(connection, Topic, MqttQoS.AtMostOnce))
+            if (!_router.Subscribe(connection, Topic, MqttQoS.AtMostOnce)
+                || !_identified.Subscribe(connection, Topic,
+                    new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: (uint)(16_384 + i))))
             {
                 throw new InvalidOperationException("The router did not take the subscription.");
             }
@@ -94,7 +104,8 @@ public class RouterBenchmarks
         if (LockedTable_Publish() != Subscribers || SnapshotTable_Publish() != Subscribers
             || Router_Publish() != Subscribers || SnapshotTable_CheckAndPublish() != Subscribers
             || Router_CheckAndPublish() != Subscribers || Router_PublishFrom() != Subscribers
-            || Router_RetainThenPublishFrom() != Subscribers || Router_PublishFromWithProperties() != Subscribers)
+            || Router_RetainThenPublishFrom() != Subscribers || Router_PublishFromWithProperties() != Subscribers
+            || Router_PublishWithIdentifiers() != Subscribers)
         {
             throw new InvalidOperationException("A table did not send the message to every subscriber.");
         }
@@ -137,6 +148,17 @@ public class RouterBenchmarks
     [Benchmark]
     public int Router_Publish() =>
         _router.Publish(new MqttPublish(s_topic, _payload, MqttQoS.AtMostOnce, retain: false));
+
+    /// <summary>
+    /// The router when every subscription has a Subscription Identifier: as <see cref="Router_Publish"/>, and each
+    /// subscriber's identifier is taken from the word that holds its options and written into its copy.
+    /// </summary>
+    /// <returns>
+    /// The number of connections that took the message.
+    /// </returns>
+    [Benchmark]
+    public int Router_PublishWithIdentifiers() =>
+        _identified.Publish(new MqttPublish(s_topic, _payload, MqttQoS.AtMostOnce, retain: false));
 
     /// <summary>
     /// The sample's former handler with its check that the publisher has joined the group: one string for the

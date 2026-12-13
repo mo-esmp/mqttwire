@@ -94,6 +94,51 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
+    /// Proves that the server's total counts the bytes of a waiting delivery's Subscription Identifier with its
+    /// topic, payload and properties, and takes out what it put in: after a waiting delivery was written and one
+    /// was dropped because its lifetime ended, the total is 0 again.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task OutgoingBudget_Total_CountsASubscriptionIdentifierForAsLongAsItsDeliveryWaits()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.MaxTotalOutgoingBytes = 4 << 20);
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect("c1");
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.HoldWrites();
+
+        // Act: the identifier 16,384 takes 4 bytes with its property byte, and 7 takes 2.
+        server.TrySend(ServerHarness.Topic, new byte[1_000], MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+        server.TrySend(ServerHarness.Topic, new byte[2_000], MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+            properties: default, subscriptionIdentifier: 16_384).ShouldBe(MqttSendResult.Taken);
+        server.TrySend(ServerHarness.Topic, new byte[3_000], MqttQoS.AtMostOnce, retain: false,
+            TimeSpan.FromSeconds(1), ServerPackets.EveryProperty, subscriptionIdentifier: 7)
+            .ShouldBe(MqttSendResult.Taken);
+        long whileHeld = budget.Total;
+        long queued = server.QueuedBytesNow;
+        long counted = server.GetCounts().OutgoingBytes;
+        harness.Advance(TimeSpan.FromSeconds(2));
+        connection.CompleteHeldWrites();
+        await connection.WhenSendPathIdleAsync().Within("The connection's writes");
+
+        // Assert
+        whileHeld.ShouldBe(queued);
+        whileHeld.ShouldBe((2_000 + 4) + (3_000 + 27 + 2) + (2 * TopicBytes));
+        counted.ShouldBe(whileHeld + 1_000 + TopicBytes);
+        budget.Total.ShouldBe(0);
+        connection.TakeWritten().ShouldBe(
+        [
+            .. ServerPackets.Delivery(new byte[1_000]),
+            .. ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x80, 0x80, 0x01], new byte[2_000]),
+        ]);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
     /// Proves that a message written at once is not counted in the server's total, and so is taken and written with
     /// the total at its limit, evicting nobody.
     /// </summary>

@@ -127,6 +127,42 @@ public sealed class ClientAllocationTests
     }
 
     /// <summary>
+    /// Proves that receiving a PUBLISH with two subscription identifiers and walking them in <c>OnMessage</c>
+    /// allocates nothing in an optimized build: each is read from the packet's bytes as the walk reaches it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Receive_PublishReadingItsSubscriptionIdentifiers_AllocatesNothing()
+    {
+        // Arrange
+        long read = 0;
+        ClientHarness harness = await ConnectAsync((in message) =>
+        {
+            foreach (uint identifier in message.SubscriptionIdentifiers)
+            {
+                read += identifier;
+            }
+        });
+        MemoryLink link = harness.Link;
+
+        // Topic "a/b", the subscription identifiers 7 and 16,384, a user property k=v between them; payload "hi".
+        byte[] packet = Hex.Parse("30 15 00 03 61 2F 62 0D 0B 07 26 00 01 6B 00 01 76 0B 80 80 01 68 69");
+        DeliverEach(link, packet);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        DeliverEach(link, packet);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        read.ShouldBe(2 * Iterations * 16_391);
+        harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Proves that receiving a PUBLISH with every property a publisher sends and reading each of them in
     /// <c>OnMessage</c>, the user properties through their enumerator, allocates nothing in an optimized build: every
     /// property is read from the packet's bytes when it is asked for.
@@ -263,6 +299,43 @@ public sealed class ClientAllocationTests
         messages.ShouldBe(2 * Iterations);
         link.TakeWritten().ShouldBe(Repeat([.. ClientPackets.PubRec7, .. ClientPackets.PubComp7], Iterations));
         harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that the reconnecting client resumes a session with nothing to confirm, the usual reconnect, without
+    /// allocating in an optimized build: the outcome is at hand, and no task is made to carry it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ResumeSubscriptions_NothingToConfirm_AllocatesNothing()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: TimeSpan.FromMinutes(5));
+        MqttWireClient connection = new(ReconnectHarness.DefaultOptions());
+        bool completed = true;
+        for (int i = 0; i < Iterations; i++)
+        {
+            (bool warmedUp, _) = await harness.Client.ResumeSubscriptionsAsync(connection, CancellationToken.None);
+            completed &= warmedUp;
+        }
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            (bool resumed, _) = await harness.Client.ResumeSubscriptionsAsync(connection, CancellationToken.None);
+            completed &= resumed;
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        completed.ShouldBeTrue();
+        await connection.DisposeAsync();
+        await harness.Client.DisposeAsync();
     }
 
     /// <summary>

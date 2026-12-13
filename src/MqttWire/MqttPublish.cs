@@ -126,6 +126,17 @@ public readonly ref struct MqttPublish
     public MqttUserPropertyEnumerator UserProperties => new(_properties.UserProperties);
 
     /// <summary>
+    /// Gets the subscription identifiers of the message in the order they were sent (MQTT 5, 3.3.2.3.8): for a
+    /// client, the identifier of each of its subscriptions the server sent the message for, by which it finds the
+    /// subscription without matching the topic against its filters again. A server that sends one copy for
+    /// several matching subscriptions puts all their identifiers on it, so the same value can come more than once;
+    /// a server that sends a copy for each puts one on each. A PUBLISH without one yields nothing, and is not
+    /// walked. It is always empty for a server's host: a client must not send one (MQTT-3.3.4-6), and the server
+    /// closes the connection of one that does.
+    /// </summary>
+    public MqttSubscriptionIdentifierEnumerator SubscriptionIdentifiers => new(_properties.SubscriptionIdentifiers);
+
+    /// <summary>
     /// Gets the properties of the PUBLISH as the codec validated them, for a copy that outlives the message.
     /// </summary>
     internal PropertyBlock Properties => _properties;

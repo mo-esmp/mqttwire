@@ -222,7 +222,8 @@ internal sealed class ServerHarness
     /// </param>
     /// <param name="connect">
     /// The CONNECT to deliver, or <see langword="null"/> for <see cref="ServerPackets.ConnectFor"/> of
-    /// <paramref name="clientId"/>, which is answered with <see cref="ServerPackets.ConnAck"/>.
+    /// <paramref name="clientId"/>, which is answered with <see cref="ServerPackets.ConnAck"/>, or with
+    /// <see cref="ServerPackets.ConnAckSubscriptionIdentifiers"/> by a server that supports them.
     /// </param>
     /// <returns>
     /// The connection, Active.
@@ -234,7 +235,9 @@ internal sealed class ServerHarness
         byte[] written = connection.TakeWritten();
         if (connect is null)
         {
-            written.ShouldBe(ServerPackets.ConnAck);
+            written.ShouldBe(Server.Options.SubscriptionIdentifiers
+                ? ServerPackets.ConnAckSubscriptionIdentifiers
+                : ServerPackets.ConnAck);
         }
         else
         {

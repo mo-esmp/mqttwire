@@ -102,7 +102,7 @@ public sealed partial class MqttTopicRouter
             return false;
         }
 
-        return AddShared(connection, utf8Filter, topic, options.SubscriptionBits);
+        return AddShared(connection, utf8Filter, topic, options.SubscriptionWord);
     }
 
     /// <summary>
@@ -120,13 +120,14 @@ public sealed partial class MqttTopicRouter
     /// The topic after the share name, a part of <paramref name="utf8Filter"/>, already checked.
     /// </param>
     /// <param name="options">
-    /// What the membership keeps of its options: the QoS granted and Retain As Published.
+    /// What the membership keeps of its options: the QoS granted, Retain As Published and the member's own
+    /// Subscription Identifier (<see cref="MqttSubscribeOptions.SubscriptionWord"/>).
     /// </param>
     /// <returns>
     /// <see langword="false"/> when the connection is closing or has ended; nothing changes then.
     /// </returns>
     private bool AddShared(MqttWireConnection connection, ReadOnlySpan<byte> utf8Filter,
-        ReadOnlySpan<byte> utf8Topic, byte options)
+        ReadOnlySpan<byte> utf8Topic, uint options)
     {
         lock (_gate)
         {

@@ -30,6 +30,24 @@ public sealed class OptionsTests
         options.MaxOutgoingBytes.ShouldBe(1_048_576);
         options.MaxConnections.ShouldBeNull();
         options.MaxTotalOutgoingBytes.ShouldBeNull();
+        options.SubscriptionIdentifiers.ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Proves that the options are valid with subscription identifiers turned on: the option has no bound to break.
+    /// </summary>
+    [Fact]
+    public void Validate_SubscriptionIdentifiersOn_Succeeds()
+    {
+        // Arrange
+        MqttWireServerOptions options = new() { SubscriptionIdentifiers = true };
+
+        // Act
+        ValidateOptionsResult result = Validate(options);
+
+        // Assert
+        result.Succeeded.ShouldBeTrue();
+        options.SubscriptionIdentifiers.ShouldBeTrue();
     }
 
     /// <summary>

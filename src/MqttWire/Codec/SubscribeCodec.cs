@@ -46,9 +46,10 @@ internal static class SubscribeCodec
     private const int IdentifierSize = sizeof(ushort);
 
     /// <summary>
-    /// The size of the property length written by the encoder, which writes no properties.
+    /// The size of the property length written by the encoder: its properties are none or one Subscription
+    /// Identifier, five bytes at most, so the length is one byte.
     /// </summary>
-    private const int NoPropertiesSize = 1;
+    private const int PropertyLengthSize = 1;
 
     /// <summary>
     /// The size of the options byte.
@@ -138,20 +139,26 @@ internal static class SubscribeCodec
     /// <param name="topicFilter">
     /// The topic filter as UTF-8.
     /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier the packet carries, from 1 to 268,435,455, which takes two to five bytes; or 0,
+    /// the default, for none.
+    /// </param>
     /// <returns>
     /// The size in bytes.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// The filter is over 65,535 bytes, is not well-formed UTF-8 or contains U+0000.
+    /// The filter is over 65,535 bytes, is not well-formed UTF-8 or contains U+0000, or the subscription identifier
+    /// is above 268,435,455.
     /// </exception>
-    public static int GetSize(ReadOnlySpan<byte> topicFilter)
+    public static int GetSize(ReadOnlySpan<byte> topicFilter, uint subscriptionIdentifier = 0)
     {
-        int remainingLength = GetRemainingLength(topicFilter);
+        int remainingLength = GetRemainingLength(topicFilter, subscriptionIdentifier);
         return PacketHeader.GetLength(remainingLength) + remainingLength;
     }
 
     /// <summary>
-    /// Writes a SUBSCRIBE packet with one filter; its options are the maximum QoS only and it has no properties.
+    /// Writes a SUBSCRIBE packet with one filter; its options are the maximum QoS only, and its one property, when
+    /// it is given one, is the Subscription Identifier (MQTT 5, 3.8.2.1.2). Without one the property length is 0.
     /// The encoder refuses a filter its decoder refuses: one that is not well-formed UTF-8 or holds U+0000. Like the
     /// decoder, it does not check that the filter is a valid topic filter (see <see cref="Topics.IsValidFilter"/>),
     /// so an empty filter is written.
@@ -168,15 +175,19 @@ internal static class SubscribeCodec
     /// <param name="maximumQoS">
     /// The maximum QoS, 0 to 2.
     /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier to write, from 1 to 268,435,455; or 0, the default, to write none.
+    /// </param>
     /// <returns>
     /// The number of bytes written, equal to <see cref="GetSize"/>.
     /// </returns>
     /// <exception cref="ArgumentException">
     /// The packet identifier is 0, the QoS is above 2, the filter is over 65,535 bytes, is not well-formed UTF-8 or
-    /// contains U+0000, or the destination is too small. Everything is checked before the first byte is written, so
-    /// nothing is written.
+    /// contains U+0000, the subscription identifier is above 268,435,455, or the destination is too small.
+    /// Everything is checked before the first byte is written, so nothing is written.
     /// </exception>
-    public static int Write(Span<byte> destination, ushort packetIdentifier, ReadOnlySpan<byte> topicFilter, MqttQoS maximumQoS)
+    public static int Write(Span<byte> destination, ushort packetIdentifier, ReadOnlySpan<byte> topicFilter,
+        MqttQoS maximumQoS, uint subscriptionIdentifier = 0)
     {
         if (packetIdentifier == 0)
         {
@@ -188,7 +199,7 @@ internal static class SubscribeCodec
             CodecThrow.Invalid("The QoS is not 0, 1 or 2.", nameof(maximumQoS));
         }
 
-        int remainingLength = GetRemainingLength(topicFilter);
+        int remainingLength = GetRemainingLength(topicFilter, subscriptionIdentifier);
         if (destination.Length < PacketHeader.GetLength(remainingLength) + remainingLength)
         {
             CodecThrow.DestinationTooSmall(nameof(destination));
@@ -198,7 +209,18 @@ internal static class SubscribeCodec
         MqttWriter writer = new(destination[headerLength..]);
 
         writer.WriteUInt16(packetIdentifier);
-        writer.WriteVariableByteInteger(0);
+        if (subscriptionIdentifier == 0)
+        {
+            writer.WriteVariableByteInteger(0);
+        }
+        else
+        {
+            // GetRemainingLength found it in range, so the cast keeps the value.
+            int identifier = (int)subscriptionIdentifier;
+            writer.WriteByte((byte)PropertyWriter.VariableByteIntegerSize(identifier));
+            PropertyWriter.WriteVariableByteInteger(ref writer, PropertyId.SubscriptionIdentifier, identifier);
+        }
+
         writer.WriteUtf8String(topicFilter);
         writer.WriteByte((byte)maximumQoS);
         return headerLength + writer.Written;
@@ -211,12 +233,30 @@ internal static class SubscribeCodec
     /// <param name="topicFilter">
     /// The topic filter as UTF-8.
     /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier the packet carries; 0 for none.
+    /// </param>
     /// <returns>
     /// The remaining length.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// The filter is over 65,535 bytes, is not well-formed UTF-8 or contains U+0000.
+    /// The filter is over 65,535 bytes, is not well-formed UTF-8 or contains U+0000, or the subscription identifier
+    /// is above 268,435,455.
     /// </exception>
-    private static int GetRemainingLength(ReadOnlySpan<byte> topicFilter)
-        => IdentifierSize + NoPropertiesSize + FieldSize.CheckedUtf8String(topicFilter, nameof(topicFilter)) + OptionsSize;
+    private static int GetRemainingLength(ReadOnlySpan<byte> topicFilter, uint subscriptionIdentifier)
+    {
+        int length = IdentifierSize + PropertyLengthSize
+            + FieldSize.CheckedUtf8String(topicFilter, nameof(topicFilter)) + OptionsSize;
+        if (subscriptionIdentifier == 0)
+        {
+            return length;
+        }
+
+        if (subscriptionIdentifier > VariableByteInteger.MaxValue)
+        {
+            CodecThrow.Invalid("The subscription identifier is above 268,435,455.", nameof(subscriptionIdentifier));
+        }
+
+        return length + PropertyWriter.VariableByteIntegerSize((int)subscriptionIdentifier);
+    }
 }

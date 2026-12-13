@@ -43,8 +43,9 @@ internal readonly ref struct SubscribePacket
     public ushort PacketIdentifier { get; }
 
     /// <summary>
-    /// The validated SUBSCRIBE properties. A Subscription Identifier is allowed here; the server refuses it with
-    /// <see cref="MqttReasonCode.SubscriptionIdentifiersNotSupported"/>, so it is only reported.
+    /// The validated SUBSCRIBE properties. A Subscription Identifier is allowed here, once and never 0: a server
+    /// that announced none refuses it with <see cref="MqttReasonCode.SubscriptionIdentifiersNotSupported"/>, and
+    /// one that takes it reads it with <see cref="PropertyBlock.TryGetInteger"/>.
     /// </summary>
     public PropertyBlock Properties { get; }
 

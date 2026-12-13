@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using MqttWire.Client;
 using MqttWire.Codec;
 using MqttWire.Link;
@@ -98,9 +99,9 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
 
     /// <summary>
     /// The subscriptions to make again on each new connection, in the order they were first granted, with the QoS
-    /// last asked for; under <see cref="_gate"/>.
+    /// and the Subscription Identifier last asked for; under <see cref="_gate"/>.
     /// </summary>
-    private readonly OrderedDictionary<string, MqttQoS> _subscriptions = new(StringComparer.Ordinal);
+    private readonly OrderedDictionary<string, RememberedSubscription> _subscriptions = new(StringComparer.Ordinal);
 
     /// <summary>
     /// For each filter with a subscribe in flight, how many are in flight and how often the filter was unsubscribed
@@ -139,10 +140,28 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     private Dictionary<string, int>? _unanswered;
 
     /// <summary>
+    /// The remembered filters whose subscription in the server's session may not be the one remembered: a SUBSCRIBE
+    /// that would have replaced it, with another QoS or Subscription Identifier, had no answer when its connection
+    /// ended, so the server may hold either. A resumed session subscribes to each again as it is remembered, before
+    /// <c>OnConnected</c>; a new session and a session that is rebuilt subscribe to every remembered filter anyway.
+    /// <see langword="null"/> for none, and without a session. Under <see cref="_gate"/>.
+    /// </summary>
+    private List<string>? _unconfirmed;
+
+    /// <summary>
     /// How many connections with a session have ended, under <see cref="_gate"/>: a subscribe or an unsubscribe is
     /// counted for the connection it was made on, and its answer counts nothing down once that connection has ended.
     /// </summary>
     private int _sessionConnectionsEnded;
+
+    /// <summary>
+    /// How many connections with a session had ended when a connection last began to settle the server's session,
+    /// by resuming it or by subscribing again (<see cref="_sessionConnectionsEnded"/> at that moment); under
+    /// <see cref="_gate"/>. A grant counted for an earlier connection than that comes too late to be remembered: the
+    /// connection that settled the session has subscribed to its filter as it was remembered then, or has
+    /// unsubscribed it.
+    /// </summary>
+    private int _sessionSettledAfter;
 
     /// <summary>
     /// The connection the application's requests go to, from just before <c>OnConnected</c> until the cycle sees
@@ -301,6 +320,12 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     internal Action? EndingConnection { get; set; }
 
     /// <summary>
+    /// Gets or sets a callback that runs when the outcome of a subscribe has arrived, just before the client notes
+    /// it, for the tests of a grant that is noted only after its connection has ended; or <see langword="null"/>.
+    /// </summary>
+    internal Action? SubscribeAnswered { get; set; }
+
+    /// <summary>
     /// Starts the connection cycle: the first attempt is made at once, and failures are retried after the
     /// back-off.
     /// </summary>
@@ -352,10 +377,12 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// The highest QoS asked for, now and on every later connection.
     /// </param>
     /// <param name="cancellationToken">
-    /// Ends the wait for the SUBACK; see <see cref="MqttWireClient.SubscribeAsync"/>.
+    /// Ends the wait for the SUBACK; see
+    /// <see cref="MqttWireClient.SubscribeAsync(string, MqttQoS, CancellationToken)"/>.
     /// </param>
     /// <returns>
-    /// The outcome, as <see cref="MqttWireClient.SubscribeAsync"/> reports it. When there is no connection it
+    /// The outcome, as <see cref="MqttWireClient.SubscribeAsync(string, MqttQoS, CancellationToken)"/> reports it.
+    /// When there is no connection it
     /// fails at once with <see cref="MqttRequestStatus.NotConnected"/>, nothing is sent and nothing is remembered:
     /// there is no queue. Only a granted subscription (<see cref="MqttRequestResult.IsSuccess"/>) is remembered; a
     /// refused one leaves what was remembered as it was. A grant is not remembered when
@@ -364,7 +391,14 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// (<see cref="MqttWireReconnectOptions.SessionExpiryInterval"/>), a subscribe that ends with
     /// <see cref="MqttRequestStatus.ConnectionLost"/>, or whose wait is cancelled, may have reached the server, which
     /// then keeps the filter with the session: since it is not remembered, the next connection that resumes the
-    /// session unsubscribes it, unless another subscribe to it was granted meanwhile.
+    /// session unsubscribes it, unless another subscribe to it was granted meanwhile. When the filter was
+    /// remembered already, such a subscribe may have replaced its QoS or removed its Subscription Identifier in the
+    /// server's session: the next connection that resumes the session subscribes to it again as it is remembered.
+    /// A grant the client notes only after a later connection has resumed the session, or has subscribed again on
+    /// it, ends with <see cref="MqttRequestStatus.ConnectionLost"/> as well and is not remembered: that connection
+    /// has settled the filter already. A subscribe whose token was cancelled before the call sends nothing and
+    /// changes nothing.
+    /// A granted subscribe made with this method removes the Subscription Identifier remembered for the filter.
     /// </returns>
     /// <exception cref="ArgumentNullException">
     /// <paramref name="topicFilter"/> is <see langword="null"/>.
@@ -390,6 +424,91 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
         }
 
+        return SubscribeCoreAsync(topicFilter, new RememberedSubscription(qos), cancellationToken);
+    }
+
+    /// <summary>
+    /// Subscribes to one topic filter with a Subscription Identifier (MQTT 5, 3.8.2.1.2) on the current
+    /// connection, and remembers the filter with it when the server grants it, so that every later connection
+    /// subscribes to it again with the same identifier. <see cref="MqttPublish.SubscriptionIdentifiers"/> reads the
+    /// identifier from each message the server sends for the subscription.
+    /// </summary>
+    /// <param name="topicFilter">
+    /// The topic filter, which may hold wildcards.
+    /// </param>
+    /// <param name="qos">
+    /// The highest QoS asked for, now and on every later connection.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The identifier of the subscription, from 1 to 268,435,455, now and on every later connection.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Ends the wait for the SUBACK; see
+    /// <see cref="MqttWireClient.SubscribeAsync(string, MqttQoS, CancellationToken)"/>.
+    /// </param>
+    /// <returns>
+    /// The outcome, as <see cref="SubscribeAsync(string, MqttQoS, CancellationToken)"/> reports and remembers it. On
+    /// a connection whose server announced that it does not support subscription identifiers it fails at once with
+    /// <see cref="MqttRequestStatus.SubscriptionIdentifiersNotSupported"/>, and nothing is sent or remembered. A
+    /// later connection to such a server does not send the remembered subscription either: when it subscribes
+    /// again, the filter is reported with <c>OnSubscriptionRefused</c> and forgotten, as for any refusal; a session
+    /// the server resumed whole is not subscribed again, so nothing is refused there.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="topicFilter"/> is <see langword="null"/>.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topicFilter"/> is not a valid topic filter, or cannot be encoded. Thrown whether connected
+    /// or not; nothing is sent.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="qos"/> is above 2, or <paramref name="subscriptionIdentifier"/> is 0 or above 268,435,455.
+    /// Thrown whether connected or not; nothing is sent.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="cancellationToken"/> was cancelled before the call (when connected, the task returned
+    /// fails with it), or while the SUBACK was awaited; the subscription is then not remembered.
+    /// </exception>
+    public ValueTask<MqttRequestResult> SubscribeAsync(string topicFilter, MqttQoS qos, uint subscriptionIdentifier,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(topicFilter);
+        if (qos > MqttQoS.ExactlyOnce)
+        {
+            // Not ThrowIfGreaterThan: an enum is not IComparable<T>, and a cast would name "(byte)qos".
+            throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
+        }
+
+        ArgumentOutOfRangeException.ThrowIfZero(subscriptionIdentifier);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(subscriptionIdentifier, (uint)VariableByteInteger.MaxValue);
+        return SubscribeCoreAsync(topicFilter, new RememberedSubscription(qos, subscriptionIdentifier), cancellationToken);
+    }
+
+    /// <summary>
+    /// Subscribes on the current connection and remembers the filter when the server grants it; the two
+    /// <c>SubscribeAsync</c> come here once they have checked the QoS and the Subscription Identifier.
+    /// </summary>
+    /// <param name="topicFilter">
+    /// The topic filter; not <see langword="null"/>.
+    /// </param>
+    /// <param name="asked">
+    /// The QoS and the Subscription Identifier asked for, the latter 0 for none.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Ends the wait for the SUBACK.
+    /// </param>
+    /// <returns>
+    /// The outcome; <see cref="MqttRequestStatus.NotConnected"/> at once when there is no connection.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// The filter is not a valid topic filter, or cannot be encoded.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="cancellationToken"/> was cancelled before the call and there is no connection.
+    /// </exception>
+    private ValueTask<MqttRequestResult> SubscribeCoreAsync(string topicFilter, RememberedSubscription asked,
+        CancellationToken cancellationToken)
+    {
         if (_current is not MqttWireClient client)
         {
             // Checked here too, so that a caller's bug does not depend on the network.
@@ -398,21 +517,65 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             return NotConnected();
         }
 
+        if (cancellationToken.IsCancellationRequested)
+        {
+            // Cancelled before the call: nothing is sent, as the connection has it, so the subscribe is not counted
+            // among those the server may hold without an answer. Counted, it would have the resumed session
+            // subscribed again to a filter nothing has touched, or unsubscribed from it.
+            TopicChecks.ThrowIfInvalidTopicFilter(topicFilter, ArrayPool<byte>.Shared);
+            return ValueTask.FromCanceled<MqttRequestResult>(cancellationToken);
+        }
+
         int unsubscribes = BeginSubscribe(topicFilter, out int? counted);
         ValueTask<MqttRequestResult> request;
+        bool sent;
         try
         {
-            request = client.SubscribeAsync(topicFilter, qos, cancellationToken);
+            request = client.SendSubscribeAsync(topicFilter, asked.QoS, asked.SubscriptionIdentifier, out sent,
+                cancellationToken);
         }
         catch
         {
             // Thrown at the call: nothing was sent.
-            EndSubscribe(topicFilter, qos, unsubscribes, granted: false, counted);
+            _ = EndSubscribe(topicFilter, asked, unsubscribes, granted: false, counted, answered: true);
             throw;
         }
 
-        return RememberWhenGrantedAsync(request, topicFilter, qos, unsubscribes, counted);
+        if (!sent)
+        {
+            // Nothing went to the connection: the subscribe failed at once, or its token was cancelled between
+            // the check above and the connection's own. The connection says so, since a cancelled task does not
+            // tell it from a wait cancelled after the send, which leaves the SUBSCRIBE with the server and counted.
+            _ = EndSubscribe(topicFilter, asked, unsubscribes, granted: false, counted, answered: true);
+            return request;
+        }
+
+        return RememberWhenGrantedAsync(request, topicFilter, asked, unsubscribes, counted);
     }
+
+    /// <summary>
+    /// Subscribes on a connection as a subscription was asked for: with its Subscription Identifier when it has one.
+    /// </summary>
+    /// <param name="client">
+    /// The connection's client.
+    /// </param>
+    /// <param name="topicFilter">
+    /// The topic filter.
+    /// </param>
+    /// <param name="asked">
+    /// The QoS and the Subscription Identifier, the latter 0 for none.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Ends the wait for the SUBACK.
+    /// </param>
+    /// <returns>
+    /// The subscribe on that connection.
+    /// </returns>
+    private static ValueTask<MqttRequestResult> Subscribe(MqttWireClient client, string topicFilter,
+        RememberedSubscription asked, CancellationToken cancellationToken) =>
+        asked.SubscriptionIdentifier == 0
+            ? client.SubscribeAsync(topicFilter, asked.QoS, cancellationToken)
+            : client.SubscribeAsync(topicFilter, asked.QoS, asked.SubscriptionIdentifier, cancellationToken);
 
     /// <summary>
     /// Forgets a topic filter, so that no later connection subscribes to it again, and unsubscribes from it on the
@@ -435,8 +598,8 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// </exception>
     /// <exception cref="ArgumentException">
     /// <paramref name="topicFilter"/> is not a valid topic filter, or cannot be encoded, as
-    /// <see cref="SubscribeAsync"/> checks it. Thrown whether connected or not; nothing is sent and nothing is
-    /// forgotten.
+    /// <see cref="SubscribeAsync(string, MqttQoS, CancellationToken)"/> checks it. Thrown whether connected or not;
+    /// nothing is sent and nothing is forgotten.
     /// </exception>
     /// <exception cref="OperationCanceledException">
     /// <paramref name="cancellationToken"/> was cancelled before the call (nothing is forgotten), or while the
@@ -966,10 +1129,10 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         => new(new MqttRequestResult(MqttRequestStatus.NotConnected, MqttReasonCode.UnspecifiedError));
 
     /// <summary>
-    /// Waits for a subscribe and remembers the filter when the server granted it. With a session, a subscribe whose
-    /// connection ended before its SUBACK (<see cref="MqttRequestStatus.ConnectionLost"/>), or whose wait was
-    /// cancelled, stays counted among those not answered: the server may have made the subscription, so the session
-    /// may keep a filter that is not remembered, and the resumed connection unsubscribes it.
+    /// Waits for a subscribe that was sent and remembers the filter when the server granted it. With a session, a
+    /// subscribe whose connection ended before its SUBACK (<see cref="MqttRequestStatus.ConnectionLost"/>), or whose
+    /// wait was cancelled, stays counted among those not answered: the server may have made the subscription, so
+    /// the session may keep a filter that is not remembered, and the resumed connection unsubscribes it.
     /// </summary>
     /// <param name="request">
     /// The subscribe on the current connection.
@@ -977,8 +1140,8 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <param name="topicFilter">
     /// The topic filter.
     /// </param>
-    /// <param name="qos">
-    /// The QoS asked for.
+    /// <param name="asked">
+    /// The QoS and the Subscription Identifier asked for.
     /// </param>
     /// <param name="unsubscribes">
     /// The filter's unsubscribe count when the subscribe began, from <see cref="BeginSubscribe"/>.
@@ -989,32 +1152,39 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// </param>
     /// <returns>
     /// The subscribe's outcome; it throws what the subscribe throws, and then nothing is remembered. A grant is
-    /// not remembered when the filter was unsubscribed since the subscribe began.
+    /// not remembered when the filter was unsubscribed since the subscribe began. With a session, a grant that is
+    /// noted only after a later connection has settled the session is not remembered either, and the outcome is
+    /// then <see cref="MqttRequestStatus.ConnectionLost"/>: that connection has subscribed to the filter again as it
+    /// was remembered, or has unsubscribed it, as it does for a subscribe whose SUBACK never came.
     /// </returns>
     private async ValueTask<MqttRequestResult> RememberWhenGrantedAsync(
         ValueTask<MqttRequestResult> request,
         string topicFilter,
-        MqttQoS qos,
+        RememberedSubscription asked,
         int unsubscribes,
         int? counted)
     {
-        bool granted = false;
-
-        // Until the outcome says otherwise: a cancelled wait leaves the SUBSCRIBE with the server.
-        bool mayBeKept = true;
+        MqttRequestResult result;
         try
         {
-            MqttRequestResult result = await request.ConfigureAwait(false);
-            granted = result.IsSuccess;
-
-            // Any other outcome is the server's answer, or says that nothing was sent.
-            mayBeKept = result.Status == MqttRequestStatus.ConnectionLost;
-            return result;
+            result = await request.ConfigureAwait(false);
         }
-        finally
+        catch
         {
-            EndSubscribe(topicFilter, qos, unsubscribes, granted, mayBeKept ? null : counted);
+            // A cancelled wait leaves the SUBSCRIBE with the server, so it stays counted.
+            _ = EndSubscribe(topicFilter, asked, unsubscribes, granted: false, counted, answered: false);
+            throw;
         }
+
+        SubscribeAnswered?.Invoke();
+
+        // ConnectionLost leaves the SUBSCRIBE with the server too; any other outcome is the server's answer, or
+        // says that nothing was sent.
+        bool remembered = EndSubscribe(topicFilter, asked, unsubscribes, result.IsSuccess, counted,
+            answered: result.Status != MqttRequestStatus.ConnectionLost);
+        return remembered
+            ? result
+            : new MqttRequestResult(MqttRequestStatus.ConnectionLost, MqttReasonCode.UnspecifiedError);
     }
 
     /// <summary>
@@ -1051,13 +1221,18 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <summary>
     /// Ends a subscribe counted by <see cref="BeginSubscribe"/>: remembers the filter when the server granted it
     /// and it was not unsubscribed since, drops the filter's entry when no other subscribe to it is in flight, and
-    /// counts the SUBSCRIBE down among those not answered when it was answered or not sent.
+    /// counts the SUBSCRIBE down among those not answered when it was answered or not sent. A grant comes too late
+    /// when a later connection has settled the session since the SUBSCRIBE's own ended
+    /// (<see cref="_sessionSettledAfter"/>): the filter was still counted as not answered when that connection
+    /// ended, so the later one has subscribed to it again as it was remembered then, or has unsubscribed it, and
+    /// remembering the grant now would leave the client with a subscription the server's session no longer holds.
     /// </summary>
     /// <param name="topicFilter">
     /// The topic filter.
     /// </param>
-    /// <param name="qos">
-    /// The QoS asked for.
+    /// <param name="asked">
+    /// The QoS and the Subscription Identifier asked for, which replace what was remembered for the filter: a
+    /// subscribe without an identifier removes the one remembered, as it does in the server (MQTT 5, 3.8.4).
     /// </param>
     /// <param name="unsubscribes">
     /// The filter's unsubscribe count when the subscribe began.
@@ -1065,23 +1240,39 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <param name="granted">
     /// Whether the server granted the subscription.
     /// </param>
-    /// <param name="answered">
-    /// The connection the SUBSCRIBE was counted for as not answered, when the server answered it or it was not
-    /// sent; <see langword="null"/> to leave it counted, or without a session.
+    /// <param name="counted">
+    /// The connection the SUBSCRIBE was counted for as not answered, from <see cref="BeginSubscribe"/>; or
+    /// <see langword="null"/> without a session.
     /// </param>
-    private void EndSubscribe(string topicFilter, MqttQoS qos, int unsubscribes, bool granted, int? answered)
+    /// <param name="answered">
+    /// Whether the server answered the SUBSCRIBE or it was not sent, so that it is counted down;
+    /// <see langword="false"/> leaves it counted.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the server granted the subscription too late for it to be remembered;
+    /// otherwise <see langword="true"/>, also for a grant that is not remembered because the filter was
+    /// unsubscribed meanwhile.
+    /// </returns>
+    private bool EndSubscribe(string topicFilter, RememberedSubscription asked, int unsubscribes, bool granted,
+        int? counted, bool answered)
     {
         lock (_gate)
         {
-            if (answered is int connection)
+            bool tooLate = false;
+            if (counted is int connection)
             {
-                CountDownUnansweredLocked(topicFilter, connection);
+                if (answered)
+                {
+                    CountDownUnansweredLocked(topicFilter, connection);
+                }
+
+                tooLate = granted && _sessionSettledAfter > connection;
             }
 
             SubscribesInFlight inFlight = _subscribesInFlight[topicFilter];
-            if (granted && inFlight.Unsubscribes == unsubscribes)
+            if (granted && !tooLate && inFlight.Unsubscribes == unsubscribes)
             {
-                _subscriptions[topicFilter] = qos;
+                _subscriptions[topicFilter] = asked;
             }
 
             inFlight.Count--;
@@ -1089,6 +1280,8 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             {
                 _subscribesInFlight.Remove(topicFilter);
             }
+
+            return !tooLate;
         }
     }
 
@@ -1291,10 +1484,11 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
                     : (AttemptEnd.Failed, null);
             }
 
-            // With Session Present 1 the server kept the subscriptions: none is made again, unless the session was
-            // being rebuilt when its last connection ended.
+            // With Session Present 1 the server kept the subscriptions: none is made again but those a SUBSCRIBE
+            // without an answer may have replaced, unless the session was being rebuilt when its last connection
+            // ended.
             (bool resubscribed, List<string>? granted) = ack.SessionPresent && SessionHoldsSubscriptions()
-                ? (true, TakeSessionFilters())
+                ? await ResumeSubscriptionsAsync(client, stop).ConfigureAwait(false)
                 : await ResubscribeAsync(client, ack.SessionPresent, stop).ConfigureAwait(false);
             if (!resubscribed)
             {
@@ -1394,6 +1588,9 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             _current = null;
             if (_session is not null)
             {
+                // Every connection takes the list or drops it before it is published, so none is left to add to.
+                Debug.Assert(_unconfirmed is null, "A published connection left unconfirmed filters behind.");
+                _unconfirmed = UnconfirmedFilters(_subscriptions, _unanswered);
                 _sessionFilters = SessionSnapshot(_subscriptions, _unanswered);
                 _unanswered?.Clear();
                 _sessionConnectionsEnded++;
@@ -1414,12 +1611,45 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// Whether a resumed session holds every remembered filter, so that none is made again.
+    /// Notes, when a connection with a session ends, the remembered filters with a SUBSCRIBE or an UNSUBSCRIBE the
+    /// server did not answer (<see cref="_unconfirmed"/>): the server's session may hold another QoS or
+    /// Subscription Identifier for them than is remembered. The caller holds <see cref="_gate"/>, so each filter
+    /// costs one lookup: the table holds each filter once, and the list is a new one, so nothing is searched for a
+    /// filter it holds already.
     /// </summary>
+    /// <param name="subscriptions">
+    /// The remembered subscriptions.
+    /// </param>
+    /// <param name="unanswered">
+    /// The filters with a subscribe or an unsubscribe that had no answer, each with their number; or
+    /// <see langword="null"/>. It is left as it is.
+    /// </param>
     /// <returns>
-    /// <see langword="false"/> when the server started a new session after the last connection whose re-subscribe
-    /// completed, and the re-subscribe on it did not complete.
+    /// The filters, each once; or <see langword="null"/> for none, the usual connection, which allocates nothing.
     /// </returns>
+    internal static List<string>? UnconfirmedFilters(OrderedDictionary<string, RememberedSubscription> subscriptions,
+        Dictionary<string, int>? unanswered)
+    {
+        if (unanswered is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        List<string>? unconfirmed = null;
+        foreach (string filter in unanswered.Keys)
+        {
+            // Not remembered: the resumed connection unsubscribes it, since it is among what the session may keep.
+            if (!subscriptions.ContainsKey(filter))
+            {
+                continue;
+            }
+
+            (unconfirmed ??= []).Add(filter);
+        }
+
+        return unconfirmed;
+    }
+
     /// <summary>
     /// Notes the filters the server may keep with the session when a connection ends: every remembered filter, in
     /// the order of the subscriptions, then those with a subscribe or an unsubscribe the server did not answer
@@ -1435,7 +1665,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// <returns>
     /// The filters, each once.
     /// </returns>
-    internal static List<string> SessionSnapshot(OrderedDictionary<string, MqttQoS> subscriptions,
+    internal static List<string> SessionSnapshot(OrderedDictionary<string, RememberedSubscription> subscriptions,
         Dictionary<string, int>? unanswered)
     {
         List<string> filters = new(subscriptions.Count + (unanswered?.Count ?? 0));
@@ -1459,6 +1689,13 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         return filters;
     }
 
+    /// <summary>
+    /// Whether a resumed session holds every remembered filter, so that none is made again.
+    /// </summary>
+    /// <returns>
+    /// <see langword="false"/> when the server started a new session after the last connection whose re-subscribe
+    /// completed, and the re-subscribe on it did not complete.
+    /// </returns>
     private bool SessionHoldsSubscriptions()
     {
         lock (_gate)
@@ -1480,18 +1717,119 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         filters.AddRange(more.Except(filters, StringComparer.Ordinal).ToList());
 
     /// <summary>
-    /// Takes the filters the server kept with a resumed session, for <see cref="PublishConnection"/>, which
-    /// unsubscribes on the new connection those the application unsubscribed while it was away.
+    /// Resumes a session that holds every remembered filter: takes the filters the server kept with it, for
+    /// <see cref="PublishConnection"/>, which unsubscribes on the new connection those the application unsubscribed
+    /// while it was away, and subscribes again to those whose subscription there may not be the one remembered
+    /// (<see cref="_unconfirmed"/>). A session without any, the usual one, sends no SUBSCRIBE, waits for nothing
+    /// and allocates nothing: the outcome is returned as it is, with no task to carry it.
     /// </summary>
+    /// <param name="client">
+    /// The new connection's client.
+    /// </param>
+    /// <param name="stop">
+    /// Stops the wait for a SUBACK.
+    /// </param>
     /// <returns>
-    /// The filters, or <see langword="null"/> for none.
+    /// As <see cref="ResubscribeAsync"/>: whether the session is as remembered (<see langword="false"/> when the
+    /// connection ended first), and the filters the server kept, or <see langword="null"/> for none.
     /// </returns>
-    private List<string>? TakeSessionFilters()
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="stop"/> was cancelled.
+    /// </exception>
+    internal ValueTask<(bool Completed, List<string>? Granted)> ResumeSubscriptionsAsync(MqttWireClient client,
+        CancellationToken stop)
     {
+        List<string>? kept;
+        List<string>? unconfirmed;
         lock (_gate)
         {
-            return TakeSessionFiltersLocked();
+            kept = TakeSessionFiltersLocked();
+            unconfirmed = _unconfirmed;
+            _unconfirmed = null;
+
+            // From here on a grant of an earlier connection comes too late (EndSubscribe).
+            _sessionSettledAfter = _sessionConnectionsEnded;
         }
+
+        return unconfirmed is null
+            ? new ValueTask<(bool Completed, List<string>? Granted)>((true, kept))
+            : new ValueTask<(bool Completed, List<string>? Granted)>(
+                ConfirmSubscriptionsAsync(client, kept, unconfirmed, stop));
+    }
+
+    /// <summary>
+    /// Subscribes a connection that resumed a session to each filter whose subscription there may not be the one
+    /// remembered, with the QoS and the Subscription Identifier remembered, one after the other. A filter the server
+    /// refuses, or one with an identifier on a server that announced it supports none, is forgotten and reported
+    /// with <c>OnSubscriptionRefused</c>; <see cref="PublishConnection"/> then unsubscribes it, since the session
+    /// may still keep it. A filter the application unsubscribed while away is left to
+    /// <see cref="PublishConnection"/> as well.
+    /// </summary>
+    /// <param name="client">
+    /// The new connection's client.
+    /// </param>
+    /// <param name="kept">
+    /// The filters the server kept with the session, or <see langword="null"/>.
+    /// </param>
+    /// <param name="unconfirmed">
+    /// The filters to subscribe to again, taken from <see cref="_unconfirmed"/>.
+    /// </param>
+    /// <param name="stop">
+    /// Stops the wait for a SUBACK.
+    /// </param>
+    /// <returns>
+    /// Whether every filter was answered, and then the filters the server kept. When the connection ended first,
+    /// the filters not answered are put back for the next connection that resumes the session, with what the
+    /// server kept.
+    /// </returns>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="stop"/> was cancelled.
+    /// </exception>
+    private async Task<(bool Completed, List<string>? Granted)> ConfirmSubscriptionsAsync(MqttWireClient client,
+        List<string>? kept, List<string> unconfirmed, CancellationToken stop)
+    {
+        for (int i = 0; i < unconfirmed.Count; i++)
+        {
+            string filter = unconfirmed[i];
+            RememberedSubscription remembered;
+            lock (_gate)
+            {
+                // The application may have unsubscribed while away.
+                if (!_subscriptions.TryGetValue(filter, out remembered))
+                {
+                    continue;
+                }
+            }
+
+            MqttRequestResult result = await Subscribe(client, filter, remembered, stop).ConfigureAwait(false);
+            if (result.IsSuccess)
+            {
+                continue;
+            }
+
+            if (result.Status is MqttRequestStatus.NotConnected or MqttRequestStatus.ConnectionLost)
+            {
+                // Sent or not, the server may still hold either subscription: this filter and the ones after it
+                // are for the next connection. Nothing else notes any before a connection is published.
+                unconfirmed.RemoveRange(0, i);
+                lock (_gate)
+                {
+                    _unconfirmed = unconfirmed;
+                }
+
+                KeepSessionFilters(kept);
+                return (false, null);
+            }
+
+            lock (_gate)
+            {
+                _subscriptions.Remove(filter);
+            }
+
+            Invoke(_options.OnSubscriptionRefused, filter, result);
+        }
+
+        return (true, kept);
     }
 
     /// <summary>
@@ -1502,18 +1840,24 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// Whether the server resumed the session.
     /// </param>
     /// <param name="remembered">
-    /// The filters to subscribe to, with their QoS, in the order they were first granted; empty for none.
+    /// The filters to subscribe to, with their QoS and Subscription Identifier, in the order they were first
+    /// granted; empty for none.
     /// </param>
     /// <returns>
     /// The filters a resumed session may keep, which the re-subscribe adds to what it is granted, so that those the
     /// application forgot are unsubscribed once it completes; <see langword="null"/> for none.
     /// </returns>
-    private List<string>? BeginResubscribe(bool sessionPresent, out KeyValuePair<string, MqttQoS>[] remembered)
+    private List<string>? BeginResubscribe(bool sessionPresent,
+        out KeyValuePair<string, RememberedSubscription>[] remembered)
     {
         lock (_gate)
         {
             if (_session is not null)
             {
+                // Every remembered filter is subscribed again as it is remembered, the unconfirmed ones with them;
+                // from here on a grant of an earlier connection comes too late (EndSubscribe).
+                _unconfirmed = null;
+                _sessionSettledAfter = _sessionConnectionsEnded;
                 _sessionHoldsSubscriptions = false;
                 if (!sessionPresent)
                 {
@@ -1596,11 +1940,12 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     private async Task<(bool Completed, List<string>? Granted)> ResubscribeAsync(MqttWireClient client,
         bool sessionPresent, CancellationToken stop)
     {
-        List<string>? granted = BeginResubscribe(sessionPresent, out KeyValuePair<string, MqttQoS>[] remembered);
+        List<string>? granted = BeginResubscribe(sessionPresent,
+            out KeyValuePair<string, RememberedSubscription>[] remembered);
 
         // What a resumed session may keep is among the granted already; the remembered filters are each their own.
         HashSet<string>? kept = granted is null ? null : new HashSet<string>(granted, StringComparer.Ordinal);
-        foreach ((string filter, MqttQoS qos) in remembered)
+        foreach ((string filter, RememberedSubscription asked) in remembered)
         {
             lock (_gate)
             {
@@ -1611,7 +1956,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
                 }
             }
 
-            MqttRequestResult result = await client.SubscribeAsync(filter, qos, stop).ConfigureAwait(false);
+            MqttRequestResult result = await Subscribe(client, filter, asked, stop).ConfigureAwait(false);
             if (result.IsSuccess)
             {
                 if (kept?.Contains(filter) != true)

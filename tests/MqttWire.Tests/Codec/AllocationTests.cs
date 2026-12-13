@@ -576,6 +576,9 @@ public sealed class AllocationTests
                 + PublishCodec.WriteHeader(destination, publish, s_payload.Length)
                 + PublishCodec.GetSize(publish, s_payload.Length)
                 + PublishCodec.Write(destination, publish, s_payload);
+            total += PublishCodec.GetSizeWithSubscriptionIdentifier(publish, 268_435_455, default, s_payload.Length)
+                + PublishCodec.WriteHeaderWithSubscriptionIdentifier(destination, publish, 268_435_455, default, s_payload.Length)
+                + PublishCodec.WriteWithSubscriptionIdentifier(destination, publish, 268_435_455, default, s_payload);
         }
 
         total += WriteAck(destination, PacketType.PubAck, MqttReasonCode.QuotaExceeded);
@@ -584,6 +587,8 @@ public sealed class AllocationTests
         total += WriteAck(destination, PacketType.PubComp, MqttReasonCode.Success);
 
         total += SubscribeCodec.GetSize(s_filter) + SubscribeCodec.Write(destination, 1, s_filter, MqttQoS.AtLeastOnce);
+        total += SubscribeCodec.GetSize(s_filter, 268_435_455)
+            + SubscribeCodec.Write(destination, 1, s_filter, MqttQoS.AtLeastOnce, 268_435_455);
         total += SubAckCodec.GetSize(s_reasonCodes.Length, s_reasonString) + SubAckCodec.Write(destination, 1, s_reasonCodes, s_reasonString);
         total += UnsubscribeCodec.GetSize(s_filter) + UnsubscribeCodec.Write(destination, 2, s_filter);
         total += UnsubAckCodec.GetSize(s_reasonCodes.Length, s_reasonString) + UnsubAckCodec.Write(destination, 2, s_reasonCodes, s_reasonString);
@@ -657,6 +662,23 @@ public sealed class AllocationTests
         total += decoded.Properties.ForwardedLength + decoded.Properties.CopyForwardedTo(scratch)
             + (decoded.Properties.ForwardedEquals(scratch[..length]) ? 1 : 0)
             + (long)rebuilt.PayloadFormat + rebuilt.GetBytes(PropertyId.ResponseTopic).Length + ReadProperties(rebuilt);
+
+        // The same packet for one subscription: the identifier between the lifetime and the properties, read back.
+        PublishFields identified = new()
+        {
+            Topic = s_topic,
+            QoS = MqttQoS.AtLeastOnce,
+            PacketIdentifier = 7,
+            MessageExpiryInterval = 60,
+        };
+        int identifiedSize = PublishCodec.WriteWithSubscriptionIdentifier(destination, identified, 16_384,
+            scratch[..length], s_payload);
+        PublishCodec.TryDecode(destination.AsSpan(0, identifiedSize), PacketSource.Server, out PublishPacket withIdentifier);
+        foreach (uint identifier in withIdentifier.Properties.SubscriptionIdentifiers)
+        {
+            total += identifiedSize + identifier;
+        }
+
         return total;
     }
 }

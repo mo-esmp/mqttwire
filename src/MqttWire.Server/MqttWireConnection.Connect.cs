@@ -132,7 +132,7 @@ public sealed partial class MqttWireConnection
             SessionExpiryInterval = GetConnAckSessionExpiry(),
             ReceiveMaximum = ServerLimits.ReceiveMaximum,
             MaximumQoS = _server.Options.MaxQoS == MqttQoS.AtLeastOnce ? 1 : null,
-            SubscriptionIdentifiersAvailable = false,
+            SubscriptionIdentifiersAvailable = _server.Options.SubscriptionIdentifiers,
             ServerKeepAlive = announceKeepAlive ? _keepAliveSeconds : null,
             UserProperties = result.UserProperties,
         });

@@ -15,7 +15,9 @@ Amended by [the client writes its answers when it runs out of input](2026-11-24-
 [sessions across a reconnect](2026-12-09-sessions-design.md) (3, 6.2, 6.3, 6.4, 6.6, 6.9, 6.12,
 6.13, 6.14) and
 [shared subscriptions](2026-12-12-shared-subscriptions-design.md) (3, 6.6, 6.7, 6.10, 6.11,
-6.13).
+6.13) and
+[subscription identifiers](2026-12-12-subscription-identifiers-design.md) (3, 6.2, 6.3, 6.4, 6.6,
+6.7, 6.8, 6.9, 6.13, 6.14).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.
@@ -79,8 +81,14 @@ Non-goals:
   gives a message. The optional `MqttTopicRouter` keeps
   them for a host that wants it ([their design](2026-12-01-retained-messages-design.md)), with
   their properties ([the properties' design](2026-12-03-publish-properties-design.md)).
-- Will messages, topic aliases, subscription identifiers, enhanced authentication (AUTH),
-  WebSocket compression.
+- Will messages, topic aliases, enhanced authentication (AUTH), WebSocket compression.
+- **More than one Subscription Identifier on one delivery.** Subscription identifiers themselves
+  are built since, behind an option of the server that is off by default
+  ([their design](2026-12-12-subscription-identifiers-design.md)): the server passes the identifier of a SUBSCRIBE to the host, a delivery
+  carries the one identifier the host gives it, and the router keeps and sends each
+  subscription's. A host whose client holds several subscriptions that match one message sends
+  one copy for each, which MQTT allows (MQTT-3.3.4-5). The client reads every identifier of a
+  PUBLISH, since another server may send several.
 - A raw TCP endpoint, MQTT 3.x.
 - Own WebSocket framing. .NET's WebSocket is used; the design keeps the other way open (6.5).
 - .NET Standard 2.1 and Unity. Postponed by the owner until Unity 7.
@@ -246,11 +254,11 @@ public sealed class MqttWireServer
 | `MqttConnectResult` | Accept, with the host's state object for the connection and optional user properties for CONNACK; or refuse, with a reason code and a reason string. `Accept` throws `ArgumentException` for user properties that cannot be encoded or that are over 1 KiB encoded; a host that changes the array afterwards so that it cannot be encoded is treated as a handler that threw (CONNACK `0x83`, and `OnClosed` says "handler threw"). Every `Refuse` throws `ArgumentOutOfRangeException` for a reason code below `0x80`, and `ArgumentException` for a reason string that no packet can carry (U+0000, an unpaired surrogate); `Close` throws the same `ArgumentException`. |
 | `MqttAdmitResult` | Accept or refuse (reason code and string). When `replaces` is not null and the host accepts, the new connection takes over and the old one is closed with "session taken over" (6.6). |
 | `MqttSubscribeResult` | Grant at a QoS, or refuse with a reason code and string. The SUBACK carries the lowest of the host's grant, the QoS the client asked for that filter and `MaxQoS`: a client is never granted more than it asked for (MQTT 5, 3.9.3), whatever the host answers. MqttWire keeps no record of subscriptions: what a subscription means, and remembering it, is the host's. |
-| `MqttSubscribeOptions` | What the client asked for one filter: the QoS, and the options No Local, Retain As Published and Retain Handling (MQTT 5, 3.8.3.1). The server does nothing with the three options itself: what they mean is the host's, as the QoS is. `WithQoS` gives the same options at another QoS ([the retained messages' design](2026-12-01-retained-messages-design.md), 5.1). |
+| `MqttSubscribeOptions` | What the client asked for one filter: the QoS, and the options No Local, Retain As Published and Retain Handling (MQTT 5, 3.8.3.1). The server does nothing with the three options itself: what they mean is the host's, as the QoS is. `WithQoS` gives the same options at another QoS ([the retained messages' design](2026-12-01-retained-messages-design.md), 5.1). `SubscriptionIdentifier` is the Subscription Identifier of the SUBSCRIBE the filter came in, the same for every filter of one packet, and 0 when it had none; it is not 0 only when the server's `SubscriptionIdentifiers` is on. A host that grants the filter sends the identifier with every message it delivers because of that subscription, and a later SUBSCRIBE to the same filter replaces or clears it ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.2). |
 | `MqttPublish` | Topic, payload, QoS, the retain flag, the Message Expiry Interval, which is `null` when the PUBLISH carries none, and the other properties: `PayloadFormat`, `ContentType` and `ResponseTopic` as UTF-8 bytes (with `GetContentType()` and `GetResponseTopic()` for strings), `CorrelationData`, and `UserProperties`, enumerated in order without allocating. A property the PUBLISH does not carry reads as the default or empty. A view; valid during the call only ([the properties' design](2026-12-03-publish-properties-design.md), 5.1). |
 | `MqttMessageProperties` | The properties of a message that a host keeps and sends: a `readonly struct` over one array of their wire bytes, with the readers `MqttPublish` has. `CopyFrom(in MqttPublish)` copies a publish's properties, leaving out the Message Expiry Interval, the Subscription Identifier and the Topic Alias, which are never sent on; `Create(in MqttPublishProperties)` builds them from values. The default value holds none ([the properties' design](2026-12-03-publish-properties-design.md), 5.2). |
 | `MqttPublishResult` | Accept, or refuse with a reason code and string. MqttWire sends the answer in the form the QoS calls for. |
-| `TrySend` | Hands a message for this connection to MqttWire and **returns at once**; it never waits for the network (6.6). Safe to call from any thread. The payload and the topic are not copied: the caller must not change them afterwards, and one payload may be handed to any number of connections. The result says: taken, connection not open, too large, or the connection was just evicted. "Taken" means accepted, not delivered. A QoS above `MaxQoS` is lowered to it; `default(MqttTopic)` and a QoS that is not 0, 1 or 2 throw `ArgumentException`; an empty payload is a valid message. The overload with `retain` writes the PUBLISH with the retain flag as given, and is the same call otherwise; without it the flag is 0. What the flag must be is the host's to know: 1 on a message sent because of a new subscription, and on a forwarded message the publish's flag for a subscriber that asked for Retain As Published (MQTT 5, 3.3.1.3). The overload with `expiresIn` writes what is left of the message's lifetime as its Message Expiry Interval, and the one with `properties` writes them behind it, unaltered; the properties count against `MaxOutgoingBytes` with the topic and the payload, and in the packet's size for `TooLarge` ([the properties' design](2026-12-03-publish-properties-design.md), 5.3). |
+| `TrySend` | Hands a message for this connection to MqttWire and **returns at once**; it never waits for the network (6.6). Safe to call from any thread. The payload and the topic are not copied: the caller must not change them afterwards, and one payload may be handed to any number of connections. The result says: taken, connection not open, too large, or the connection was just evicted. "Taken" means accepted, not delivered. A QoS above `MaxQoS` is lowered to it; `default(MqttTopic)` and a QoS that is not 0, 1 or 2 throw `ArgumentException`; an empty payload is a valid message. The overload with `retain` writes the PUBLISH with the retain flag as given, and is the same call otherwise; without it the flag is 0. What the flag must be is the host's to know: 1 on a message sent because of a new subscription, and on a forwarded message the publish's flag for a subscriber that asked for Retain As Published (MQTT 5, 3.3.1.3). The overload with `expiresIn` writes what is left of the message's lifetime as its Message Expiry Interval, and the one with `properties` writes them behind it, unaltered; the properties count against `MaxOutgoingBytes` with the topic and the payload, and in the packet's size for `TooLarge` ([the properties' design](2026-12-03-publish-properties-design.md), 5.3). The overload with `subscriptionIdentifier` writes that Subscription Identifier, behind the lifetime and before the properties; 0 writes none, and a value above 268,435,455 throws `ArgumentOutOfRangeException`. Its 2 to 5 bytes count as the properties do. The server writes what it is given, whatever `SubscriptionIdentifiers` says and without asking whether the client subscribed with one: which identifier a delivery carries is the host's to know ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.3). |
 | `MqttTopic` | A topic name encoded once. A host that sends to the same topic often keeps the value; one that does not builds it per call. It accepts at most 65,526 bytes of UTF-8, 9 fewer than MQTT allows, so that the header of every PUBLISH fits one 64 KB buffer (6.6). `Utf8` and `ToString` read it back. |
 | `Close` | Ends the connection as 6.6 describes. Safe from any thread, any number of times. |
 | `State` | The host's own object for this connection. MqttWire never looks at it. |
@@ -301,6 +309,7 @@ value throws `OptionsValidationException`, and the host does not start):
 | `MaxOutgoingBytes` | 1 MiB | Hard bound on what one connection holds on the way out: for each message taken and not yet written, the bytes of its topic and of its payload; and the control packets that wait (6.6). At least 64 KiB. |
 | `MaxConnections` | none | The most connections admitted at once; past it a CONNECT the host has accepted is refused with CONNACK `0x97` before `OnAdmit`, unless it takes over a client id. At least 1 ([the limits across connections](2026-12-07-limits-across-connections-design.md), 4). |
 | `MaxTotalOutgoingBytes` | none | The most bytes waiting to be sent for all open connections together: what `MaxOutgoingBytes` counts for each, less the delivery being written; past it the connections that have the most waiting are evicted with `0x97`, largest first. At least `MaxOutgoingBytes` (the same design, 5). |
+| `SubscriptionIdentifiers` | off | Whether the server announces Subscription Identifiers Available 1 and passes the identifier of a SUBSCRIBE to the host, in `MqttSubscribeOptions`. Off, it announces 0 and refuses a SUBSCRIBE that carries one with DISCONNECT `0xA1`. A host turns it on when it sends each subscription's identifier with the subscription's deliveries, which `MqttTopicRouter` does for a host that routes with it ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.1). |
 
 The deadlines, the receive maximum (256) and the other bounds of 6.6 are internal constants.
 
@@ -356,10 +365,19 @@ MqttRequestResult asked = await client.PublishAsync("some/request", payload, Mqt
   request's kind, so a successful publish or unsubscribe (reason code `0x00`) reads as QoS 0. The
   statuses are:
   `Completed` (the exchange ended; the reason code is the server's); `NotConnected`,
-  `ReceiveMaximumReached`, `PacketTooLarge`, `QoSNotSupported`, `NoFreePacketIdentifier` and
+  `ReceiveMaximumReached`, `PacketTooLarge`, `QoSNotSupported`,
+  `SubscriptionIdentifiersNotSupported`, `NoFreePacketIdentifier` and
   `SendQueueFull` (the request failed at once and was not sent); and `ConnectionLost` (the connection ended
   first, so the server may or may not have received the request). A bare QoS could not say
   "refused" or "connection lost".
+- **`SubscribeAsync` takes a Subscription Identifier** in an overload, from 1 to 268,435,455;
+  anything else throws `ArgumentOutOfRangeException`, connected or not. The server then sends it
+  with every message that subscription delivers, and `OnMessage` reads a message's identifiers
+  from `MqttPublish.SubscriptionIdentifiers`, in the order they arrived and without allocating:
+  none, one, or several from a server that sends one copy for several subscriptions. On a server
+  that announced Subscription Identifiers Available 0 the subscribe fails at once with
+  `SubscriptionIdentifiersNotSupported`, and nothing is sent
+  ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.6 and 5.7).
 - `PublishAsync` hands the message over in the order of the calls. It encodes the whole packet
   before it returns, so the caller may reuse its payload at once. The task it returns
   completes when the exchange ends (at once for QoS 0), with the server's reason code; a caller
@@ -456,7 +474,10 @@ ValueTask<MqttRequestResult> done = client.PublishAsync("groups/42", payload, Mq
   `OnSubscriptionRefused` gets the filter and its `MqttRequestResult`.
 - **It remembers subscriptions and makes them again.** What the application subscribed to
   through the wrapper is subscribed again on every new connection, before `OnConnected` is
-  called. A subscription the server refuses this time is dropped from what is remembered and
+  called, with the QoS and the Subscription Identifier of the last subscribe to each filter. A
+  subscribe to a remembered filter whose answer did not come is made again also when the
+  server's session is resumed, since the server may hold either version of it
+  ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.8). A subscription the server refuses this time is dropped from what is remembered and
   reported through `OnSubscriptionRefused`. A connection lost while it subscribes again counts
   as a failed attempt: `OnConnected` is not called. `UnsubscribeAsync` forgets the filter even
   while disconnected. A filter unsubscribed while the new connection subscribes to it again is
@@ -510,6 +531,11 @@ Internal to `MqttWire`. Reads and writes MQTT 5 packets; pure functions over spa
 - **Decoding is incremental at packet level.** "Is there a complete packet at the start of this
   buffer, and how long is it?" is a separate, cheap question from "decode it".
 - **Every property is validated, then honoured, ignored or refused as 6.7 says.**
+- **A Subscription Identifier is read where it lies and written by entry points of its own.**
+  `PropertyBlock.SubscriptionIdentifiers` enumerates those of a PUBLISH without a copy;
+  `SubscribeCodec` takes one for a SUBSCRIBE; and `PublishCodec` has a size, a whole-packet write
+  and a header-only write that take one beside the fields, so that `PublishFields` and the
+  client's publish path know nothing of it ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.9).
 - **Malformed input is an error result, not an exception** (6.7 lists the cases).
 - **Encoding checks what it is given on every call, with one exception.** A field that cannot be
   encoded is the caller's bug and throws. All of these checks cost the same whatever the input,
@@ -953,7 +979,7 @@ asked of the pool, not the length of the array; `LargestArray` is that length, a
 | Before CONNECT is complete | one read buffer: 4,096 bytes for the first read, then the CONNECT's own length, at most 16,384; for at most 10 s; when packets came behind the CONNECT in it, the same buffer through Authenticating, for at most 10 s more | an array of 4,096 bytes, then one of the next power of two of the CONNECT's length, 8,192 or 16,384. The buffer grows once, and while it does both arrays are held: at most 4,096 + 16,384 = 20,480 bytes |
 | The request given to `OnConnectAsync` | what a CONNECT of at most 16,384 bytes decodes to: the client id, the user name, the password and the user properties; for the authentication deadline (10 s), longer only while a host that ignores its token keeps the request | strings and objects of their own on the heap, not pooled: about 150 KB when the CONNECT is nothing but short user properties |
 | Read buffer while a packet is arriving | 4,096 bytes for the first read, then the packet's own length: for a PUBLISH at most `MaxPublishPayloadBytes` + 5 KiB and its fixed header (70,660 bytes), for any other packet at most 16,384; for at most 10 s without a complete packet. A PUBLISH that is skipped passes through the buffer as it is, which does not grow for it | the next power of two: an array of 131,072 bytes for the largest PUBLISH, and in general up to twice the size asked for (a payload limit of 16 MiB reads into an array of 32 MiB). While the buffer grows, its old array is held too: 4,096 + 131,072 bytes, and at the very most 65,536 + 131,072 = 196,608, when a packet of more than 32,768 bytes was read just before the largest in the same read |
-| On the way out | `MaxOutgoingBytes` (1 MiB): the topic, the properties and the payload of every delivery taken and not yet written, and the waiting control packets; plus one encoding buffer, asked for at the size of what it carries: a whole PUBLISH of at most 16,384 bytes, or the header of a larger one, at most 65,536 bytes without properties. With properties the header is asked for at its own size, which is the delivery's charge (topic and properties, at most `MaxOutgoingBytes`) plus at most 18 bytes of framing (the fixed header 5, the topic's length 2, the packet identifier 2, the property length 4, the Message Expiry Interval 5): with `MaxOutgoingBytes` at 65,536, a header of up to 65,554 bytes ([the properties' design](2026-12-03-publish-properties-design.md), 5.3 and 11) | the topics and payloads are the host's memory, referenced and never copied into a pool: held as the host allocated them, once however many deliveries share them, though counted for each. The encoding buffer: the next power of two, 65,536 bytes for any header without properties, which is one; for a header with properties up to twice what was asked for (131,072 bytes for that header of 65,554), held until its write ends. Not counted: the slots of the queue of waiting deliveries, 40 bytes each, in a ring that doubles to the next power of two of what waits: 1,024 slots, 40 KiB, for 1,000 messages |
+| On the way out | `MaxOutgoingBytes` (1 MiB): the topic, the properties, the Subscription Identifier and the payload of every delivery taken and not yet written, and the waiting control packets; plus one encoding buffer, asked for at the size of what it carries: a whole PUBLISH of at most 16,384 bytes, or the header of a larger one, at most 65,536 bytes without properties. With properties the header is asked for at its own size, which is the delivery's charge (topic and properties, at most `MaxOutgoingBytes`) plus at most 18 bytes of framing (the fixed header 5, the topic's length 2, the packet identifier 2, the property length 4, the Message Expiry Interval 5): with `MaxOutgoingBytes` at 65,536, a header of up to 65,554 bytes ([the properties' design](2026-12-03-publish-properties-design.md), 5.3 and 11) | the topics and payloads are the host's memory, referenced and never copied into a pool: held as the host allocated them, once however many deliveries share them, though counted for each. The encoding buffer: the next power of two, 65,536 bytes for any header without properties, which is one; for a header with properties up to twice what was asked for (131,072 bytes for that header of 65,554), held until its write ends. Not counted: the slots of the queue of waiting deliveries, 40 bytes each, in a ring that doubles to the next power of two of what waits: 1,024 slots, 40 KiB, for 1,000 messages |
 | QoS exchange records | 256 for what the client sends, 256 for what the server sends | 16 bytes each, in two arrays that double up to 256 records: at most 2 times 4,096 bytes, in an object pooled per server |
 | Waiting control packets | 1,024 packets and 65,536 bytes, counted in `MaxOutgoingBytes` | one control buffer: an array of the next power of two of what first waits, doubled as more waits, at most 65,536 bytes; while it grows, the old array too, at most 32,768 + 65,536. The buffer an answer is encoded into before it is added (at most 5,465 bytes, an UNSUBACK for as many filters as an UNSUBSCRIBE of 16,384 bytes holds, in an array of 8,192) and the one for the reason codes of a SUBSCRIBE of more than 256 filters (an array of 4,096 at most) are held for that step only |
 | How long a stalled connection holds any of it | the write deadline (15 s) | |
@@ -1111,10 +1137,12 @@ of the right type.
 
 - **Malformed packet (`0x81`):** the bytes do not form a valid packet. A length that runs past
   the packet, a bad variable-length integer, invalid UTF-8, wrong reserved flags, an unknown
-  property, a property in a packet it does not belong to, a once-only property twice.
+  property, a property in a packet it does not belong to, a once-only property twice (but a
+  second Subscription Identifier in a SUBSCRIBE is the protocol error MQTT 3.8.2.1.2 names).
 - **Protocol error (`0x82`):** the packet is well formed, but not allowed now or with that
   value. A second CONNECT, an acknowledgement of the wrong kind, receive maximum 0, maximum
-  packet size 0, a subscription identifier in a client's PUBLISH, an AUTH packet.
+  packet size 0, a subscription identifier in a client's PUBLISH, a Subscription Identifier of 0
+  or a second one in a SUBSCRIBE, an AUTH packet.
 
 Where MQTT names a more specific reason code, that one is used.
 
@@ -1139,12 +1167,13 @@ Where MQTT names a more specific reason code, that one is used.
 | Message Expiry Interval (PUBLISH) | Passed to the host and to the client's message handler (`MqttPublish.MessageExpiryInterval`); the server does nothing with it itself. A host sends it with `TrySend`'s `expiresIn`, and an `MqttTopicRouter` sends what is left of it on, live and retained, and keeps a retained message no longer than it says ([the retained messages' design](2026-12-01-retained-messages-design.md); [the properties' design](2026-12-03-publish-properties-design.md), 5.4). The client writes it from `expiresIn`. |
 | Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Property (PUBLISH) | Passed to the host and to the client's message handler (`MqttPublish`); the server checks them and does nothing with them itself. A host keeps and sends them with `MqttMessageProperties`, an `MqttTopicRouter` sends them on unaltered, live and retained, and the client writes them from `MqttPublishProperties` ([the properties' design](2026-12-03-publish-properties-design.md)). |
 | Topic Alias | Refused: DISCONNECT `0x94`. The server announces no alias maximum. |
-| Subscription Identifier in a PUBLISH | Protocol error (`0x82`). |
-| Subscription Identifier in a SUBSCRIBE | Refused: DISCONNECT `0xA1`. |
+| Subscription Identifier in a PUBLISH | From a client, a protocol error (`0x82`). To a client, the server writes the one identifier the host or the router gave the delivery, behind the Message Expiry Interval, and a delivery that is sent again keeps the one it was first sent with. The client reads every identifier of a PUBLISH it receives (`MqttPublish.SubscriptionIdentifiers`). |
+| Subscription Identifier in a SUBSCRIBE | With `SubscriptionIdentifiers` off, the default, refused: DISCONNECT `0xA1`. On, passed to the host in the `MqttSubscribeOptions` of every filter of the packet. An identifier of 0 and a second identifier are a protocol error (`0x82`) in both ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.2). The client writes one when the caller gives it. |
 | User Property, Reason String, Session Expiry Interval (others) | Ignored. |
 
 **CONNACK from the server.** A success CONNACK always carries: session present 0, Receive
-Maximum 256, Subscription Identifiers Available 0, and the host's user properties. When needed:
+Maximum 256, Subscription Identifiers Available 0, or 1 when `SubscriptionIdentifiers` is on,
+and the host's user properties. When needed:
 Maximum QoS 1 (only when `MaxQoS` is 1), Session Expiry Interval 0, Server Keep Alive. A
 refusing CONNACK carries its reason code and, when there is one, its Reason String, and nothing
 else. In MQTT 5 a
@@ -1164,6 +1193,7 @@ refuses them with `0x9E` ([the shared subscriptions' design](2026-12-12-shared-s
 | Reason String, User Property | Given to the caller in the connect result. |
 | Server Keep Alive, Receive Maximum, Maximum Packet Size | Honoured. Maximum Packet Size limits every packet sent after the CONNACK, acknowledgements, PINGREQ and DISCONNECT included: an acknowledgement or PINGREQ over it ends the connection without it, and a DISCONNECT over it is left out of the close. |
 | Maximum QoS | Honoured: a publish above it fails at once. |
+| Subscription Identifiers Available | Honoured: when it is 0, a subscribe with a Subscription Identifier fails at once. Absent means available (MQTT 5, 3.2.2.3.12). |
 | Everything else | Ignored. |
 
 ### 6.8 Who owns a buffer
@@ -1200,6 +1230,10 @@ refuses them with `0x9E` ([the shared subscriptions' design](2026-12-12-shared-s
 
    The client does the same on its side: it clears the CONNECT it has written before it returns
    that buffer.
+
+A Subscription Identifier owns nothing: it is a number in the word of a waiting delivery that
+holds its QoS and its retain flag, and it is written into the delivery's rented buffer with the
+header ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.3).
 
 ### 6.9 The client connection
 
@@ -1238,6 +1272,10 @@ The inside of `MqttWireClient`.
   and the properties the caller gave, which the client checks and encodes before the call
   returns, into a scratch buffer on the stack, or rented beyond 256 bytes, once the message has
   been taken ([the properties' design](2026-12-03-publish-properties-design.md), 5.5).
+- **Subscribe:** the SUBSCRIBE carries the Subscription Identifier the caller gave, as its one
+  property. The client reads Subscription Identifiers Available from the CONNACK, and a
+  subscribe with an identifier fails at once, before it takes a packet identifier, when the
+  server announced 0 ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.6).
 - **Receive:** a PUBLISH's payload is handed to `OnMessage` as a view, with no copy when it
   lies in one buffer. At QoS 1 it is handed on and answered with PUBACK. At QoS 2 it is handed
   on once and answered with PUBREC; its identifier is remembered until the server's PUBREL,
@@ -1375,6 +1413,10 @@ its lock and sends after releasing it.
   ([their design](2026-12-12-shared-subscriptions-design.md)). Still open: sending a QoS 1
   message that a member took to another member when the member's session ends before it was
   acknowledged, which needs the server to hand a session's unacknowledged messages to the host.
+- **Subscription identifiers.** Built since, behind an option of the server that is off by
+  default ([their design](2026-12-12-subscription-identifiers-design.md)). Still open: more than one identifier on one delivery, for a host
+  that wants to send one copy of a message that matched several subscriptions of one client;
+  today it sends one copy for each, each with its identifier.
 - **Own WebSocket framing**, behind the link of 6.5, if the floor of 6.14 turns out to be most
   of the cost.
 - **.NET Standard 2.1 / Unity** for the client. The client uses nothing that could not be
@@ -1537,6 +1579,12 @@ followed by event 21, which `OnClosed` receives as a lost connection).
    change during publishes, the allocation and memory budgets, and a group of MQTTnet clients
    and one of an MQTT.js and an MQTTnet client. They are in
    [their design](2026-12-12-shared-subscriptions-design.md), section 12.
+   **Subscription identifiers:** the codec's bytes at each length of the identifier; the server's
+   option, its CONNACK and its SUBSCRIBE with the option off and on; a delivery's bytes, its
+   charge and its resend; the router's live, retained and shared deliveries, and a subscription
+   that changes its identifier during publishes; the client's subscribe, receive and reconnect;
+   the sizes of the three structs and the allocation budgets; and all of it against MQTTnet and
+   MQTT.js. They are in [their design](2026-12-12-subscription-identifiers-design.md), section 9.
    **The properties of a PUBLISH:** the five properties and the lifetime reach the host and the
    client's handler; `TrySend`, the router and the client write them; they count against the
    limits; and all of it against MQTTnet and MQTT.js. They are in
@@ -1618,6 +1666,11 @@ sat there would be closed during the run.
 nothing to an idle connection: its state holds no property, and the slot of a waiting delivery,
 now 40 bytes, exists only while deliveries wait. What carrying them costs on the way through is
 measured in [their report](../bench/2026-12-publish-properties.md).
+
+**Subscription identifiers** ([their design](2026-12-12-subscription-identifiers-design.md)) add nothing to it either: a connection gets
+no field, a waiting delivery stays 40 bytes and a member of a route 16, since the identifier
+takes bits that were free in each. What they cost on the way through is measured in
+[their report](../bench/2026-12-subscription-identifiers.md).
 
 ### 6.15 Documentation, versions, maintenance
 

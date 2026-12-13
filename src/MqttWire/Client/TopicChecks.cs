@@ -136,7 +136,8 @@ internal static class TopicChecks
     }
 
     /// <summary>
-    /// Checks a topic filter as <see cref="MqttWireClient.SubscribeAsync"/> does, without sending it. Allocates
+    /// Checks a topic filter as <see cref="MqttWireClient.SubscribeAsync(string, MqttQoS, CancellationToken)"/>
+    /// does, without sending it. Allocates
     /// nothing: a long filter is encoded into a buffer rented from the pool and returned.
     /// </summary>
     /// <param name="topicFilter">

@@ -114,13 +114,13 @@ internal class TopicRoute(MqttTopic topic)
     /// Where the connection's <see cref="ConnectionRoutes"/> will keep its entry for this route.
     /// </param>
     /// <param name="options">
-    /// What the subscription keeps of its options: the QoS granted, No Local and Retain As Published
-    /// (<see cref="MqttSubscribeOptions.SubscriptionBits"/>).
+    /// What the subscription keeps of its options: the QoS granted, No Local, Retain As Published and the
+    /// Subscription Identifier (<see cref="MqttSubscribeOptions.SubscriptionWord"/>).
     /// </param>
     /// <returns>
     /// The slot the member took: its index in the array, which is at least 1.
     /// </returns>
-    public int Add(MqttWireConnection connection, int entryIndex, byte options)
+    public int Add(MqttWireConnection connection, int entryIndex, uint options)
     {
         int slot = Fill(connection, entryIndex, options);
         Volatile.Write(ref _subscribers, _subscribers + 1);
@@ -141,16 +141,17 @@ internal class TopicRoute(MqttTopic topic)
     public int AddGroup(ShareGroup group) => Fill(group, entryIndex: 0, options: 0);
 
     /// <summary>
-    /// Replaces the options of a member in place: one byte, so a publish that reads it meanwhile sees the old
-    /// options or the new ones.
+    /// Replaces the options and the Subscription Identifier of a member in place: one aligned word, so a publish
+    /// that reads it meanwhile sees the old subscribe or the new one, whole. A subscribe without an identifier
+    /// clears the one the member had (MQTT 5, 3.8.4).
     /// </summary>
     /// <param name="slot">
     /// The member's slot.
     /// </param>
     /// <param name="options">
-    /// What the subscription keeps of its options now.
+    /// What the subscription keeps of its options now (<see cref="MqttSubscribeOptions.SubscriptionWord"/>).
     /// </param>
-    public void SetOptions(int slot, byte options) => _slots[slot].Options = options;
+    public void SetOptions(int slot, uint options) => _slots[slot].Options = options;
 
     /// <summary>
     /// Fills the next unused slot and makes it visible to a publish.
@@ -167,7 +168,7 @@ internal class TopicRoute(MqttTopic topic)
     /// <returns>
     /// The slot taken.
     /// </returns>
-    private int Fill(object target, int entryIndex, byte options)
+    private int Fill(object target, int entryIndex, uint options)
     {
         Debug.Assert(!IsFull, "The caller makes room before it adds a member.");
         RouteMember[] slots = _slots;

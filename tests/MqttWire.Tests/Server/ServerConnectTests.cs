@@ -168,6 +168,35 @@ public sealed class ServerConnectTests
     }
 
     /// <summary>
+    /// Proves that a server whose <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> is on announces
+    /// Subscription Identifiers Available 1 in its CONNACK, which is otherwise the fixed one and no longer, with a
+    /// session resumed as with none.
+    /// </summary>
+    /// <param name="withSession">
+    /// Whether the client asks for a session, which the CONNACK then says the interval of.
+    /// </param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Connect_SubscriptionIdentifiersOn_AnnouncesThemInConnAck(bool withSession)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.SubscriptionIdentifiers = true);
+        TestConnection connection = harness.Accept();
+
+        // Act
+        connection.Deliver(withSession ? ServerPackets.ConnectSessionExpiry60 : ServerPackets.Connect);
+
+        // Assert
+        connection.TakeWritten().ShouldBe(withSession
+            ? Hex.Parse("20 0D 00 00 0A 11 00 00 00 00 21 01 00 29 01")
+            : ServerPackets.ConnAckSubscriptionIdentifiers);
+        connection.Link.ClosedWith.ShouldBeNull();
+        connection.Run.IsCompleted.ShouldBeFalse();
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that a client id is refused only for a control character or a line separator: one that holds a space,
     /// a tilde, a letter outside ASCII, the characters just beside the refused ones or an emoji is accepted and
     /// is the id the server knows the connection by.

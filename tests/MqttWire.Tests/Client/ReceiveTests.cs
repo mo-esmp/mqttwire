@@ -153,6 +153,53 @@ public sealed class ReceiveTests
     }
 
     /// <summary>
+    /// Proves that the handler reads the subscription identifiers of a PUBLISH in the order they were sent: one,
+    /// two different ones, the same one twice, none, and the largest one between other properties.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Read_PublishWithSubscriptionIdentifiers_HandsOnEachInOrder()
+    {
+        // Arrange
+        List<string> seen = [];
+        ClientHarness harness = ClientHarness.Create(onMessage: (in message) =>
+        {
+            List<uint> identifiers = [];
+            foreach (uint identifier in message.SubscriptionIdentifiers)
+            {
+                identifiers.Add(identifier);
+            }
+
+            // A second walk starts again from the first one.
+            foreach (uint identifier in message.SubscriptionIdentifiers)
+            {
+                identifiers.Remove(identifier).ShouldBeTrue();
+                identifiers.Add(identifier);
+            }
+
+            seen.Add(string.Join(',', identifiers));
+        });
+        await harness.ConnectAsync(ClientPackets.ConnAckAccepted);
+        harness.NextPacket();
+
+        // Act
+        // Topic "a/b" and payload "hi": the identifier 7; 7 and 12; 7 twice; no property; and a Content Type "text",
+        // the identifier 268,435,455 and the user property k=v.
+        harness.Link.Deliver(Hex.Parse("30 0A 00 03 61 2F 62 02 0B 07 68 69"));
+        harness.Link.Deliver(Hex.Parse("30 0C 00 03 61 2F 62 04 0B 07 0B 0C 68 69"));
+        harness.Link.Deliver(Hex.Parse("30 0C 00 03 61 2F 62 04 0B 07 0B 07 68 69"));
+        harness.Link.Deliver(Hex.Parse("30 08 00 03 61 2F 62 00 68 69"));
+        harness.Link.Deliver(Hex.Parse(
+            "30 1B 00 03 61 2F 62 13 03 00 04 74 65 78 74 0B FF FF FF 7F 26 00 01 6B 00 01 76 68 69"));
+
+        // Assert
+        seen.ShouldBe(["7", "7,12", "7,7", string.Empty, "268435455"]);
+        harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Proves a QoS 1 PUBLISH is handed on, then answered with PUBACK.
     /// </summary>
     [Fact]

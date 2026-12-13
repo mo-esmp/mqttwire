@@ -110,6 +110,12 @@ internal static class ServerPackets
     public static readonly byte[] ConnAck = Hex.Parse("20 08 00 00 05 21 01 00 29 00");
 
     /// <summary>
+    /// CONNACK with success from a server whose <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> is on:
+    /// Receive Maximum 256 and Subscription Identifiers Available 1.
+    /// </summary>
+    public static readonly byte[] ConnAckSubscriptionIdentifiers = Hex.Parse("20 08 00 00 05 21 01 00 29 01");
+
+    /// <summary>
     /// CONNACK with success and Server Keep Alive 60.
     /// </summary>
     public static readonly byte[] ConnAckKeepAlive60 = Hex.Parse("20 0B 00 00 08 21 01 00 29 00 13 00 3C");

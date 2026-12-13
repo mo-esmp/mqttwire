@@ -1,4 +1,5 @@
-﻿using System.Runtime.InteropServices;
+﻿using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace MqttWire.Codec;
 
@@ -107,6 +108,13 @@ internal readonly ref struct PropertyBlock
     /// tells, does not walk the block.
     /// </summary>
     public UserPropertyEnumerator UserProperties => Contains(PropertyId.UserProperty) ? new(_properties) : default;
+
+    /// <summary>
+    /// The subscription identifiers in wire order, a repeated value as often as it came; enumerating a block
+    /// without one yields nothing and, as the presence mask tells, does not walk the block.
+    /// </summary>
+    public SubscriptionIdentifierEnumerator SubscriptionIdentifiers =>
+        Contains(PropertyId.SubscriptionIdentifier) ? new(_properties) : default;
 
     /// <summary>
     /// The Payload Format Indicator, or <see cref="MqttPayloadFormat.Unspecified"/> when the block holds none; the
@@ -280,7 +288,8 @@ internal readonly ref struct PropertyBlock
     /// <see cref="MqttReasonCode.Success"/>; <see cref="MqttReasonCode.MalformedPacket"/> for a block or value running
     /// past its end, an unknown property, one not allowed in the context, invalid UTF-8 or a repeated once-only property;
     /// <see cref="MqttReasonCode.ProtocolError"/> for a value the standard forbids: a number outside its range, or a
-    /// Response Topic that is empty or holds a wildcard. The first fault in byte order decides.
+    /// Response Topic that is empty or holds a wildcard; and for a second Subscription Identifier where it may come
+    /// once, in a SUBSCRIBE. The first fault in byte order decides.
     /// </returns>
     public static MqttReasonCode TryRead(scoped ref MqttReader reader, PropertyContext context, out PropertyBlock block)
     {
@@ -310,7 +319,7 @@ internal readonly ref struct PropertyBlock
             ulong bit = 1UL << id;
             if ((entry.Repeatable & context) == PropertyContext.None && (present & bit) != 0)
             {
-                return MqttReasonCode.MalformedPacket;
+                return GetRepeatFault(id);
             }
 
             present |= bit;
@@ -326,6 +335,24 @@ internal readonly ref struct PropertyBlock
         block = new PropertyBlock(span, present);
         return MqttReasonCode.Success;
     }
+
+    /// <summary>
+    /// The fault of a property that came a second time where it may come once. One repeat is a protocol error, as
+    /// the standard's own section names it and so that a host can tell it apart: a second Subscription Identifier,
+    /// which only a SUBSCRIBE takes once (MQTT 5, 3.8.2.1.2). It is a method of its own and never compiled into
+    /// <see cref="TryRead"/>: with the choice inside the loop, a PUBLISH with properties took about 5 ns more to
+    /// decode on .NET 10 (<c>docs/bench/2026-12-subscription-identifiers.md</c>, section 7).
+    /// </summary>
+    /// <param name="id">
+    /// The property that came twice.
+    /// </param>
+    /// <returns>
+    /// <see cref="MqttReasonCode.ProtocolError"/> for a Subscription Identifier, and
+    /// <see cref="MqttReasonCode.MalformedPacket"/> for any other property.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static MqttReasonCode GetRepeatFault(byte id) =>
+        id == (byte)PropertyId.SubscriptionIdentifier ? MqttReasonCode.ProtocolError : MqttReasonCode.MalformedPacket;
 
     /// <summary>
     /// Tells whether the block holds the property, repeatable ones included. It is a bit test on the mask built

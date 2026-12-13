@@ -96,6 +96,7 @@ test("connects and reads the CONNACK properties", { timeout }, async () => {
   // Assert
   assert.equal(connack.reasonCode, 0);
   assert.equal(connack.properties.receiveMaximum, 256);
+  assert.equal(connack.properties.subscriptionIdentifiersAvailable, false);
 });
 
 for (const qos of [0, 1, 2]) {
@@ -483,6 +484,37 @@ test("a resumed session keeps its subscription and sends what was published whil
   assert.equal(message.topic, topic);
   assert.equal(message.payload.toString(), "while away");
   assert.equal(message.packet.qos, 1);
+});
+
+test("a subscription with a Subscription Identifier gets it with the retained message and with a publish", { timeout }, async (t) => {
+  // Arrange: a host of its own that supports subscription identifiers, stopped whatever happens next.
+  const identifierHost = await startHost(["--subscription-identifiers", "true"]);
+  t.after(() => identifierHost.stop());
+  const { client: publisher } = await connect(identifierHost.url);
+  await publisher.publishAsync("t/js/si-1", "state", { qos: 1, retain: true });
+  const { client: subscriber, connack } = await connect(identifierHost.url);
+  const received = messages(subscriber, 4);
+
+  // Act: one byte of identifier and the largest there is, then a subscription without one.
+  await subscriber.subscribeAsync("t/js/si-1", { qos: 1, properties: { subscriptionIdentifier: 7 } });
+  await subscriber.subscribeAsync("t/js/si-2", { qos: 1, properties: { subscriptionIdentifier: 268435455 } });
+  await subscriber.subscribeAsync("t/js/si-3", { qos: 1 });
+  await publisher.publishAsync("t/js/si-1", "live", { qos: 1 });
+  await publisher.publishAsync("t/js/si-2", "live", { qos: 1 });
+  await publisher.publishAsync("t/js/si-3", "live", { qos: 1 });
+
+  // Assert
+  assert.equal(connack.properties.subscriptionIdentifiersAvailable, true);
+  const [retained, first, second, third] = await received;
+  assert.equal(retained.payload.toString(), "state");
+  assert.equal(retained.packet.retain, true);
+  assert.equal(retained.packet.properties?.subscriptionIdentifier, 7);
+  assert.equal(first.topic, "t/js/si-1");
+  assert.equal(first.packet.properties?.subscriptionIdentifier, 7);
+  assert.equal(second.topic, "t/js/si-2");
+  assert.equal(second.packet.properties?.subscriptionIdentifier, 268435455);
+  assert.equal(third.topic, "t/js/si-3");
+  assert.equal(third.packet.properties?.subscriptionIdentifier, undefined);
 });
 
 test("the client is told 0x8B when the host stops", { timeout }, async (t) => {

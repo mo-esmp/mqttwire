@@ -31,6 +31,12 @@ public class DeliveryEncodingBenchmarks
     private const ushort PacketIdentifier = 7;
 
     /// <summary>
+    /// The Subscription Identifier of <see cref="SizeSizeWrite_VouchedWithIdentifier"/>: the smallest that takes
+    /// three bytes.
+    /// </summary>
+    private const uint SubscriptionIdentifier = 16_384;
+
+    /// <summary>
     /// The number of bytes in each level of the topic, the separator included.
     /// </summary>
     private const int LevelSize = 8;
@@ -127,6 +133,39 @@ public class DeliveryEncodingBenchmarks
         int written = size <= CopyThresholdBytes
             ? PublishCodec.Write(_buffer, fields, _payload)
             : PublishCodec.WriteHeader(_buffer, fields, _payload.Length);
+        return offered + size + written;
+    }
+
+    /// <summary>
+    /// What the server does for one recipient whose subscription has a Subscription Identifier: as
+    /// <see cref="SizeSizeWrite_Vouched"/>, with the identifier's bytes counted in the sizes and written as the
+    /// packet's one property, through the codec's entry points for a delivery with an identifier.
+    /// </summary>
+    /// <returns>
+    /// The sizes and the bytes written, added up so that nothing is optimised away.
+    /// </returns>
+    [Benchmark]
+    public int SizeSizeWrite_VouchedWithIdentifier()
+    {
+        long remainingLength = PublishCodec.MeasureRemainingLength(_topic.Length, MqttQoS.AtLeastOnce, _payload.Length,
+            hasMessageExpiry: false, PropertyWriter.VariableByteIntegerSize((int)SubscriptionIdentifier));
+        int offered = remainingLength > VariableByteInteger.MaxValue
+            ? 0
+            : PacketHeader.GetLength((int)remainingLength) + (int)remainingLength;
+        PublishFields fields = new()
+        {
+            Topic = _topic,
+            QoS = MqttQoS.AtLeastOnce,
+            PacketIdentifier = PacketIdentifier,
+            IsTopicValidated = true,
+        };
+        int size = PublishCodec.GetSizeWithSubscriptionIdentifier(fields, SubscriptionIdentifier, properties: default,
+            _payload.Length);
+        int written = size <= CopyThresholdBytes
+            ? PublishCodec.WriteWithSubscriptionIdentifier(_buffer, fields, SubscriptionIdentifier, properties: default,
+                _payload)
+            : PublishCodec.WriteHeaderWithSubscriptionIdentifier(_buffer, fields, SubscriptionIdentifier,
+                properties: default, _payload.Length);
         return offered + size + written;
     }
 

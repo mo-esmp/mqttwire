@@ -63,6 +63,47 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   and is not remembered: one of a re-subscribe, or one of a `SubscribeAsync` that ended with
   `ConnectionLost` or was cancelled. The options its `ClientOptions` callback returns
   must then leave `Session` null.
+- **The client subscribes with a Subscription Identifier, and reads those of a message** (#45):
+  the overload `SubscribeAsync(topicFilter, qos, subscriptionIdentifier, cancellationToken)`, on
+  `MqttWireClient` and `MqttWireReconnectingClient`, writes the identifier, from 1 to
+  268,435,455, as the one property of the SUBSCRIBE; 0 and anything above throw
+  `ArgumentOutOfRangeException`, connected or not. The server then sends it with each message of
+  that subscription, and `MqttPublish.SubscriptionIdentifiers` enumerates the identifiers of a
+  received message, in the order they arrived, through the new
+  `MqttSubscriptionIdentifierEnumerator`, without allocating; it is empty for a message that
+  has none, and always in the server's `OnPublish`. The client now reads Subscription
+  Identifiers Available from the CONNACK: on a server that announced 0, a subscribe with an
+  identifier fails at once with `SubscriptionIdentifiersNotSupported`, uses no packet
+  identifier and sends nothing. A subscribe without an identifier sends the same bytes as
+  before ([the design](docs/specs/2026-12-12-subscription-identifiers-design.md),
+  [the measurement](docs/bench/2026-12-subscription-identifiers.md)).
+- **Breaking: `MqttRequestStatus` has a new member** (#45), `SubscriptionIdentifiersNotSupported`.
+  A `switch` over the statuses that has no default needs a case for it.
+- **Breaking in source: a bare `default` as the third argument of `SubscribeAsync`** (#45) no
+  longer compiles, since it could be the cancellation token or the identifier:
+  `SubscribeAsync("a", qos, default)` becomes `SubscribeAsync("a", qos)` or
+  `SubscribeAsync("a", qos, CancellationToken.None)`.
+- **`MqttSubscribeOptions.SubscriptionIdentifier`** (#45): the Subscription Identifier of the
+  SUBSCRIBE a filter came in, 0 for none, given as a fifth, optional parameter of the
+  constructor, which throws `ArgumentOutOfRangeException` above 268,435,455. `WithQoS` keeps
+  it. The value is 8 bytes where it was 1; it is passed by value, once for a filter.
+- **The reconnecting client remembers a subscription's identifier** (#45) with its QoS, and
+  subscribes again with both. A later subscribe to the same filter without an identifier clears
+  it. A server that announces Subscription Identifiers Available 0 after a reconnect is reported
+  through `OnSubscriptionRefused` for each filter the client then subscribes to with an
+  identifier, and the filter is forgotten, as for any refusal.
+- **Fixed: the reconnecting client subscribes again, on a resumed session, to a filter whose
+  replacement had no answer** (#45). A `SubscribeAsync` to a filter that was already remembered,
+  whose SUBACK did not come before the connection ended or whose wait was cancelled, may or may
+  not have replaced the subscription in the server's session, and on Session Present 1 the
+  client sent no SUBSCRIBE, so the server could keep a QoS, or an identifier, other than the one
+  the client remembers. It now subscribes to each such filter again, with what it remembers,
+  before `OnConnected`; a resumed session with no such filter still sends no SUBSCRIBE. A
+  subscribe whose token was cancelled before the call sends nothing and is not such a
+  subscribe. A grant the client notes only after a later connection has resumed the session,
+  or has subscribed again on it, now ends with `ConnectionLost` and is not remembered, since
+  that connection has settled the filter: before, the client could remember a subscription the
+  resumed connection had just unsubscribed.
 
 ### MqttWire.Server
 
@@ -221,6 +262,35 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   `NotOpen` when the encoding of a PUBLISH throws and the connection ends, but a connection with
   a session kept the exchange record of a QoS 1 or 2 message and sent it again when its client
   came back. A message that was not taken is now held nowhere.
+- **Subscription identifiers** (#45), off by default: with the new
+  `MqttWireServerOptions.SubscriptionIdentifiers` on, the server announces Subscription
+  Identifiers Available 1 and takes a SUBSCRIBE that carries a Subscription Identifier.
+  - **The host gets the identifier with each filter**, in
+    `MqttSubscribeOptions.SubscriptionIdentifier`, the same for every filter of one SUBSCRIBE
+    and 0 for a SUBSCRIBE without one. `IMqttWireHandler.OnSubscribe` keeps its signature.
+  - **`TrySend` takes one**: the new overload
+    `TrySend(topic, payload, qos, retain, expiresIn, properties, subscriptionIdentifier)` writes
+    it into the PUBLISH, behind the Message Expiry Interval and before the properties; 0 writes
+    none, and a value above 268,435,455 throws `ArgumentOutOfRangeException`. One delivery
+    carries one identifier: a host with its own routing sends one copy of a message for each
+    matching subscription of a client. The identifier's 2 to 5 bytes count against
+    `MaxOutgoingBytes` and `MaxTotalOutgoingBytes` and in the packet's size for `TooLarge`. A
+    delivery that is sent again when a session is resumed keeps the identifier it was first
+    sent with (MQTT 5, 3.8.4). The server writes what it is given, with the option on or off.
+  - **`MqttTopicRouter` keeps each subscription's identifier and sends it** with the
+    subscription's messages: a live publish, the retained message sent at the subscribe, and
+    for a member of a shared subscription the member's own. Subscribing again replaces it, or
+    clears it when the new SUBSCRIBE has none. A host that hands `OnSubscribe`'s options to
+    `Subscribe` needs no other code, and the router has no option for it.
+  - **It costs no memory**: a waiting delivery stays 40 bytes and a subscription in the router
+    16, since the identifier takes bits that were free in each, and a connection gets no field.
+  - With the option off, its default, the CONNACK says 0 and a SUBSCRIBE with an identifier ends
+    the connection with DISCONNECT `0xA1`, as before
+  ([the design](docs/specs/2026-12-12-subscription-identifiers-design.md),
+  [the measurement](docs/bench/2026-12-subscription-identifiers.md)).
+- **Changed: a second Subscription Identifier in one SUBSCRIBE is a protocol error** (#45):
+  DISCONNECT `0x82`, as MQTT 3.8.2.1.2 names it, where it was malformed (`0x81`) like any other
+  property sent twice. It holds with `SubscriptionIdentifiers` on and off.
 
 ## 0.1.0-preview.5 (2026-12-01)
 

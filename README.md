@@ -58,8 +58,11 @@ What it does not do:
 - **No retained messages in the server.** It stores none: it passes the retain flag of a publish
   and the retain options of a subscription to your handler, which keeps them itself or with
   `MqttTopicRouter` ([below](#retained-messages)).
-- No Will messages, topic aliases, subscription identifiers, enhanced authentication or
-  WebSocket compression.
+- **Subscription identifiers only when you turn them on.** By default the server announces that
+  it supports none. With `SubscriptionIdentifiers` on, it passes the identifier of a SUBSCRIBE
+  to your handler, which attaches it to the subscription's messages itself or with
+  `MqttTopicRouter` ([below](#subscription-identifiers)).
+- No Will messages, topic aliases, enhanced authentication or WebSocket compression.
 - No raw TCP endpoint and no MQTT 3.x: MQTT 5 over WebSockets only.
 - No metrics. The log says why each connection ended.
 
@@ -415,6 +418,39 @@ public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish
   packet's size; a message they make too large is `TooLarge`.
 - A host that keeps none pays nothing: a message without properties is written as before.
 
+### Subscription identifiers
+
+A client can tag a subscription with a number, and the server then puts that number on every
+message the subscription delivers, so that the client knows which of its subscriptions a message
+is for without matching the topic again (MQTT 5, 3.8.2.1.2). They are off until you turn them
+on:
+
+```csharp
+builder.Services.AddMqttWireServer<ChatHandler>(options => options.SubscriptionIdentifiers = true);
+```
+
+- **With `MqttTopicRouter` your handler changes nothing.** The identifier arrives in the
+  `MqttSubscribeOptions` that `OnSubscribe` already hands to `Subscribe`. The router keeps it
+  with the subscription and writes it into the subscription's messages: live, retained, and for
+  a member of a shared subscription the member's own. Subscribing again replaces it, and
+  subscribing again without one clears it.
+- **A host with its own routing** keeps `options.SubscriptionIdentifier` with whatever it keeps
+  for the subscription (0 means the SUBSCRIBE had none) and passes it to `TrySend`:
+
+  ```csharp
+  connection.TrySend(topic, payload, qos, retain: false, expiresIn: null, properties: default,
+      subscriptionIdentifier);
+  ```
+
+  One delivery carries one identifier. When several subscriptions of one client match a message,
+  send one copy for each, each with its identifier and at its QoS, which MQTT allows.
+- Off, the default, the server announces that it supports none and closes a connection whose
+  SUBSCRIBE carries one (`0xA1`), as before. Turn the option on only when your handler attaches
+  the identifiers: the server does not check that it does.
+- It costs no memory: a waiting message, a subscription in the router and an idle connection
+  are the size they were. The identifier's 2 to 5 bytes count against `MaxOutgoingBytes` with
+  the topic and the payload, and in the packet's size.
+
 ### Sessions
 
 Sessions are off until you set `MaxSessionExpiryInterval`. Then a client that connects with a
@@ -529,12 +565,26 @@ if (message.CorrelationData.SequenceEqual(requestId))
 }
 ```
 
+A subscription can carry a Subscription Identifier, which the server sends back with each of the
+subscription's messages:
+
+```csharp
+await client.SubscribeAsync("alarms/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 7, cancellationToken);
+
+// In OnMessage:
+foreach (uint identifier in message.SubscriptionIdentifiers)
+{
+    // 7 for a message of the subscription above; nothing for a subscription without one.
+}
+```
+
 - `ConnectAsync` returns an `MqttConnectAck` for every outcome: connected, refused by the server,
   or no valid CONNACK. It throws only for a caller bug or the caller's own cancellation.
 - `PublishAsync`, `SubscribeAsync` and `UnsubscribeAsync` return an `MqttRequestResult`: a
   status and the server's reason code. `Completed` means the exchange ended; check `IsSuccess`
   for the reason code. `NotConnected`, `ReceiveMaximumReached`, `PacketTooLarge`,
-  `QoSNotSupported`, `NoFreePacketIdentifier` and `SendQueueFull` mean the request was not sent.
+  `QoSNotSupported`, `SubscriptionIdentifiersNotSupported`, `NoFreePacketIdentifier` and
+  `SendQueueFull` mean the request was not sent.
   `SendQueueFull` means 1 MiB of publishes already waits for a slow link; trying again later may
   succeed.
   `ConnectionLost` means the connection ended first, so the server may or may not have received
@@ -551,6 +601,11 @@ if (message.CorrelationData.SequenceEqual(requestId))
 - `expiresIn` is the message's Message Expiry Interval, in whole seconds, at least 1; the
   properties are checked and encoded before the call returns, and a bad one throws and sends
   nothing. They count in the packet's size. The overloads without them send no property.
+- A Subscription Identifier is from 1 to 268,435,455; anything else throws. On a server that
+  announced that it supports none, the subscribe fails at once with
+  `SubscriptionIdentifiersNotSupported` and nothing is sent. A message carries several
+  identifiers when the server sends one copy for several of your subscriptions;
+  `SubscriptionIdentifiers` enumerates them in the order they arrived and allocates nothing.
 - An `MqttPublish` is valid only while `OnMessage` runs. Copy what must outlive the call. If
   `OnMessage` throws, the client ends the connection.
 - `MaxIncomingPacketBytes` (default 1 MiB) is the largest packet the client accepts.
@@ -587,7 +642,8 @@ acknowledgement is not reported.
 
 `MqttWireReconnectingClient` is opt-in. It makes a new `MqttWireClient` for every attempt, calls
 your `ClientOptions` callback before each one (so an expired token can be replaced), backs off
-between attempts, and subscribes again to what you subscribed to through it. It stops when
+between attempts, and subscribes again to what you subscribed to through it, with the QoS and
+the Subscription Identifier you gave. It stops when
 retrying cannot help, such as a bad password.
 
 By default it does not bring back messages missed while disconnected, does not queue publishes

@@ -23,7 +23,8 @@ public enum MqttCloseReason
 
     /// <summary>
     /// The client broke the protocol, or sent what the server does not take: a packet too large, a topic alias, a
-    /// QoS above <see cref="MqttWireServerOptions.MaxQoS"/>, a subscription identifier.
+    /// QoS above <see cref="MqttWireServerOptions.MaxQoS"/>, a subscription identifier in a PUBLISH, or one in a
+    /// SUBSCRIBE while <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> is off.
     /// </summary>
     ProtocolError,
 

@@ -306,6 +306,191 @@ public sealed class ReconnectingClientTests
     }
 
     /// <summary>
+    /// Proves that a new connection subscribes again with the Subscription Identifier each filter was last granted
+    /// with: the one given, a later one that replaced it, and none once the filter was subscribed again without
+    /// one.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Reconnect_SubscriptionsWithIdentifiers_SubscribesAgainWithTheLastOfEach()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create();
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        await harness.SubscribeAsync(first, "b/+", MqttQoS.AtMostOnce, 2, subscriptionIdentifier: 7);
+        await harness.SubscribeAsync(first, "c/+", MqttQoS.ExactlyOnce, 3, subscriptionIdentifier: 268_435_455);
+        await harness.SubscribeAsync(first, "d/+", MqttQoS.AtMostOnce, 4);
+        await harness.SubscribeAsync(first, "b/+", MqttQoS.AtLeastOnce, 5, subscriptionIdentifier: 128);
+        await harness.SubscribeAsync(first, "c/+", MqttQoS.ExactlyOnce, 6);
+        first.EndFromPeer();
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckAccepted);
+        await second.WhenWrittenAsync(2);
+        second.Deliver(ReconnectHarness.SubAck(1, 0x01));
+        await second.WhenWrittenAsync(3);
+        second.Deliver(ReconnectHarness.SubAck(2, 0x01));
+        await second.WhenWrittenAsync(4);
+        second.Deliver(ReconnectHarness.SubAck(3, 0x02));
+        await second.WhenWrittenAsync(5);
+        second.Deliver(ReconnectHarness.SubAck(4, 0x00));
+        await harness.Log.WhenAsync("connected again");
+
+        // Assert
+        ReconnectHarness.Packets(second.TakeWritten()).ShouldBe(
+        [
+            ClientPackets.Connect,
+            ReconnectHarness.Subscribe(1, "a/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 7),
+            ReconnectHarness.Subscribe(2, "b/+", MqttQoS.AtLeastOnce, subscriptionIdentifier: 128),
+            ReconnectHarness.Subscribe(3, "c/+", MqttQoS.ExactlyOnce),
+            ReconnectHarness.Subscribe(4, "d/+", MqttQoS.AtMostOnce),
+        ]);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a remembered subscription with a Subscription Identifier is not sent to a server that announces
+    /// on a later connection that it supports none: it is reported with <c>OnSubscriptionRefused</c> before
+    /// <c>OnConnected</c> and forgotten, while a filter without an identifier is subscribed again; the connection
+    /// after that, to a server that supports them, does not subscribe to the forgotten filter.
+    /// </summary>
+    /// <param name="withSession">
+    /// Whether the client has a session, which the server starts anew each time.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reconnect_ServerAnnouncesNoSubscriptionIdentifiers_ReportsAndForgetsTheIdentified(
+        bool withSession)
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create(
+            sessionExpiryInterval: withSession ? TimeSpan.FromMinutes(5) : TimeSpan.Zero);
+        MemoryLink first = await harness.StartConnectedAsync();
+        await harness.SubscribeAsync(first, "a/+", MqttQoS.AtLeastOnce, 1, subscriptionIdentifier: 7);
+        await harness.SubscribeAsync(first, "b/+", MqttQoS.AtMostOnce, 2);
+        first.EndFromPeer();
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+
+        // Act
+        second.Deliver(ClientPackets.ConnAckNoSubscriptionIdentifiers);
+        await second.WhenWrittenAsync(2);
+        second.Deliver(ReconnectHarness.SubAck(1, 0x00));
+        await harness.Log.WhenAsync("connected again");
+        List<byte[]> withoutIdentifiers = ReconnectHarness.Packets(second.TakeWritten());
+        second.EndFromPeer();
+        await harness.AdvanceAsync(TimeSpan.FromSeconds(1));
+        MemoryLink third = await harness.LinkAsync(3);
+        third.Deliver(ClientPackets.ConnAckAccepted);
+        await third.WhenWrittenAsync(2);
+        third.Deliver(ReconnectHarness.SubAck(1, 0x00));
+        await harness.Log.WhenAsync("connected again", 2);
+
+        // Assert
+        harness.Log.Events.ShouldBe(
+        [
+            "connected first",
+            "disconnected ConnectionLost",
+            "refused a/+ UnspecifiedError",
+            "connected again",
+            "disconnected ConnectionLost",
+            "connected again",
+        ]);
+        withoutIdentifiers.Count.ShouldBe(2);
+        withoutIdentifiers[1].ShouldBe(ReconnectHarness.Subscribe(1, "b/+", MqttQoS.AtMostOnce));
+        List<byte[]> packets = ReconnectHarness.Packets(third.TakeWritten());
+        packets.Count.ShouldBe(2);
+        packets[1].ShouldBe(ReconnectHarness.Subscribe(1, "b/+", MqttQoS.AtMostOnce));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a subscribe with a Subscription Identifier on a connection whose server announced it supports
+    /// none fails at once with <see cref="MqttRequestStatus.SubscriptionIdentifiersNotSupported"/>, sends nothing
+    /// and remembers nothing: the next connection subscribes to nothing.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task SubscribeAsync_ServerAnnouncedNoSubscriptionIdentifiers_FailsAtOnceAndRemembersNothing()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create();
+        Task<MqttConnectAck> start = harness.Client.StartAsync();
+        MemoryLink first = await harness.LinkAsync(1);
+        first.Deliver(ClientPackets.ConnAckNoSubscriptionIdentifiers);
+        await start.WaitAsync(ReconnectHarness.Timeout);
+
+        // Act
+        MqttRequestResult result = await harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, 7);
+        List<byte[]> written = ReconnectHarness.Packets(first.TakeWritten());
+        first.EndFromPeer();
+        await harness.AdvanceAsync(s_initial);
+        MemoryLink second = await harness.LinkAsync(2);
+        second.Deliver(ClientPackets.ConnAckAccepted);
+        await harness.Log.WhenAsync("connected again");
+
+        // Assert
+        result.Status.ShouldBe(MqttRequestStatus.SubscriptionIdentifiersNotSupported);
+        written.ShouldBe([ClientPackets.Connect]);
+        ReconnectHarness.Packets(second.TakeWritten()).ShouldBe([ClientPackets.Connect]);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a Subscription Identifier of 0 or above 268,435,455 is the caller's bug and throws before the
+    /// start, during a back-off and while connected, and that nothing is sent.
+    /// </summary>
+    /// <param name="identifier">
+    /// The Subscription Identifier.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(268_435_456u)]
+    [InlineData(uint.MaxValue)]
+    public async Task SubscribeAsync_SubscriptionIdentifierOutOfRange_ThrowsConnectedOrNot(uint identifier)
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create();
+        harness.Links.FailNext(new WebSocketException("unreachable"));
+        List<Exception?> exceptions = [];
+
+        // Act
+        exceptions.Add(Record.Exception(() => { _ = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, identifier); }));
+        Task<MqttConnectAck> start = harness.Client.StartAsync();
+        await harness.Clock.WhenTimerAsync(s_initial);
+        exceptions.Add(Record.Exception(() => { _ = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, identifier); }));
+        harness.Time.Advance(s_initial);
+        MemoryLink link = await harness.LinkAsync(2);
+        link.Deliver(ClientPackets.ConnAckAccepted);
+        await start.WaitAsync(ReconnectHarness.Timeout);
+        exceptions.Add(Record.Exception(() => { _ = harness.Client.SubscribeAsync("a/+", MqttQoS.AtLeastOnce, identifier); }));
+
+        // Assert
+        exceptions.Count.ShouldBe(3);
+        foreach (Exception? exception in exceptions)
+        {
+            exception.ShouldBeOfType<ArgumentOutOfRangeException>().ParamName.ShouldBe("subscriptionIdentifier");
+        }
+
+        ReconnectHarness.Packets(link.TakeWritten()).ShouldBe([ClientPackets.Connect]);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
     /// Proves a remembered subscription the server refuses on a new connection is reported to
     /// <c>OnSubscriptionRefused</c> before <c>OnConnected</c>, and is not made again on the next connection.
     /// </summary>

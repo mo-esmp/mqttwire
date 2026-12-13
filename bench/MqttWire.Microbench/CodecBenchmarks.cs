@@ -7,7 +7,7 @@ namespace MqttWire.Microbench;
 
 /// <summary>
 /// Measures the speed of the codec's hot paths: decoding and encoding PUBLISH, decoding CONNECT and SUBSCRIBE, and
-/// framing packets out of a stream; and of encoding a CONNACK that carries user properties. The inputs are built in
+/// framing packets out of a stream; and of encoding a SUBSCRIBE and a CONNACK that carries user properties. The inputs are built in
 /// <see cref="Setup"/>, so only the codec call is timed.
 /// The Allocated column is reported for information; that the codec allocates nothing is asserted by the test
 /// project, not here. The class is not sealed because BenchmarkDotNet generates a class that derives from it.
@@ -29,6 +29,12 @@ public class CodecBenchmarks
     /// The packet identifier of the benchmark PUBLISH.
     /// </summary>
     private const ushort PublishPacketIdentifier = 7;
+
+    /// <summary>
+    /// The Subscription Identifier of <see cref="EncodeSubscribeWithIdentifier"/>: the smallest that takes three
+    /// bytes.
+    /// </summary>
+    private const uint SubscriptionIdentifier = 16_384;
 
     /// <summary>
     /// The size of the long topic, in bytes.
@@ -112,6 +118,16 @@ public class CodecBenchmarks
     private byte[] _destinationWithProperties = [];
 
     /// <summary>
+    /// The topic filter of the benchmark SUBSCRIBE that is encoded, in UTF-8.
+    /// </summary>
+    private byte[] _filter = [];
+
+    /// <summary>
+    /// The buffer that <see cref="EncodeSubscribe"/> and <see cref="EncodeSubscribeWithIdentifier"/> write into.
+    /// </summary>
+    private byte[] _subscribeDestination = [];
+
+    /// <summary>
     /// Builds every input once, before any benchmark runs.
     /// </summary>
     [GlobalSetup]
@@ -131,6 +147,9 @@ public class CodecBenchmarks
         _publishWithProperties = new byte[PublishCodec.GetSize(withProperties, _payload.Length)];
         PublishCodec.Write(_publishWithProperties, withProperties, _payload);
         _destinationWithProperties = new byte[_publishWithProperties.Length];
+
+        _filter = "sensors/+/temperature"u8.ToArray();
+        _subscribeDestination = new byte[SubscribeCodec.GetSize(_filter, SubscriptionIdentifier)];
 
         _longTopic = new byte[LongTopicSize];
         for (int index = 0; index < _longTopic.Length; index++)
@@ -346,6 +365,37 @@ public class CodecBenchmarks
         }
 
         return total;
+    }
+
+    /// <summary>
+    /// Sizes and encodes a SUBSCRIBE with one filter and no property into a preallocated buffer, as the client
+    /// does for each subscribe.
+    /// </summary>
+    /// <returns>
+    /// The number of bytes written.
+    /// </returns>
+    [Benchmark]
+    public int EncodeSubscribe()
+    {
+        int size = SubscribeCodec.GetSize(_filter);
+
+        return SubscribeCodec.Write(_subscribeDestination.AsSpan(0, size), PublishPacketIdentifier, _filter, MqttQoS.AtLeastOnce);
+    }
+
+    /// <summary>
+    /// Sizes and encodes a SUBSCRIBE with one filter and a Subscription Identifier into a preallocated buffer, as
+    /// the client does for a subscribe with an identifier: <see cref="EncodeSubscribe"/> with the one property.
+    /// </summary>
+    /// <returns>
+    /// The number of bytes written.
+    /// </returns>
+    [Benchmark]
+    public int EncodeSubscribeWithIdentifier()
+    {
+        int size = SubscribeCodec.GetSize(_filter, SubscriptionIdentifier);
+
+        return SubscribeCodec.Write(_subscribeDestination.AsSpan(0, size), PublishPacketIdentifier, _filter,
+            MqttQoS.AtLeastOnce, SubscriptionIdentifier);
     }
 
     /// <summary>

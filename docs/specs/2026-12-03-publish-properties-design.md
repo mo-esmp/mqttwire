@@ -19,6 +19,11 @@ written (section 6); the rest is for the owner to check here, and for its review
 is written. The owner accepted all of section 7 on 2026-12-03, and it was built as written; point
 4 of section 7 records what MQTTnet's broker does with a lifetime of 0.
 
+Amended since: [subscription identifiers](2026-12-12-subscription-identifiers-design.md), for
+issue #45, amends section 2 (subscription identifiers are no longer refused by a server that
+turns them on) and section 5.2 (a delivery can carry one, beside its properties and never among
+them). The text below is as it was approved.
+
 ## 1. Intent
 
 A PUBLISH in MQTT 5 carries, besides its topic and payload, the properties that make

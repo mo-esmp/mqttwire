@@ -693,6 +693,59 @@ public sealed class ServerAllocationTests
     }
 
     /// <summary>
+    /// Proves that a message of the host's own, sent through an <see cref="MqttTopicRouter"/> to three subscribers
+    /// whose subscriptions have Subscription Identifiers, allocates nothing in an optimized build, as it allocates
+    /// nothing to subscribers without: the identifier is read from the member's own word and written into the
+    /// rented buffer.
+    /// </summary>
+    [Fact]
+    public void RouterPublish_HostMessageToSubscribersWithIdentifiers_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection first, MqttWireConnection server) = Connect(connect: null);
+        MqttTopicRouter router = new();
+        TestConnection[] subscribers = [first, harness.Connect("c2"), harness.Connect("c3")];
+        foreach (TestConnection subscriber in subscribers)
+        {
+            router.Subscribe(subscriber.Connection.ShouldNotBeNull(), "a/b",
+                new MqttSubscribeOptions(MqttQoS.AtMostOnce, subscriptionIdentifier: 16_384)).ShouldBeTrue();
+        }
+
+        int taken = 0;
+        for (int i = 0; i < Iterations; i++)
+        {
+            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+        }
+
+        foreach (TestConnection subscriber in subscribers)
+        {
+            subscriber.Link.TakeWritten();
+        }
+
+        byte[] expected = Repeat(
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x80, 0x80, 0x01], s_hi), Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        taken.ShouldBe(2 * subscribers.Length * Iterations);
+        foreach (TestConnection subscriber in subscribers)
+        {
+            subscriber.Link.TakeWritten().ShouldBe(expected);
+        }
+
+        router.IsSubscribed(server, "a/b"u8).ShouldBeTrue();
+    }
+
+    /// <summary>
     /// Proves that a client's publish to a topic whose one subscription is a group, whose one member is the publisher
     /// left out, allocates nothing: the group has nobody to send to, so the payload is not copied.
     /// </summary>
@@ -1185,6 +1238,114 @@ public sealed class ServerAllocationTests
     }
 
     /// <summary>
+    /// Proves that a message sent with a Subscription Identifier, a lifetime and properties allocates nothing in an
+    /// optimized build when it is written at once: the identifier lies in the delivery's own word and is written
+    /// into the rented buffer.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithASubscriptionIdentifier_AllocatesNothing()
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MemoryLink link = connection.Link;
+        TimeSpan lifetime = TimeSpan.FromSeconds(60);
+        MqttMessageProperties properties = ServerPackets.EveryProperty;
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, lifetime, properties, 16_384);
+        }
+
+        link.TakeWritten();
+        byte[] expected = Repeat(
+        [
+            .. Hex.Parse("30 2C 00 03 61 2F 62 24 02 00 00 00 3C 0B 80 80 01"),
+            .. ServerPackets.EveryPropertyBytes,
+            0x68,
+            0x69,
+        ], Iterations);
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < Iterations; i++)
+        {
+            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, lifetime, properties, 16_384);
+        }
+
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        link.TakeWritten().ShouldBe(expected);
+    }
+
+    /// <summary>
+    /// Proves that a message sent with a Subscription Identifier that waits behind a held write allocates nothing in
+    /// an optimized build once the queue exists: the identifier lies in the waiting slot, which is no larger for it.
+    /// Each hold of 50 deliveries is started and released outside the measurement.
+    /// </summary>
+    [Fact]
+    public void TrySend_WithASubscriptionIdentifierBehindAHeldWrite_AllocatesNothingOnceTheQueueExists()
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MemoryLink link = connection.Link;
+        MqttMessageProperties properties = ServerPackets.EveryProperty;
+        byte[] withIdentifier = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0,
+            [0x0B, 0x07, .. ServerPackets.EveryPropertyBytes], "hi"u8);
+        byte[] hold = [.. ClientPackets.PublishQoS0, .. Repeat(withIdentifier, DeliveriesPerHold)];
+        byte[] expected = Repeat(hold, Iterations / DeliveriesPerHold);
+        SendBehindHeldWrites(connection, server, properties, subscriptionIdentifier: 7);
+        link.TakeWritten();
+
+        // Act
+        long allocated = SendBehindHeldWrites(connection, server, properties, subscriptionIdentifier: 7);
+
+        // Assert
+        AssertNothingAllocated(allocated);
+        link.TakeWritten().ShouldBe(expected);
+        server.GetCounts().WaitingDeliveries.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves a delivery of 200,000 bytes with a Subscription Identifier, written as a header and then in pieces
+    /// straight from the host's memory, allocates nothing in an optimized build. The first delivery's bytes are
+    /// checked whole; the link then only counts the writes, five for each delivery.
+    /// </summary>
+    [Fact]
+    public void TrySend_LargePayloadWithASubscriptionIdentifier_AllocatesNothing()
+    {
+        // Arrange
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        MemoryLink link = connection.Link;
+        byte[] payload = ServerPackets.Letters('x', LargePayloadLength);
+        SendIdentified(server, payload, times: 1);
+        link.TakeWritten().ShouldBe(
+            ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x07], payload));
+        link.DiscardsWritten = true;
+        SendIdentified(server, payload, Iterations);
+        int writesBefore = link.WriteCount;
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        SendIdentified(server, payload, Iterations);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        (link.WriteCount - writesBefore).ShouldBe(LargeDeliveryWrites * Iterations);
+        server.GetCounts().IsWriting.ShouldBeFalse();
+
+        static void SendIdentified(MqttWireConnection server, byte[] payload, int times)
+        {
+            for (int i = 0; i < times; i++)
+            {
+                server.TrySend(ServerHarness.Topic, payload, MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+                    properties: default, subscriptionIdentifier: 7);
+            }
+        }
+    }
+
+    /// <summary>
     /// Proves that receiving a PUBLISH with every property a host can read, and reading each in the host's
     /// <c>OnPublish</c>, allocates nothing in an optimized build: every reader is a view of the packet's bytes.
     /// </summary>
@@ -1621,11 +1782,15 @@ public sealed class ServerAllocationTests
     /// <param name="properties">
     /// The properties the measured sends carry; the default value for none.
     /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier the measured sends carry; 0, the default, for none, and the sends then go through
+    /// the overload that takes none.
+    /// </param>
     /// <returns>
     /// The bytes the measured sends allocated, together.
     /// </returns>
     private static long SendBehindHeldWrites(TestConnection connection, MqttWireConnection server,
-        MqttMessageProperties properties = default)
+        MqttMessageProperties properties = default, uint subscriptionIdentifier = 0)
     {
         long allocated = 0;
         for (int hold = 0; hold < Iterations / DeliveriesPerHold; hold++)
@@ -1635,8 +1800,11 @@ public sealed class ServerAllocationTests
             long before = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < DeliveriesPerHold; i++)
             {
-                server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, expiresIn: null,
-                    properties);
+                _ = subscriptionIdentifier == 0
+                    ? server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+                        properties)
+                    : server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, expiresIn: null,
+                        properties, subscriptionIdentifier);
             }
 
             allocated += GC.GetAllocatedBytesForCurrentThread() - before;

@@ -1,4 +1,6 @@
-﻿using MqttWire.Server;
+﻿using System.Runtime.CompilerServices;
+using MqttWire.Server;
+using MqttWire.Server.Internal;
 
 namespace MqttWire.Tests.Server;
 
@@ -59,6 +61,25 @@ public sealed class TopicRouterCostTests
     /// name of 22 bytes, its array of one member, and its slot among the topic's subscribers.
     /// </summary>
     private const int MaxBytesPerOwnGroup = 512;
+
+    /// <summary>
+    /// Proves that a member of a route is no larger for its Subscription Identifier: a slot is 16 bytes, the
+    /// connection, its entry's index and one word of options and identifier.
+    /// </summary>
+    [Fact]
+    public void RouteMember_WithTheSubscriptionIdentifier_Is16Bytes()
+    {
+        // Arrange
+        RouteMember member = new() { Options = new MqttSubscribeOptions(MqttQoS.ExactlyOnce, noLocal: true,
+            retainAsPublished: true, subscriptionIdentifier: 268_435_455).SubscriptionWord };
+
+        // Act
+        int size = Unsafe.SizeOf<RouteMember>();
+
+        // Assert
+        size.ShouldBe(16);
+        member.Options.ShouldBe(0xFFFF_FFFEu);
+    }
 
     /// <summary>
     /// Proves that 2,000 connected connections that subscribed to nothing leave the router empty, and that a

@@ -149,7 +149,8 @@ internal sealed class ReconnectHarness
     public static byte[] ConnAck(byte reasonCode) => [0x20, 0x03, 0x00, reasonCode, 0x00];
 
     /// <summary>
-    /// Builds the SUBSCRIBE the client writes for one filter, with no properties and no other option.
+    /// Builds the SUBSCRIBE the client writes for one filter, with no other option, and with no property but the
+    /// Subscription Identifier when it is given one.
     /// </summary>
     /// <param name="packetId">
     /// The packet identifier.
@@ -160,12 +161,34 @@ internal sealed class ReconnectHarness
     /// <param name="qos">
     /// The QoS asked for.
     /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier; 0, the default, for none.
+    /// </param>
     /// <returns>
     /// The packet.
     /// </returns>
-    public static byte[] Subscribe(ushort packetId, string filter, MqttQoS qos)
+    public static byte[] Subscribe(ushort packetId, string filter, MqttQoS qos, uint subscriptionIdentifier = 0)
     {
-        List<byte> packet = [0x82, (byte)(6 + filter.Length), (byte)(packetId >> 8), (byte)packetId, 0x00, 0x00, (byte)filter.Length];
+        List<byte> properties = [];
+        if (subscriptionIdentifier != 0)
+        {
+            // The property 0x0B and its value as a variable byte integer (MQTT 5, 1.5.5).
+            properties.Add(0x0B);
+            uint rest = subscriptionIdentifier;
+            do
+            {
+                byte digit = (byte)(rest & 0x7F);
+                rest >>= 7;
+                properties.Add(rest == 0 ? digit : (byte)(digit | 0x80));
+            }
+            while (rest != 0);
+        }
+
+        List<byte> packet =
+        [
+            0x82, (byte)(6 + properties.Count + filter.Length), (byte)(packetId >> 8), (byte)packetId,
+            (byte)properties.Count, .. properties, 0x00, (byte)filter.Length,
+        ];
         foreach (char c in filter)
         {
             packet.Add((byte)c);
@@ -330,13 +353,19 @@ internal sealed class ReconnectHarness
     /// <param name="packetId">
     /// The packet identifier the client uses for it.
     /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier to subscribe with; 0, the default, for none.
+    /// </param>
     /// <returns>
     /// A task that completes once the subscription is granted.
     /// </returns>
-    public async Task SubscribeAsync(MemoryLink link, string filter, MqttQoS qos, ushort packetId)
+    public async Task SubscribeAsync(MemoryLink link, string filter, MqttQoS qos, ushort packetId,
+        uint subscriptionIdentifier = 0)
     {
         int writes = link.WriteCount;
-        ValueTask<MqttRequestResult> subscribe = Client.SubscribeAsync(filter, qos);
+        ValueTask<MqttRequestResult> subscribe = subscriptionIdentifier == 0
+            ? Client.SubscribeAsync(filter, qos)
+            : Client.SubscribeAsync(filter, qos, subscriptionIdentifier);
         await link.WhenWrittenAsync(writes + 1);
         link.Deliver(SubAck(packetId, (byte)qos));
         (await subscribe.AsTask().WaitAsync(Timeout)).IsSuccess.ShouldBeTrue();

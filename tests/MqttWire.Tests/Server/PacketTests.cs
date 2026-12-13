@@ -242,6 +242,152 @@ public sealed class PacketTests
     }
 
     /// <summary>
+    /// Proves that with <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> on, the Subscription Identifier
+    /// of a SUBSCRIBE reaches the host in the options of every filter of the packet, beside each filter's own
+    /// options, at each length of the identifier's integer, and that the SUBACK is the one of a plain SUBSCRIBE.
+    /// </summary>
+    /// <param name="property">
+    /// The Subscription Identifier property as the client sends it.
+    /// </param>
+    /// <param name="identifier">
+    /// The identifier it says.
+    /// </param>
+    [Theory]
+    [InlineData("0B 01", 1u)]
+    [InlineData("0B 7F", 127u)]
+    [InlineData("0B 80 01", 128u)]
+    [InlineData("0B FF FF FF 7F", 268_435_455u)]
+    public void Subscribe_WithSubscriptionIdentifierAndTheOptionOn_HandsItToTheHostWithEveryFilter(string property,
+        uint identifier)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.SubscriptionIdentifiers = true);
+        List<uint> seen = [];
+        harness.Handler.Subscribe = (_, _, options) =>
+        {
+            seen.Add(options.SubscriptionIdentifier);
+            return MqttSubscribeResult.Granted(options.QoS);
+        };
+        TestConnection connection = harness.Connect();
+
+        // The second filter asks for QoS 0 with no-local: 0b0000_0100.
+        byte[] subscribe = ServerPackets.BuildSubscribe(packetIdentifier: 1, Hex.Parse(property),
+            [("a/b", (byte)1), ("c/#", (byte)0x04)]);
+
+        // Act
+        connection.Deliver(subscribe);
+
+        // Assert
+        connection.TakeWritten().ShouldBe(Hex.Parse("90 05 00 01 00 01 00"));
+        seen.ShouldBe([identifier, identifier]);
+        SubscribeCalls(harness).ShouldBe(
+        [
+            $"OnSubscribe c1 a/b q1 si={identifier}",
+            $"OnSubscribe c1 c/# q0 nl si={identifier}",
+        ]);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that with <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> on, a SUBSCRIBE without a
+    /// Subscription Identifier, alone or beside a user property, hands the host the identifier 0.
+    /// </summary>
+    /// <param name="properties">
+    /// The properties of the SUBSCRIBE.
+    /// </param>
+    [Theory]
+    [InlineData("")]
+    [InlineData("26 00 01 6B 00 01 76")]
+    public void Subscribe_WithoutSubscriptionIdentifierAndTheOptionOn_HandsTheHostNone(string properties)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.SubscriptionIdentifiers = true);
+        TestConnection connection = harness.Connect();
+        byte[] subscribe =
+            ServerPackets.BuildSubscribe(packetIdentifier: 1, Hex.Parse(properties), [("a/b", (byte)1)]);
+
+        // Act
+        connection.Deliver(subscribe);
+
+        // Assert
+        connection.TakeWritten().ShouldBe(ServerPackets.SubAckGrantedQoS1);
+        SubscribeCalls(harness).ShouldBe(["OnSubscribe c1 a/b q1"]);
+    }
+
+    /// <summary>
+    /// Proves what a SUBSCRIBE with a Subscription Identifier that MQTT does not allow is answered, whether
+    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> is on or off, and without the host: the value 0
+    /// and a second identifier are protocol errors, DISCONNECT 0x82 (MQTT 5, 3.8.2.1.2), and an integer that is cut
+    /// short or longer than four bytes is malformed, DISCONNECT 0x81.
+    /// </summary>
+    /// <param name="supported">
+    /// Whether the server supports subscription identifiers.
+    /// </param>
+    /// <param name="properties">
+    /// The properties of the SUBSCRIBE.
+    /// </param>
+    /// <param name="expected">
+    /// The reason code of the DISCONNECT.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(false, "0B 00", MqttReasonCode.ProtocolError)]
+    [InlineData(true, "0B 00", MqttReasonCode.ProtocolError)]
+    [InlineData(false, "0B 01 0B 02", MqttReasonCode.ProtocolError)]
+    [InlineData(true, "0B 01 0B 02", MqttReasonCode.ProtocolError)]
+    [InlineData(true, "0B 07 0B 07", MqttReasonCode.ProtocolError)]
+    [InlineData(false, "0B 80", MqttReasonCode.MalformedPacket)]
+    [InlineData(true, "0B 80", MqttReasonCode.MalformedPacket)]
+    [InlineData(true, "0B 80 80 80 80 01", MqttReasonCode.MalformedPacket)]
+    public async Task Subscribe_WithASubscriptionIdentifierMqttDoesNotAllow_ClosesWithoutTheHost(bool supported,
+        string properties, MqttReasonCode expected)
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(options => options.SubscriptionIdentifiers = supported);
+        TestConnection connection = harness.Connect();
+        byte[] subscribe =
+            ServerPackets.BuildSubscribe(packetIdentifier: 1, Hex.Parse(properties), [("a/b", (byte)1)]);
+
+        // Act
+        connection.Deliver(subscribe);
+        await connection.RunEnded();
+
+        // Assert
+        connection.TakeWritten().ShouldBe(ServerPackets.Disconnect(expected));
+        SubscribeCalls(harness).ShouldBeEmpty();
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a client's PUBLISH with a Subscription Identifier is a protocol error also when
+    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> is on: only a server sends one (MQTT 5,
+    /// 3.3.2.3.8). The connection closes with DISCONNECT 0x82 and the host is not handed the message.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Publish_WithSubscriptionIdentifierAndTheOptionOn_ClosesWith0x82()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options => options.SubscriptionIdentifiers = true);
+        TestConnection connection = harness.Connect();
+        byte[] publish = ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, packetIdentifier: 0,
+            properties: [0x0B, 0x01], payload: "hi"u8);
+
+        // Act
+        connection.Deliver(publish);
+        await connection.RunEnded();
+
+        // Assert
+        connection.TakeWritten().ShouldBe(ServerPackets.Disconnect(MqttReasonCode.ProtocolError));
+        harness.Handler.Calls.ShouldContain("OnClosed c1 ProtocolError");
+        PublishCalls(harness).ShouldBeEmpty();
+    }
+
+    /// <summary>
     /// Proves that the subscription options no-local, retain-as-published and retain handling reach the host as the
     /// client sent them, and that the client is answered as for a plain subscription: the options have no effect
     /// inside the server.

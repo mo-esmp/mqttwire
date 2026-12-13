@@ -42,10 +42,12 @@ internal struct RouteMember
 
     /// <summary>
     /// In a connection's slot, what the subscription keeps of its options
-    /// (<see cref="MqttSubscribeOptions.SubscriptionBits"/>): the QoS it was granted in bits 0 and 1, No Local in bit
-    /// 2 and Retain As Published in bit 3. Subscribing again replaces it in place: it is one byte, so a reader sees
-    /// the old options or the new ones, never the QoS of one subscribe with an option of another. In a group's slot:
-    /// 0, unused.
+    /// (<see cref="MqttSubscribeOptions.SubscriptionWord"/>): the QoS it was granted in bits 0 and 1, No Local in bit
+    /// 2, Retain As Published in bit 3, and its Subscription Identifier in bits 4 to 31, 0 for none. Subscribing
+    /// again replaces it in place: it is one aligned word, written and read in one step, so a reader sees the old
+    /// subscribe or the new one, never the QoS or an option of one subscribe with the identifier of another. It
+    /// takes the four bytes the slot had spare behind <see cref="EntryIndex"/>, so a member is no larger for its
+    /// identifier. In a group's slot: 0, unused.
     /// </summary>
-    public byte Options;
+    public uint Options;
 }
