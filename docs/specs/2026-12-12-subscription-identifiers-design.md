@@ -218,9 +218,11 @@ public sealed partial class MqttWireConnection
   bytes), with the topic, the payload and the properties; the same sum decides `TooLarge`, and
   the packet with the identifier is measured against MQTT's and the client's Maximum Packet
   Size. So the header asked for is still the delivery's charge without its payload, plus the 18
-  bytes of `ServerLimits.MaxPublishFramingBytes`. The longest topic with a five-byte identifier
-  gives a header of 65,541 bytes, held in 131,072, as a header with properties is (publish
-  properties' design, 5.3).
+  bytes of `ServerLimits.MaxPublishFramingBytes`. The longest topic, 65,526 bytes, with a
+  five-byte identifier gives a header of 65,538 bytes at QoS 0 without a lifetime (the fixed
+  header 4, the topic's length 2, the property length 1), and of 65,545 at most, with a packet
+  identifier and a Message Expiry Interval; either is held in 131,072, as a header with
+  properties is (publish properties' design, 5.3).
 - **A waiting message keeps it in the 40 bytes it has** (section 4): `PendingDelivery` packs the
   QoS, the retain flag and the identifier into one `uint`.
 - **The host attaches only what the client gave** for the subscription that matched: another

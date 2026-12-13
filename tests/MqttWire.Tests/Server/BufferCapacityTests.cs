@@ -203,21 +203,37 @@ public sealed class BufferCapacityTests
     /// 65,538 bytes, the charge and 7 bytes of framing (the fixed header 4, the topic's length 2, the property
     /// length 1), within <see cref="ServerLimits.MaxPublishFramingBytes"/>; and since that is over the 65,536 bytes
     /// the header of a PUBLISH without properties fits, the array that holds it is 131,072 bytes, the next power of
-    /// two.
+    /// two. At QoS 2 with a lifetime, the largest header of such a delivery, the packet identifier adds 2 bytes and
+    /// the Message Expiry Interval 5, which is written anew and not charged: 65,545 bytes, in the same array.
     /// </summary>
-    [Fact]
-    public void TrySend_LongestTopicWithAFiveByteSubscriptionIdentifier_HeaderIsHeldInTheNextPowerOfTwo()
+    /// <param name="qos">
+    /// The QoS of the delivery.
+    /// </param>
+    /// <param name="withLifetime">
+    /// Whether the delivery has a lifetime, of one minute.
+    /// </param>
+    /// <param name="header">
+    /// The size the header is asked for at, in bytes.
+    /// </param>
+    [Theory]
+    [InlineData(MqttQoS.AtMostOnce, false, 65_538)]
+    [InlineData(MqttQoS.ExactlyOnce, true, 65_545)]
+    public void TrySend_LongestTopicWithAFiveByteSubscriptionIdentifier_HeaderIsHeldInTheNextPowerOfTwo(MqttQoS qos,
+        bool withLifetime, int header)
     {
         // Arrange
         ServerHarness harness = ServerHarness.Create();
         TestConnection connection = harness.Connect();
         MqttWireConnection server = connection.Connection.ShouldNotBeNull();
         byte[] topic = ServerPackets.Letters('t', ServerLimits.MaxTopicBytes);
+        byte[] properties = withLifetime
+            ? [0x02, 0x00, 0x00, 0x00, 0x3C, 0x0B, 0xFF, 0xFF, 0xFF, 0x7F]
+            : [0x0B, 0xFF, 0xFF, 0xFF, 0x7F];
         connection.Link.HoldWrites();
 
         // Act
-        MqttSendResult result = server.TrySend(MqttTopic.Create(topic), ReadOnlyMemory<byte>.Empty,
-            MqttQoS.AtMostOnce, retain: false, expiresIn: null, properties: default,
+        MqttSendResult result = server.TrySend(MqttTopic.Create(topic), ReadOnlyMemory<byte>.Empty, qos,
+            retain: false, expiresIn: withLifetime ? TimeSpan.FromMinutes(1) : null, properties: default,
             subscriptionIdentifier: 268_435_455);
         long charged = server.GetCounts().OutgoingBytes;
         connection.CompleteHeldWrites();
@@ -225,9 +241,9 @@ public sealed class BufferCapacityTests
         // Assert
         result.ShouldBe(MqttSendResult.Taken);
         charged.ShouldBe(ServerLimits.MaxTopicBytes + 5);
-        connection.TakeWritten().ShouldBe(ServerPackets.BuildPublish(MqttQoS.AtMostOnce, topic, packetIdentifier: 0,
-            [0x0B, 0xFF, 0xFF, 0xFF, 0x7F], payload: []));
-        harness.Pool.LargestRent.ShouldBe(65_538);
+        connection.TakeWritten().ShouldBe(ServerPackets.BuildPublish(qos, topic,
+            packetIdentifier: (ushort)(qos == MqttQoS.AtMostOnce ? 0 : 1), properties, payload: []));
+        harness.Pool.LargestRent.ShouldBe(header);
         harness.Pool.LargestRent.ShouldBeLessThanOrEqualTo((int)charged + ServerLimits.MaxPublishFramingBytes);
         harness.Pool.LargestArray.ShouldBe(131_072);
         harness.Pool.Outstanding.ShouldBe(0);
