@@ -160,12 +160,10 @@ public sealed class ReconnectAuthenticationTests
 
         // Act
         WeakReference<MqttConnectAck> result = await StartAndDropAsync(harness);
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        GC.Collect();
 
-        // Assert
-        result.TryGetTarget(out _).ShouldBeFalse();
+        // Assert: the client's run may still be on its way out of the method that held the CONNACK, so collect
+        // until it is.
+        (await result.IsCollectedWithinLimit()).ShouldBeTrue();
         harness.Log.Events.ShouldBe(["connected first"]);
         await harness.StopAsync();
     }

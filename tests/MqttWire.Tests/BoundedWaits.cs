@@ -1,4 +1,7 @@
-﻿namespace MqttWire.Tests;
+﻿using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+namespace MqttWire.Tests;
 
 /// <summary>
 /// Bounds the waits of the tests, so that a run that never ends fails its test with a timeout instead of hanging the
@@ -81,5 +84,60 @@ internal static class BoundedWaits
         {
             throw new TimeoutException($"{what} did not end within {Limit.TotalSeconds} seconds.");
         }
+    }
+
+    /// <summary>
+    /// Waits until an object that the caller no longer references has been collected, at most <see cref="Limit"/>.
+    /// It collects more than once, with a short pause between: the thread that handed the object over may still be
+    /// on its way out of the method that held it when the caller is already here.
+    /// </summary>
+    /// <typeparam name="T">
+    /// The type of the object.
+    /// </typeparam>
+    /// <param name="reference">
+    /// The weak reference to the object.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> once the object has been collected; <see langword="false"/> when something still
+    /// held it after <see cref="Limit"/>.
+    /// </returns>
+    public static async Task<bool> IsCollectedWithinLimit<T>(this WeakReference<T> reference)
+        where T : class
+    {
+        long started = Stopwatch.GetTimestamp();
+        while (IsAliveAfterCollecting(reference))
+        {
+            if (Stopwatch.GetElapsedTime(started) > Limit)
+            {
+                return false;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(10));
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Collects, and says whether the object is still there. In a method of its own that is not inlined, so that
+    /// the reference the question itself takes is gone before the next collection.
+    /// </summary>
+    /// <typeparam name="T">
+    /// The type of the object.
+    /// </typeparam>
+    /// <param name="reference">
+    /// The weak reference to the object.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the object survived the collection.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsAliveAfterCollecting<T>(WeakReference<T> reference)
+        where T : class
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        return reference.TryGetTarget(out _);
     }
 }

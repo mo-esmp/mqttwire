@@ -830,12 +830,9 @@ public sealed class AuthenticationTests
 
         // Act
         WeakReference<MqttConnectAck> result = await ConnectAndDropAsync(harness);
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        GC.Collect();
 
-        // Assert
-        result.TryGetTarget(out _).ShouldBeFalse();
+        // Assert: the read loop may still be on its way out of the CONNACK's handling, so collect until it is.
+        (await result.IsCollectedWithinLimit()).ShouldBeTrue();
         harness.Client.IsConnected.ShouldBeTrue();
     }
 
