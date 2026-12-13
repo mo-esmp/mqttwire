@@ -44,6 +44,18 @@ internal readonly ref struct ConnAckFields
     public ushort? ServerKeepAlive { get; init; }
 
     /// <summary>
+    /// The Authentication Method property as UTF-8 bytes, which ends enhanced authentication (MQTT 5, 4.12), or
+    /// empty, the default, to write none. The encoder refuses bytes that are not well-formed UTF-8.
+    /// </summary>
+    public ReadOnlySpan<byte> AuthenticationMethod { get; init; }
+
+    /// <summary>
+    /// The Authentication Data property, or empty, the default, to write none. The standard forbids it without an
+    /// Authentication Method, so the encoder refuses that.
+    /// </summary>
+    public ReadOnlySpan<byte> AuthenticationData { get; init; }
+
+    /// <summary>
     /// The Reason String property, or <see langword="null"/> to write none.
     /// </summary>
     public string? ReasonString { get; init; }

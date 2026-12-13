@@ -31,6 +31,32 @@ internal sealed class ReceiveBuffer(ArrayPool<byte> pool, int maxPacketBytes)
     private int _end;
 
     /// <summary>
+    /// How much of what leaves the buffer is cleared first; see <see cref="ClearWhatLeaves"/>.
+    /// </summary>
+    private Clearing _clearing;
+
+    /// <summary>
+    /// How much of what leaves the buffer is cleared first.
+    /// </summary>
+    private enum Clearing : byte
+    {
+        /// <summary>
+        /// Nothing: the state of every buffer but one that reads an authentication exchange.
+        /// </summary>
+        Nothing,
+
+        /// <summary>
+        /// Every packet consumed, what a move of the bytes leaves behind, and every array returned.
+        /// </summary>
+        Everything,
+
+        /// <summary>
+        /// As <see cref="Everything"/>, until the next packet is consumed; then <see cref="Nothing"/>.
+        /// </summary>
+        UntilConsumed,
+    }
+
+    /// <summary>
     /// Gets the number of bytes buffered and not yet consumed.
     /// </summary>
     public int Count => _end - _start;
@@ -115,12 +141,45 @@ internal sealed class ReceiveBuffer(ArrayPool<byte> pool, int maxPacketBytes)
         _array.AsSpan(start: _start, length: header.TotalLength);
 
     /// <summary>
-    /// Drops a handled packet from the start of the buffered bytes.
+    /// Drops a handled packet from the start of the buffered bytes, cleared first when the buffer clears what
+    /// leaves it.
     /// </summary>
     /// <param name="length">
     /// The packet's total length.
     /// </param>
-    public void Consume(int length) => _start += length;
+    public void Consume(int length)
+    {
+        if (_clearing != Clearing.Nothing)
+        {
+            _array.AsSpan(start: _start, length: length).Clear();
+            if (_clearing == Clearing.UntilConsumed)
+            {
+                _clearing = Clearing.Nothing;
+            }
+        }
+
+        _start += length;
+    }
+
+    /// <summary>
+    /// Makes the buffer clear what leaves it, from now on: every packet consumed, what a move of the bytes leaves
+    /// behind, and every array before it goes back to the pool, which hands an array to its next renter as it is.
+    /// For the packets of an authentication exchange, which carry authentication data (design 6.8, rule 7).
+    /// </summary>
+    public void ClearWhatLeaves() => _clearing = Clearing.Everything;
+
+    /// <summary>
+    /// Ends what <see cref="ClearWhatLeaves"/> began once the packet being handled, the last of the exchange, has
+    /// been consumed: that packet is still cleared, and nothing after it. It does nothing for a buffer that clears
+    /// nothing.
+    /// </summary>
+    public void StopClearingAfterThisPacket()
+    {
+        if (_clearing == Clearing.Everything)
+        {
+            _clearing = Clearing.UntilConsumed;
+        }
+    }
 
     /// <summary>
     /// Moves what is left of an incomplete packet to the start of the array, or returns the array when nothing is
@@ -139,8 +198,15 @@ internal sealed class ReceiveBuffer(ArrayPool<byte> pool, int maxPacketBytes)
             return;
         }
 
-        _array.AsSpan(start: _start, length: Count).CopyTo(destination: _array);
-        _end = Count;
+        int count = Count;
+        _array.AsSpan(start: _start, length: count).CopyTo(destination: _array);
+        if (_clearing != Clearing.Nothing)
+        {
+            // What the move left behind the bytes: the end of a packet that is not whole yet.
+            _array.AsSpan(start: count, length: _end - count).Clear();
+        }
+
+        _end = count;
         _start = 0;
     }
 
@@ -156,8 +222,26 @@ internal sealed class ReceiveBuffer(ArrayPool<byte> pool, int maxPacketBytes)
         _end = 0;
         if (array is not null)
         {
-            pool.Return(array: array);
+            Return(array: array);
         }
+    }
+
+    /// <summary>
+    /// Returns an array to the pool, cleared first when the buffer clears what leaves it. It is cleared here and
+    /// not by the pool, which need not clear what it is asked to; and all of it, since a read that ended with an
+    /// error may have placed bytes it did not report.
+    /// </summary>
+    /// <param name="array">
+    /// The array.
+    /// </param>
+    private void Return(byte[] array)
+    {
+        if (_clearing != Clearing.Nothing)
+        {
+            array.AsSpan().Clear();
+        }
+
+        pool.Return(array: array);
     }
 
     /// <summary>
@@ -177,6 +261,6 @@ internal sealed class ReceiveBuffer(ArrayPool<byte> pool, int maxPacketBytes)
         _array = bigger;
         _start = 0;
         _end = count;
-        pool.Return(array: old);
+        Return(array: old);
     }
 }

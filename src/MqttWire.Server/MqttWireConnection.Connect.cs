@@ -31,7 +31,10 @@ public sealed partial class MqttWireConnection
     /// the connection Active with the send path reserved for its CONNACK, and writes the CONNACK as the send path's
     /// first write. A refusal anywhere is answered with a CONNACK carrying its code, then the close. The read buffer
     /// goes back to the pool before the host is asked unless bytes lie behind the CONNECT (plan decision 8); then it
-    /// is kept for the loop, which handles them after the CONNACK. Every other way out returns it.
+    /// is kept for the loop, which handles them after the CONNACK. Every other way out returns it. For a CONNECT
+    /// that names an Authentication Method, the host's answer may take several steps, each a challenge the client
+    /// answers (<see cref="AuthenticateAsync"/>); the buffer is then rented for each answer and returned behind it
+    /// in the same way.
     /// </summary>
     /// <remarks>
     /// No byte of the CONNECT goes back to the pool, which hands an array to its next renter as it is, the password
@@ -39,8 +42,9 @@ public sealed partial class MqttWireConnection
     /// and what the host is given has been copied out of it, whether it was accepted, refused or malformed, so a
     /// buffer kept for the packets behind it holds none of it while the host decides; the array a growth leaves is
     /// cleared (<see cref="FrameConnect"/>); and a phase that ends without an Active connection, which may hold
-    /// part of a CONNECT that never completed, clears the whole array before it returns it. This is the connect
-    /// phase's alone: the read loop of an Active connection clears nothing.
+    /// part of a CONNECT that never completed, clears the whole array before it returns it. The AUTH packets of an
+    /// authentication exchange, which hold its data, are treated as the CONNECT is (<see cref="FrameAuth"/>). This
+    /// is the connect phase's alone: the read loop of an Active connection clears nothing.
     /// </remarks>
     /// <returns>
     /// <see langword="true"/> when the connection is Active and the loop is to run; <see langword="false"/> when
@@ -74,6 +78,7 @@ public sealed partial class MqttWireConnection
                 _readBuffer.Return(_server.Pool);
             }
 
+            string? authenticationMethod = request.AuthenticationMethod;
             MqttConnectResult? accepted = await AuthenticateAsync(request).ConfigureAwait(false);
             if (accepted is not { } result)
             {
@@ -96,7 +101,7 @@ public sealed partial class MqttWireConnection
                 return false;
             }
 
-            SendAcceptingConnAck(result, announceKeepAlive);
+            SendAcceptingConnAck(result, authenticationMethod, announceKeepAlive);
 
             // A CONNACK whose write failed at once has moved the connection on to Closing.
             active = _state == ConnectionState.Active;
@@ -118,15 +123,29 @@ public sealed partial class MqttWireConnection
     /// (<see cref="ReportResumed"/>).
     /// </summary>
     /// <param name="result">
-    /// The host's acceptance, whose user properties the CONNACK carries.
+    /// The host's acceptance, whose user properties the CONNACK carries, and whose Authentication Data when the
+    /// CONNECT named a method.
+    /// </param>
+    /// <param name="authenticationMethod">
+    /// The Authentication Method the CONNECT named, which the CONNACK then names too (MQTT-4.12.0-5), or
+    /// <see langword="null"/> when it named none.
     /// </param>
     /// <param name="announceKeepAlive">
     /// Whether the CONNACK carries Server Keep Alive.
     /// </param>
-    private void SendAcceptingConnAck(in MqttConnectResult result, bool announceKeepAlive)
+    private void SendAcceptingConnAck(in MqttConnectResult result, string? authenticationMethod, bool announceKeepAlive)
     {
+        // The method is at most MaxAuthenticationMethodBytes of UTF-8, which the CONNECT's check saw to.
+        Span<byte> method = stackalloc byte[authenticationMethod is null ? 0 : ServerLimits.MaxAuthenticationMethodBytes];
+        if (authenticationMethod is not null)
+        {
+            method = method[..Encoding.UTF8.GetBytes(authenticationMethod, method)];
+        }
+
         SendConnAck(new ConnAckFields
         {
+            AuthenticationMethod = method,
+            AuthenticationData = authenticationMethod is null ? default : result.AuthenticationData.Span,
             ReasonCode = MqttReasonCode.Success,
             SessionPresent = SessionPresent,
             SessionExpiryInterval = GetConnAckSessionExpiry(),
@@ -176,7 +195,7 @@ public sealed partial class MqttWireConnection
         _clientMaxPacketSize = properties.TryGetInteger(PropertyId.MaximumPacketSize, out uint maximumPacketSize)
             ? (int)Math.Min(maximumPacketSize, int.MaxValue)
             : int.MaxValue;
-        code = CheckConnect(connect, out string? reasonString);
+        code = CheckConnect(connect, _server.Options.EnhancedAuthentication, out string? reasonString);
         if (code != MqttReasonCode.Success)
         {
             RefuseConnect(code, reasonString);
@@ -229,10 +248,17 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// Applies MqttWire's own checks to a CONNECT the codec accepted, in the order of design 6.6: authentication,
     /// the Will, the client's Maximum Packet Size, the client id. Receive Maximum 0 and Maximum Packet Size 0 need
-    /// no check here: the codec already answers both with protocol error.
+    /// no check here: the codec already answers both with protocol error. An Authentication Method is refused with
+    /// 0x8C unless the host takes part in enhanced authentication, and then too when it is empty or longer than
+    /// <see cref="ServerLimits.MaxAuthenticationMethodBytes"/>; Authentication Data comes with a method only, which
+    /// the codec has checked.
     /// </summary>
     /// <param name="connect">
     /// The decoded CONNECT.
+    /// </param>
+    /// <param name="enhancedAuthentication">
+    /// <see cref="MqttWireServerOptions.EnhancedAuthentication"/>: whether a CONNECT with an Authentication Method
+    /// may reach the host.
     /// </param>
     /// <param name="reasonString">
     /// The reason string the refusing CONNACK carries, or <see langword="null"/> for none.
@@ -241,11 +267,13 @@ public sealed partial class MqttWireConnection
     /// <see cref="MqttReasonCode.Success"/> when the CONNECT may go to the host; otherwise the reason code the
     /// CONNACK refuses it with.
     /// </returns>
-    private static MqttReasonCode CheckConnect(in ConnectPacket connect, out string? reasonString)
+    private static MqttReasonCode CheckConnect(in ConnectPacket connect, bool enhancedAuthentication,
+        out string? reasonString)
     {
         reasonString = null;
         PropertyBlock properties = connect.Properties;
-        if (properties.Contains(PropertyId.AuthenticationMethod) || properties.Contains(PropertyId.AuthenticationData))
+        if (properties.TryGetBytes(PropertyId.AuthenticationMethod, out ReadOnlySpan<byte> method)
+            && (!enhancedAuthentication || method.IsEmpty || method.Length > ServerLimits.MaxAuthenticationMethodBytes))
         {
             return MqttReasonCode.BadAuthenticationMethod;
         }
@@ -314,8 +342,9 @@ public sealed partial class MqttWireConnection
     }
 
     /// <summary>
-    /// Creates the request for the host, with copies of the user name, the password and the user properties, so
-    /// that nothing in it points into the read buffer.
+    /// Creates the request for the host, with copies of the user name, the password, the user properties and, when
+    /// the CONNECT names one, the Authentication Method and its data, so that nothing in it points into the read
+    /// buffer.
     /// </summary>
     /// <param name="connect">
     /// The decoded CONNECT; its client id is already in <see cref="ClientId"/>.
@@ -338,13 +367,20 @@ public sealed partial class MqttWireConnection
         IPAddress? address = RunningContext.Connection.RemoteIpAddress;
         IPEndPoint? remoteEndPoint =
             address is null ? null : new IPEndPoint(address, RunningContext.Connection.RemotePort);
-        return new MqttConnectRequest(ClientId, userName, password,
+        MqttConnectRequest request = new(ClientId, userName, password,
             userProperties ?? (IReadOnlyList<MqttWireUserProperty>)[], remoteEndPoint, RunningContext.Request.IsHttps,
             RunningContext)
         {
             CleanStart = _cleanStart,
             SessionExpiryInterval = TimeSpan.FromSeconds(_askedSessionExpiry),
+            AuthenticationMethod = connect.Properties.GetString(PropertyId.AuthenticationMethod),
         };
+        if (request.AuthenticationMethod is not null)
+        {
+            request.SetAuthenticationStep(connect.Properties.GetBytes(PropertyId.AuthenticationData), state: null);
+        }
+
+        return request;
     }
 
     /// <summary>
@@ -352,7 +388,13 @@ public sealed partial class MqttWireConnection
     /// with a token that fires at the authentication deadline or when the request is aborted. The cancellation
     /// source exists only for this call. A refusal, a handler that throws, the deadline, the server's stop and an
     /// abort each begin the close here: CONNACK with the host's code, <c>0x83</c>, <c>0x88</c>, <c>0x8B</c>, and
-    /// nothing, respectively. When the server is stopping already (the stop's walk, which ends this connection, has
+    /// nothing, respectively. A host that answers a CONNECT with an Authentication Method with a challenge
+    /// (<see cref="MqttConnectResult.Continue"/>) is asked again when the client has answered it
+    /// (<see cref="ChallengeAsync"/>), with the same request and the same token, for as many steps as the host
+    /// takes, at most <see cref="ServerLimits.MaxAuthenticationChallenges"/>: the connection stays Authenticating,
+    /// and the one deadline, measured from the CONNECT, covers the whole exchange. A mistake of the host's that MQTT
+    /// cannot carry, a challenge or authentication data for a client that named no method, or one challenge too
+    /// many, is treated as a handler that threw. When the server is stopping already (the stop's walk, which ends this connection, has
     /// begun but has not reached it yet), the host is not asked: CONNACK <c>0x8B</c>, or the walk's abort, whichever
     /// comes first. <see cref="MqttWireServerOptions.MaxConnections"/> is not looked at here but in the admission
     /// step, after the host has accepted: a refusal that depended on the client id before authentication would tell
@@ -388,45 +430,129 @@ public sealed partial class MqttWireConnection
             return null;
         }
 
+        int challenges = 0;
+        while (true)
+        {
+            MqttConnectResult? answer = await AskHostAsync(request, token).ConfigureAwait(false);
+            if (answer is not { } result)
+            {
+                return null;
+            }
+
+            if (!result.IsContinue)
+            {
+                ReleaseAuthentication();
+                return EndAuthentication(request, result) ? result : null;
+            }
+
+            // The host goes on: the client answers the challenge, and the host is asked again with what it sent.
+            if (!await ChallengeAsync(request, result, challenges, token).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            challenges++;
+        }
+    }
+
+    /// <summary>
+    /// Asks the host's <see cref="IMqttWireHandler.OnConnectAsync"/> once, and waits for its answer for no longer
+    /// than the token of the Authenticating state allows. A host that answers at once costs no task. When the token
+    /// fires first, the close begins as <see cref="RefuseUnanswered"/> has it, with CONNACK <c>0x88</c> at the
+    /// deadline, and a host task still running is observed later; a host that throws begins it with <c>0x83</c>
+    /// (<see cref="RefuseHostFault"/>). In both cases the cancellation source has been released.
+    /// </summary>
+    /// <param name="request">
+    /// The request for the host.
+    /// </param>
+    /// <param name="token">
+    /// The token of the Authenticating state.
+    /// </param>
+    /// <returns>
+    /// The host's answer, which may be a challenge; <see langword="null"/> when the host did not answer or threw,
+    /// and the close has begun.
+    /// </returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<MqttConnectResult?> AskHostAsync(MqttConnectRequest request, CancellationToken token)
+    {
         Task<MqttConnectResult>? pending = null;
-        MqttConnectResult result;
         try
         {
             ValueTask<MqttConnectResult> answer = _server.Handler.OnConnectAsync(request, token);
             if (answer.IsCompleted)
             {
                 // A host that answers at once: completes here, without a task.
-                result = await answer.ConfigureAwait(false);
+                return await answer.ConfigureAwait(false);
             }
-            else
-            {
-                pending = answer.AsTask();
-                result = await pending.WaitAsync(token).ConfigureAwait(false);
-            }
+
+            pending = answer.AsTask();
+            return await pending.WaitAsync(token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             ReleaseAuthentication();
-            RefuseUnanswered(pending);
+            if (pending is not null)
+            {
+                ObserveLateResult(pending);
+            }
+
+            RefuseUnanswered(CloseCause.AuthenticationTimedOut, MqttReasonCode.ServerUnavailable);
             return null;
         }
         catch (Exception exception)
         {
             ReleaseAuthentication();
-            BeginClose(CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError, reasonString: null);
-            LogEnd(CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError, payloadLength: 0,
-                nameof(IMqttWireHandler.OnConnectAsync), exception);
+            RefuseHostFault(exception);
             return null;
         }
+    }
 
-        ReleaseAuthentication();
+    /// <summary>
+    /// Acts on the host's last answer to a CONNECT, an acceptance or a refusal: a refusal begins the close with a
+    /// CONNACK that carries its code, and so does an acceptance with authentication data for a client that named no
+    /// method, the host's mistake, with <c>0x83</c>.
+    /// </summary>
+    /// <param name="request">
+    /// The request the host answered.
+    /// </param>
+    /// <param name="result">
+    /// The host's answer; not a challenge.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the client is accepted and the admission step follows; <see langword="false"/>
+    /// when the close has begun.
+    /// </returns>
+    private bool EndAuthentication(MqttConnectRequest request, in MqttConnectResult result)
+    {
         if (!result.IsAccepted)
         {
             BeginClose(CloseCause.RefusedByHost, result.ReasonCode, result.ReasonString);
-            return null;
+            return false;
         }
 
-        return result;
+        if (request.AuthenticationMethod is null && !result.AuthenticationData.IsEmpty)
+        {
+            RefuseHostFault(new InvalidOperationException(
+                "MqttConnectResult.Accept was given authentication data for a CONNECT that named no authentication method."));
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Begins the close of a connection whose host's <see cref="IMqttWireHandler.OnConnectAsync"/> threw, or gave an
+    /// answer that MQTT cannot carry, with CONNACK <c>0x83</c>, and logs it as an error that names the method
+    /// (event 15).
+    /// </summary>
+    /// <param name="exception">
+    /// What the host threw, or what describes its mistake.
+    /// </param>
+    private void RefuseHostFault(Exception exception)
+    {
+        BeginClose(CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError, reasonString: null);
+        LogEnd(CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError, payloadLength: 0,
+            nameof(IMqttWireHandler.OnConnectAsync), exception);
     }
 
     /// <summary>
@@ -592,25 +718,25 @@ public sealed partial class MqttWireConnection
     }
 
     /// <summary>
-    /// Ends a connection whose host did not answer before its token fired. Three causes cancel the token, told apart
-    /// in this order: the request was aborted, and the close begins alone, since no CONNACK can reach the client;
-    /// the server is stopping, and the close begins with CONNACK 0x8B; otherwise the authentication deadline passed,
-    /// and the close begins with CONNACK 0x88. A host task still running is observed later. What tells an abort from
-    /// the other two is the request's own token: only the sweep, the stop and an abort cancel the linked source, and
-    /// an abort cancels the request's token before the linked one. When the request is aborted after the deadline
-    /// or the stop fired but before this runs, the socket is gone and no CONNACK is written either; when the stop
-    /// begins after the deadline fired but before this runs, the CONNACK carries 0x8B.
+    /// Ends a connection whose host, or whose client in an authentication exchange, did not answer before the
+    /// token of the Authenticating state fired. Three causes cancel the token, told apart in this order: the request
+    /// was aborted, and the close begins alone, since no CONNACK can reach the client; the server is stopping, and
+    /// the close begins with CONNACK 0x8B; otherwise the authentication deadline passed, and the close begins with
+    /// the caller's cause and code: CONNACK 0x88 when the host did not answer, 0x82 when the client did not. What
+    /// tells an abort from the other two is the request's own token: only the sweep, the stop and an abort cancel
+    /// the linked source, and an abort cancels the request's token before the linked one. When the request is
+    /// aborted after the deadline or the stop fired but before this runs, the socket is gone and no CONNACK is
+    /// written either; when the stop begins after the deadline fired but before this runs, the CONNACK carries 0x8B.
+    /// A close that finds a challenge still being written aborts the link instead of writing, as every close does.
     /// </summary>
-    /// <param name="pending">
-    /// The host's task, or <see langword="null"/> when the host answered at once (with a cancellation).
+    /// <param name="deadlineCause">
+    /// Why the connection ends when it is the deadline that passed.
     /// </param>
-    private void RefuseUnanswered(Task<MqttConnectResult>? pending)
+    /// <param name="deadlineCode">
+    /// The reason code of the CONNACK then.
+    /// </param>
+    private void RefuseUnanswered(CloseCause deadlineCause, MqttReasonCode deadlineCode)
     {
-        if (pending is not null)
-        {
-            ObserveLateResult(pending);
-        }
-
         if (RunningContext.RequestAborted.IsCancellationRequested)
         {
             BeginClose(CloseCause.ConnectionLost, MqttReasonCode.Success, reasonString: null);
@@ -622,7 +748,7 @@ public sealed partial class MqttWireConnection
             return;
         }
 
-        BeginClose(CloseCause.AuthenticationTimedOut, MqttReasonCode.ServerUnavailable, reasonString: null);
+        BeginClose(deadlineCause, deadlineCode, reasonString: null);
     }
 
     /// <summary>

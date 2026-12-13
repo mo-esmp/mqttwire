@@ -1,4 +1,5 @@
-﻿using MqttWire.Client;
+﻿using System.Diagnostics.CodeAnalysis;
+using MqttWire.Client;
 using MqttWire.Codec;
 using MqttWire.Link;
 
@@ -139,11 +140,18 @@ public sealed partial class MqttWireClient
             // link holds already is read before the CONNECT is encoded. The first connection of a session starts
             // clean; every later one asks to resume (the design of sessions, 5.1).
             _resuming = Session?.HasConnected == true;
+            if (_authenticationMethod is not null)
+            {
+                // The server's challenges and its CONNACK carry authentication data: no array that held one goes
+                // back to the pool with it (design 6.8, rule 7). Set before the read loop, which alone uses the
+                // buffer, starts.
+                _receive.ClearWhatLeaves();
+            }
+
             _ = ReadLoopAsync(link);
             byte[] connect = RentConnect(out int length);
 
-            // Not awaited: a failed write ends the connection, and the read loop then fails the connect.
-            Send(connect, length, SendKind.Connect);
+            SendHandshake(connect, length);
             return await result.Task.ConfigureAwait(false);
         }
         finally
@@ -201,6 +209,8 @@ public sealed partial class MqttWireClient
             MaximumPacketSize = (uint)Options.MaxIncomingPacketBytes,
             ResumeSession = _resuming,
             SessionExpiryInterval = Session?.ExpirySeconds,
+            AuthenticationMethod = _authenticationMethod,
+            AuthenticationData = _authenticationMethod is null ? default : Options.AuthenticationData.Span,
         };
         byte[] buffer = _pool.Rent(ConnectCodec.GetSize(fields));
         length = ConnectCodec.Write(buffer, fields);
@@ -241,7 +251,9 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Handles the first packet of the connection, which must be a CONNACK that accepts it or refuses it.
+    /// Handles a packet that comes before the connection is accepted: a CONNACK that accepts it or refuses it, or,
+    /// for a client that named an Authentication Method, a challenge of the server's before it
+    /// (<see cref="HandleChallenge"/>).
     /// </summary>
     /// <param name="header">
     /// The packet's fixed header.
@@ -255,15 +267,21 @@ public sealed partial class MqttWireClient
     /// <returns>
     /// <see cref="EndStep.None"/> when the connection is accepted (the connect completes now), or when another
     /// reason ended it first; <see cref="EndStep.Close"/> for a refusal this call recorded;
-    /// <see cref="EndStep.DisconnectAndClose"/> for a packet that is not CONNACK, a malformed CONNACK, or one with
-    /// Session Present or a reason code that is neither success nor a refusal.
+    /// <see cref="EndStep.DisconnectAndClose"/> for a packet that is not CONNACK, a malformed CONNACK, one with
+    /// Session Present or a reason code that is neither success nor a refusal, or one that accepts a client that
+    /// named an Authentication Method without naming the same; <see cref="EndStep.DisconnectRecorded"/> when the
+    /// application's <see cref="MqttWireClientOptions.OnAuthenticated"/> did not accept the server's last word and
+    /// this call recorded the end; for a challenge, what <see cref="HandleChallenge"/> returns.
     /// </returns>
     private EndStep HandleConnAck(in PacketHeader header, ReadOnlySpan<byte> packet, out MqttReasonCode disconnect)
     {
         disconnect = MqttReasonCode.ProtocolError;
         if (header.Type != PacketType.ConnAck)
         {
-            return EndStep.DisconnectAndClose;
+            // A challenge, for a client that named a method; anything else is a protocol error.
+            return header.Type == PacketType.Auth && _authenticationMethod is { } method
+                ? HandleChallenge(packet, method, out disconnect)
+                : EndStep.DisconnectAndClose;
         }
 
         MqttReasonCode result = ConnAckCodec.TryDecode(packet, out ConnAckPacket connAck);
@@ -285,11 +303,34 @@ public sealed partial class MqttWireClient
             return HandleConnAckRefusal(connAck);
         }
 
-        if (connAck.ReasonCode != MqttReasonCode.Success)
+        if (connAck.ReasonCode != MqttReasonCode.Success || !NamesTheMethod(connAck.Properties))
         {
             return EndStep.DisconnectAndClose;
         }
 
+        // The server's last word is checked before anything is done with its acceptance: a server that has not
+        // proved itself is sent nothing that a session kept.
+        return TryVerifyServer(connAck.Properties, out Exception? failure)
+            ? AcceptConnAck(connAck)
+            : FailAuthentication(failure, out disconnect);
+    }
+
+    /// <summary>
+    /// Makes the client connected on a CONNACK that accepts the connection and has passed every check: takes the
+    /// server's limits, resumes or clears the session, hands a resumed session's first publishes to the send path
+    /// and completes the connect.
+    /// </summary>
+    /// <param name="connAck">
+    /// The decoded CONNACK, with reason code 0.
+    /// </param>
+    /// <returns>
+    /// <see cref="EndStep.None"/>: the connection is accepted and the connect completes now, or another reason
+    /// ended it first.
+    /// </returns>
+    private EndStep AcceptConnAck(in ConnAckPacket connAck)
+    {
+        // The last packet of an authentication exchange: cleared when it leaves the buffer, and nothing after it.
+        _receive.StopClearingAfterThisPacket();
         OutgoingRecords records = ReadServerLimits(connAck.Properties, out MqttQoS maximumQoS,
             out uint maximumPacketSize, out bool refusesSubscriptionIdentifiers);
         TimeSpan keepAlive = ReadKeepAliveInterval(connAck.Properties);
@@ -311,8 +352,10 @@ public sealed partial class MqttWireClient
 
         ScheduleResends(); // A resumed session's publishes go first, within the room there is.
 
-        // Set before the read loop started, and the read loop is the caller.
+        // Set before the read loop started, and the read loop is the caller. Let go of once it is completed: the
+        // result, with its copy of the server's data, is the caller's to keep or drop, not the client's.
         _connectResult!.TrySetResult(ack);
+        _connectResult = null;
         return EndStep.None;
     }
 
@@ -353,12 +396,195 @@ public sealed partial class MqttWireClient
     /// <returns>
     /// The acceptance, with the CONNACK's reason string, user properties and Session Present.
     /// </returns>
-    private static MqttConnectAck CreateAcceptance(in ConnAckPacket connAck) =>
+    private MqttConnectAck CreateAcceptance(in ConnAckPacket connAck) =>
         new(failure: null, MqttReasonCode.Success, ReadReasonString(connAck.Properties),
             ReadUserProperties(connAck.Properties), exception: null)
         {
             SessionPresent = connAck.SessionPresent,
+
+            // A client that named a method has checked that the CONNACK names the same (NamesTheMethod): the string
+            // of the options is the result's, and none is decoded.
+            AuthenticationMethod = Options.AuthenticationMethod
+                ?? connAck.Properties.GetString(PropertyId.AuthenticationMethod),
+            AuthenticationData = connAck.Properties.GetBytes(PropertyId.AuthenticationData).ToArray(),
         };
+
+    /// <summary>
+    /// Tells whether a CONNACK that accepts the connection names the Authentication Method the CONNECT named, as it
+    /// must (MQTT-4.12.0-5). A client that named none asks nothing of the CONNACK here, as before.
+    /// </summary>
+    /// <param name="properties">
+    /// The CONNACK's validated properties.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when the client named a method and the CONNACK names another, or none.
+    /// </returns>
+    private bool NamesTheMethod(in PropertyBlock properties) =>
+        _authenticationMethod is not { } method
+        || (properties.TryGetBytes(PropertyId.AuthenticationMethod, out ReadOnlySpan<byte> named)
+            && named.SequenceEqual(method));
+
+    /// <summary>
+    /// Handles an AUTH that came before the CONNACK to a client that named an Authentication Method: the server's
+    /// challenge, which must have reason code 0x18 and name the same method (MQTT-4.12.0-2, MQTT-4.12.0-5). The
+    /// application's <see cref="MqttWireClientOptions.OnAuthenticate"/> is called with its data, and what it returns
+    /// is sent as the data of an AUTH with reason code 0x18, in a pooled buffer that is cleared when its write has
+    /// ended. The read loop then waits for that write before it handles the next packet
+    /// (<see cref="EndStep.AwaitHandshakeWrite"/>). When the client cannot answer, because the callback threw,
+    /// returned more than 65,535 bytes, or there is none, the connect ends with
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/> and DISCONNECT 0x83.
+    /// </summary>
+    /// <param name="packet">
+    /// The whole packet, a view of the receive buffer.
+    /// </param>
+    /// <param name="method">
+    /// The client's Authentication Method as UTF-8.
+    /// </param>
+    /// <param name="disconnect">
+    /// The DISCONNECT's reason code when the result is <see cref="EndStep.DisconnectAndClose"/> or
+    /// <see cref="EndStep.DisconnectRecorded"/>.
+    /// </param>
+    /// <returns>
+    /// <see cref="EndStep.AwaitHandshakeWrite"/> when the answer is handed over; <see cref="EndStep.None"/> when
+    /// another reason ended the connection first;
+    /// <see cref="EndStep.DisconnectAndClose"/> for a malformed AUTH, another reason code or another method;
+    /// <see cref="EndStep.DisconnectRecorded"/> when the client could not answer and this call recorded the end.
+    /// </returns>
+    private EndStep HandleChallenge(ReadOnlySpan<byte> packet, byte[] method, out MqttReasonCode disconnect)
+    {
+        disconnect = AuthCodec.TryDecode(packet, out AuthPacket auth);
+        if (disconnect != MqttReasonCode.Success)
+        {
+            return EndStep.DisconnectAndClose;
+        }
+
+        if (auth.ReasonCode != MqttReasonCode.ContinueAuthentication || !auth.Method.SequenceEqual(method))
+        {
+            disconnect = MqttReasonCode.ProtocolError;
+            return EndStep.DisconnectAndClose;
+        }
+
+        if (!TryAnswerChallenge(auth.Data, out ReadOnlyMemory<byte> answer, out Exception? failure))
+        {
+            return FailAuthentication(failure, out disconnect);
+        }
+
+        byte[] buffer = _pool.Rent(AuthCodec.GetSize(method, answer.Span));
+        int length = AuthCodec.Write(buffer, MqttReasonCode.ContinueAuthentication, method, answer.Span);
+
+        // Handed over as the CONNECT is, and its buffer cleared as the CONNECT's is. The read loop waits for the
+        // write before it handles the next packet: a failed write ends the connection, and the connect with it.
+        SendHandshake(buffer, length);
+        return EndStep.AwaitHandshakeWrite;
+    }
+
+    /// <summary>
+    /// Ends a connect whose enhanced authentication failed on the client's side: a challenge it could not answer,
+    /// or a last word of the server's that the application did not accept. Records
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/>, for the caller to send DISCONNECT 0x83 and close.
+    /// </summary>
+    /// <param name="failure">
+    /// The exception behind the failure, which <see cref="MqttConnectAck.Exception"/> hands to the caller, or
+    /// <see langword="null"/> when <see cref="MqttWireClientOptions.OnAuthenticated"/> returned
+    /// <see langword="false"/>.
+    /// </param>
+    /// <param name="disconnect">
+    /// The DISCONNECT's reason code, 0x83.
+    /// </param>
+    /// <returns>
+    /// <see cref="EndStep.DisconnectRecorded"/> when this call recorded the end; <see cref="EndStep.None"/> when
+    /// another reason ended the connection first.
+    /// </returns>
+    private EndStep FailAuthentication(Exception? failure, out MqttReasonCode disconnect)
+    {
+        disconnect = MqttReasonCode.ImplementationSpecificError;
+        MqttClientCloseInfo info = new(MqttClientCloseReason.AuthenticationFailed,
+            MqttReasonCode.ImplementationSpecificError, ReasonString: null, failure);
+        return TryBeginEnd(info, EndMode.Close) ? EndStep.DisconnectRecorded : EndStep.None;
+    }
+
+    /// <summary>
+    /// Asks the application's <see cref="MqttWireClientOptions.OnAuthenticated"/> whether the server's last word of
+    /// an enhanced authentication, the Authentication Data of its accepting CONNACK, holds. A client without the
+    /// callback, which only one that named an Authentication Method can have, accepts every server.
+    /// </summary>
+    /// <param name="properties">
+    /// The properties of the accepting CONNACK, a view of the receive buffer, valid during the call.
+    /// </param>
+    /// <param name="failure">
+    /// What the callback threw when the result is <see langword="false"/>; <see langword="null"/> when it returned
+    /// <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when there is no callback or it accepted the server.
+    /// </returns>
+    private bool TryVerifyServer(in PropertyBlock properties, out Exception? failure)
+    {
+        failure = null;
+        if (Options.OnAuthenticated is not { } onAuthenticated)
+        {
+            return true;
+        }
+
+        try
+        {
+            return onAuthenticated(properties.GetBytes(PropertyId.AuthenticationData));
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Asks the application's <see cref="MqttWireClientOptions.OnAuthenticate"/> for the answer to a challenge.
+    /// </summary>
+    /// <param name="challenge">
+    /// The challenge's Authentication Data, a view of the receive buffer, valid during the call.
+    /// </param>
+    /// <param name="answer">
+    /// The answer's Authentication Data when the result is <see langword="true"/>.
+    /// </param>
+    /// <param name="failure">
+    /// Why there is no answer when the result is <see langword="false"/>: what the callback threw, or an exception
+    /// that says there is no callback or that its answer is too long.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the callback gave an answer MQTT can carry.
+    /// </returns>
+    private bool TryAnswerChallenge(ReadOnlySpan<byte> challenge, out ReadOnlyMemory<byte> answer,
+        [NotNullWhen(false)] out Exception? failure)
+    {
+        answer = default;
+        failure = null;
+        if (Options.OnAuthenticate is not { } onAuthenticate)
+        {
+            failure = new InvalidOperationException(
+                "The server sent an authentication challenge, and the options have no OnAuthenticate callback.");
+            return false;
+        }
+
+        try
+        {
+            answer = onAuthenticate(challenge);
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+            return false;
+        }
+
+        if (answer.Length > ushort.MaxValue)
+        {
+            answer = default;
+            failure = new InvalidOperationException(
+                "The OnAuthenticate callback returned more than 65,535 bytes of authentication data.");
+            return false;
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// Puts the records of an accepted connection in place and, for a client with a session, records what the
@@ -621,7 +847,11 @@ public sealed partial class MqttWireClient
             connAck.ReasonCode,
             reasonString,
             ReadUserProperties(connAck.Properties),
-            exception: null);
+            exception: null)
+        {
+            AuthenticationMethod = connAck.Properties.GetString(PropertyId.AuthenticationMethod),
+            AuthenticationData = connAck.Properties.GetBytes(PropertyId.AuthenticationData).ToArray(),
+        };
         return TryBeginEnd(
             new MqttClientCloseInfo(MqttClientCloseReason.ConnectRefused, connAck.ReasonCode, reasonString, null),
             EndMode.Close)
@@ -700,11 +930,20 @@ public sealed partial class MqttWireClient
             case MqttClientCloseReason.ConnectTimedOut or MqttClientCloseReason.ProtocolError:
                 result.TrySetResult(new MqttConnectAck(info.Reason, MqttReasonCode.UnspecifiedError, null, null, null));
                 break;
+            case MqttClientCloseReason.AuthenticationFailed:
+                // The client could not answer a challenge; the exception says why.
+                result.TrySetResult(new MqttConnectAck(info.Reason, MqttReasonCode.UnspecifiedError, null, null,
+                    info.Exception));
+                break;
             default:
                 // The link ended, or a read or the CONNECT's write failed, before any CONNACK.
                 result.TrySetResult(new MqttConnectAck(MqttClientCloseReason.Unreachable,
                     MqttReasonCode.UnspecifiedError, null, null, info.Exception));
                 break;
         }
+
+        // Completed: the result is the caller's from here on. A second call, from the other of this method's two
+        // callers, finds none or a completed one, and returns above.
+        _connectResult = null;
     }
 }

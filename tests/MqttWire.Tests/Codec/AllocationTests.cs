@@ -50,6 +50,10 @@ public sealed class AllocationTests
         KnownPackets.Connect,
         KnownPackets.ConnectMinimal,
         KnownPackets.ConnectWithWill,
+        KnownPackets.ConnectWithAuthentication,
+        KnownPackets.Auth,
+        KnownPackets.AuthContinue,
+        KnownPackets.AuthContinueWithoutData,
         KnownPackets.PublishQoS0,
         KnownPackets.PublishQoS1,
         KnownPackets.PublishQoS2,
@@ -77,6 +81,9 @@ public sealed class AllocationTests
     [
         KnownPackets.ConnAck,
         s_connAckWithUserProperty,
+        KnownPackets.ConnAckWithAuthentication,
+        KnownPackets.AuthContinue,
+        KnownPackets.AuthSuccess,
         KnownPackets.PublishQoS0,
         KnownPackets.PublishQoS1,
         KnownPackets.PublishQoS2,
@@ -96,7 +103,7 @@ public sealed class AllocationTests
 
     /// <summary>
     /// Framed packets a server reads that its decoders refuse: bad UTF-8, a property the packet does not allow, an
-    /// identifier of 0, a reserved bit and left-over bytes.
+    /// identifier of 0, a reserved bit, left-over bytes, and an AUTH with no method and one with no property length.
     /// </summary>
     private static readonly byte[][] s_serverMalformed =
     [
@@ -106,6 +113,8 @@ public sealed class AllocationTests
         Hex.Parse("82 07 00 01 00 00 01 78 40"),
         Hex.Parse("E0 03 8E 00 00"),
         Hex.Parse("C0 01 00"),
+        Hex.Parse("F0 02 18 00"),
+        Hex.Parse("F0 01 18"),
     ];
 
     /// <summary>
@@ -118,6 +127,8 @@ public sealed class AllocationTests
         MqttReasonCode.ProtocolError,
         MqttReasonCode.MalformedPacket,
         MqttReasonCode.MalformedPacket,
+        MqttReasonCode.MalformedPacket,
+        MqttReasonCode.ProtocolError,
         MqttReasonCode.MalformedPacket,
     ];
 
@@ -162,6 +173,11 @@ public sealed class AllocationTests
     /// The password of the encoded CONNECT.
     /// </summary>
     private static readonly byte[] s_password = [1, 2, 3, 4];
+
+    /// <summary>
+    /// The Authentication Method of the encoded CONNECT, CONNACK and AUTH, with the password as their data.
+    /// </summary>
+    private static readonly byte[] s_authenticationMethod = Encoding.UTF8.GetBytes("SCRAM-SHA-256");
 
     /// <summary>
     /// A reason string, written into the packets that can carry one.
@@ -475,6 +491,14 @@ public sealed class AllocationTests
                 }
 
                 return (int)disconnect.ReasonCode + ReadProperties(disconnect.Properties);
+            case PacketType.Auth:
+                MqttReasonCode authResult = AuthCodec.TryDecode(packet, out AuthPacket auth);
+                if (authResult != MqttReasonCode.Success)
+                {
+                    return Failure(authResult);
+                }
+
+                return (int)auth.ReasonCode + auth.Method.Length + auth.Data.Length;
             default:
                 return FailureWeight;
         }
@@ -549,6 +573,16 @@ public sealed class AllocationTests
         };
         total += ConnectCodec.GetSize(connect) + ConnectCodec.Write(destination, connect);
 
+        ConnectFields connectWithMethod = new()
+        {
+            ClientId = s_clientId,
+            KeepAliveSeconds = 15,
+            ReceiveMaximum = 1024,
+            AuthenticationMethod = s_authenticationMethod,
+            AuthenticationData = s_password,
+        };
+        total += ConnectCodec.GetSize(connectWithMethod) + ConnectCodec.Write(destination, connectWithMethod);
+
         ConnAckFields connAck = new()
         {
             ReasonCode = MqttReasonCode.Success,
@@ -561,6 +595,17 @@ public sealed class AllocationTests
             UserProperties = s_userProperties,
         };
         total += ConnAckCodec.GetSize(connAck) + ConnAckCodec.Write(destination, connAck);
+
+        ConnAckFields connAckWithMethod = new()
+        {
+            ReasonCode = MqttReasonCode.Success,
+            AuthenticationMethod = s_authenticationMethod,
+            AuthenticationData = s_password,
+        };
+        total += ConnAckCodec.GetSize(connAckWithMethod) + ConnAckCodec.Write(destination, connAckWithMethod);
+
+        total += AuthCodec.GetSize(s_authenticationMethod, s_password)
+            + AuthCodec.Write(destination, MqttReasonCode.ContinueAuthentication, s_authenticationMethod, s_password);
 
         for (int qos = 0; qos <= 2; qos++)
         {

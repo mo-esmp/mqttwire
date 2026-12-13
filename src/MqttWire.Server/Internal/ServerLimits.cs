@@ -137,6 +137,26 @@ internal static class ServerLimits
     public const int MaxClientIdBytes = 256;
 
     /// <summary>
+    /// The longest Authentication Method the server accepts in a CONNECT, in bytes of UTF-8; a longer one is refused
+    /// with CONNACK 0x8C before the host is asked.
+    /// </summary>
+    public const int MaxAuthenticationMethodBytes = 256;
+
+    /// <summary>
+    /// The most Authentication Data a host hands the server for one AUTH or for the CONNACK, in bytes. With a method
+    /// of at most <see cref="MaxAuthenticationMethodBytes"/> and <see cref="MaxConnAckUserPropertyBytes"/> of user
+    /// properties, every packet of an authentication exchange the server writes fits
+    /// <see cref="MinClientMaximumPacketSize"/>.
+    /// </summary>
+    public const int MaxAuthenticationDataBytes = 2_048;
+
+    /// <summary>
+    /// The most challenges (AUTH packets) the server sends one connection in the authentication exchange of its
+    /// connect.
+    /// </summary>
+    public const int MaxAuthenticationChallenges = 8;
+
+    /// <summary>
     /// The longest topic a host may send to (<see cref="MqttTopic"/>), in UTF-8 bytes: 9 fewer than MQTT allows, so
     /// that the header of a PUBLISH without properties fits one buffer of <see cref="MaxEncodingBufferBytes"/>. A
     /// header with properties is rented at its own size, which <see cref="MaxEncodingBufferBytes"/> bounds. What a

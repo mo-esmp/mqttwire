@@ -3,7 +3,7 @@ namespace MqttWire.Client;
 /// <summary>
 /// What a packet handed to the send path is, for the work its write does besides writing: a DISCONNECT is still
 /// written while the client closes, a PINGREQ starts its PINGRESP deadline when its write begins, a PUBLISH gives
-/// back its share of the queued bytes, and a CONNECT has its credentials cleared before its buffer goes back.
+/// back its share of the queued bytes, and a CONNECT, or an AUTH that follows it, has its credentials cleared before its buffer goes back.
 /// </summary>
 internal enum SendKind
 {
@@ -23,8 +23,9 @@ internal enum SendKind
     PingRequest,
 
     /// <summary>
-    /// A CONNECT, which may carry a user name and password; its bytes are cleared before the buffer goes back to
-    /// the shared pool.
+    /// A CONNECT, which may carry a user name, a password and authentication data, or an AUTH of the exchange that
+    /// follows it, which carries authentication data; its bytes are cleared before the buffer goes back to the
+    /// shared pool.
     /// </summary>
     Connect,
 

@@ -128,6 +128,26 @@ public class CodecBenchmarks
     private byte[] _subscribeDestination = [];
 
     /// <summary>
+    /// The Authentication Method of the benchmark AUTH, in UTF-8.
+    /// </summary>
+    private byte[] _authenticationMethod = [];
+
+    /// <summary>
+    /// The Authentication Data of the benchmark AUTH: 64 bytes, about what one step of SCRAM-SHA-256 carries.
+    /// </summary>
+    private byte[] _authenticationData = [];
+
+    /// <summary>
+    /// The encoded AUTH that <see cref="DecodeAuth"/> reads: reason code 0x18, the method and the data.
+    /// </summary>
+    private byte[] _auth = [];
+
+    /// <summary>
+    /// The buffer that <see cref="EncodeAuth"/> writes into.
+    /// </summary>
+    private byte[] _authDestination = [];
+
+    /// <summary>
     /// Builds every input once, before any benchmark runs.
     /// </summary>
     [GlobalSetup]
@@ -150,6 +170,13 @@ public class CodecBenchmarks
 
         _filter = "sensors/+/temperature"u8.ToArray();
         _subscribeDestination = new byte[SubscribeCodec.GetSize(_filter, SubscriptionIdentifier)];
+
+        _authenticationMethod = "SCRAM-SHA-256"u8.ToArray();
+        _authenticationData = new byte[64];
+        Array.Fill(_authenticationData, (byte)'a');
+        _auth = new byte[AuthCodec.GetSize(_authenticationMethod, _authenticationData)];
+        AuthCodec.Write(_auth, MqttReasonCode.ContinueAuthentication, _authenticationMethod, _authenticationData);
+        _authDestination = new byte[_auth.Length];
 
         _longTopic = new byte[LongTopicSize];
         for (int index = 0; index < _longTopic.Length; index++)
@@ -396,6 +423,36 @@ public class CodecBenchmarks
 
         return SubscribeCodec.Write(_subscribeDestination.AsSpan(0, size), PublishPacketIdentifier, _filter,
             MqttQoS.AtLeastOnce, SubscriptionIdentifier);
+    }
+
+    /// <summary>
+    /// Decodes an AUTH that continues an enhanced authentication, with a method of 13 bytes and 64 bytes of data,
+    /// as each side does for a step of the exchange at a connect.
+    /// </summary>
+    /// <returns>
+    /// The reason codes and the lengths of the method and the data, so the work cannot be discarded.
+    /// </returns>
+    [Benchmark]
+    public int DecodeAuth()
+    {
+        MqttReasonCode reason = AuthCodec.TryDecode(_auth, out AuthPacket auth);
+
+        return (int)reason + (int)auth.ReasonCode + auth.Method.Length + auth.Data.Length;
+    }
+
+    /// <summary>
+    /// Sizes and encodes the same AUTH into a preallocated buffer.
+    /// </summary>
+    /// <returns>
+    /// The number of bytes written.
+    /// </returns>
+    [Benchmark]
+    public int EncodeAuth()
+    {
+        int size = AuthCodec.GetSize(_authenticationMethod, _authenticationData);
+
+        return AuthCodec.Write(_authDestination.AsSpan(0, size), MqttReasonCode.ContinueAuthentication,
+            _authenticationMethod, _authenticationData);
     }
 
     /// <summary>

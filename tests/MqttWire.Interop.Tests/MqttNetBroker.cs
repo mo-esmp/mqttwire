@@ -75,11 +75,15 @@ internal sealed class MqttNetBroker : IAsyncDisposable
     /// <param name="persistentSessions">
     /// Whether the broker keeps the session of a client that asks for one; MQTTnet keeps none by default.
     /// </param>
+    /// <param name="authenticate">
+    /// Runs the enhanced authentication of a client whose CONNECT names an Authentication Method, on MQTTnet's
+    /// validation of the connection; <see langword="null"/> leaves such a client to MQTTnet, which accepts it.
+    /// </param>
     /// <returns>
     /// The running broker.
     /// </returns>
     public static async Task<MqttNetBroker> StartAsync(Func<string, string, bool>? validate = null,
-        bool persistentSessions = false)
+        bool persistentSessions = false, Func<ValidatingConnectionEventArgs, Task>? authenticate = null)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
@@ -98,7 +102,9 @@ internal sealed class MqttNetBroker : IAsyncDisposable
                 args.ReasonCode = MqttConnectReasonCode.BadUserNameOrPassword;
             }
 
-            return Task.CompletedTask;
+            return authenticate is not null && !string.IsNullOrEmpty(args.AuthenticationMethod)
+                ? authenticate(args)
+                : Task.CompletedTask;
         };
         server.ClientDisconnectedAsync += args =>
         {

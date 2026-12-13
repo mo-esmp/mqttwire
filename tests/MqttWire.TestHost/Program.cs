@@ -8,7 +8,8 @@ namespace MqttWire.TestHost;
 /// <summary>
 /// The test host: MqttWire's server with <see cref="ExactTopicHandler"/> at <c>/mqtt</c>. Run as a program, it
 /// listens on the URLs given with <c>--urls</c>, takes <c>--max-publish-payload-bytes &lt;n&gt;</c>,
-/// <c>--max-session-expiry-seconds &lt;n&gt;</c> and <c>--subscription-identifiers true</c>, prints
+/// <c>--max-session-expiry-seconds &lt;n&gt;</c>, <c>--subscription-identifiers true</c> and
+/// <c>--enhanced-authentication true</c>, prints
 /// <c>LISTENING &lt;port&gt;</c> on standard output once Kestrel is listening, and stops when it reads the line
 /// <c>STOP</c> on standard input. The tests that reference it as a library
 /// build the same application with <see cref="CreateBuilder"/> and <see cref="Configure"/>.
@@ -40,6 +41,14 @@ public static class Program
     /// <see cref="MqttTopicRouter"/>'s, which sends each subscription's identifier with its messages.
     /// </summary>
     public const string SubscriptionIdentifiersKey = "subscription-identifiers";
+
+    /// <summary>
+    /// The configuration key, or <c>--enhanced-authentication</c> argument, that sets
+    /// <see cref="MqttWireServerOptions.EnhancedAuthentication"/>, <c>true</c> or <c>false</c>; without it the host
+    /// refuses a CONNECT with an Authentication Method, the server's default. With it, the host runs the exchange
+    /// of <see cref="ExactTopicHandler.ChallengeMethod"/>.
+    /// </summary>
+    public const string EnhancedAuthenticationKey = "enhanced-authentication";
 
     /// <summary>
     /// The line on standard input that stops the host when it runs as a program.
@@ -94,9 +103,11 @@ public static class Program
     /// <summary>
     /// Creates the builder of the application with MqttWire's server and <see cref="ExactTopicHandler"/>
     /// registered, and <see cref="MqttWireServerOptions.MaxPublishPayloadBytes"/>,
-    /// <see cref="MqttWireServerOptions.MaxSessionExpiryInterval"/> and
-    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> taken from <c>--max-publish-payload-bytes</c>,
-    /// <c>--max-session-expiry-seconds</c> and <c>--subscription-identifiers</c> when they are given.
+    /// <see cref="MqttWireServerOptions.MaxSessionExpiryInterval"/>,
+    /// <see cref="MqttWireServerOptions.SubscriptionIdentifiers"/> and
+    /// <see cref="MqttWireServerOptions.EnhancedAuthentication"/> taken from <c>--max-publish-payload-bytes</c>,
+    /// <c>--max-session-expiry-seconds</c>, <c>--subscription-identifiers</c> and <c>--enhanced-authentication</c>
+    /// when they are given.
     /// </summary>
     /// <param name="args">
     /// The command line.
@@ -106,7 +117,8 @@ public static class Program
     /// </returns>
     /// <exception cref="FormatException">
     /// <c>--max-publish-payload-bytes</c> or <c>--max-session-expiry-seconds</c> is not a whole number, or
-    /// <c>--subscription-identifiers</c> is neither <c>true</c> nor <c>false</c>.
+    /// <c>--subscription-identifiers</c> or <c>--enhanced-authentication</c> is neither <c>true</c> nor
+    /// <c>false</c>.
     /// </exception>
     public static WebApplicationBuilder CreateBuilder(string[] args)
     {
@@ -114,6 +126,7 @@ public static class Program
         string? maxPublishPayloadBytes = builder.Configuration[MaxPublishPayloadBytesKey];
         string? maxSessionExpirySeconds = builder.Configuration[MaxSessionExpirySecondsKey];
         string? subscriptionIdentifiers = builder.Configuration[SubscriptionIdentifiersKey];
+        string? enhancedAuthentication = builder.Configuration[EnhancedAuthenticationKey];
         builder.Services.AddMqttWireServer<ExactTopicHandler>(options =>
         {
             if (maxPublishPayloadBytes is not null)
@@ -130,6 +143,11 @@ public static class Program
             if (subscriptionIdentifiers is not null)
             {
                 options.SubscriptionIdentifiers = bool.Parse(subscriptionIdentifiers);
+            }
+
+            if (enhancedAuthentication is not null)
+            {
+                options.EnhancedAuthentication = bool.Parse(enhancedAuthentication);
             }
         });
         return builder;

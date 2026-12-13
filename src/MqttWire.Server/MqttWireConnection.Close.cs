@@ -253,7 +253,8 @@ public sealed partial class MqttWireConnection
     /// Encodes the packet that carries a close's reason code to the client, into a buffer rented from the server's
     /// pool: DISCONNECT for a connection that was Active, except when the client disconnected, the link was lost or
     /// the send path faulted; CONNACK with the code for one that was not admitted, when the code is a failure (plan
-    /// decision 7); otherwise none. The reason string follows the rule of <see cref="ShapeReasonString"/>.
+    /// decision 7) and the client did not disconnect itself, during its authentication exchange; otherwise none. The
+    /// reason string follows the rule of <see cref="ShapeReasonString"/>.
     /// </summary>
     /// <param name="left">
     /// The state the connection left for Closing.
@@ -290,8 +291,10 @@ public sealed partial class MqttWireConnection
             return DisconnectCodec.Write(buffer, code, carried);
         }
 
-        if ((byte)code < 0x80)
+        if ((byte)code < 0x80 || cause == CloseCause.ClientDisconnected)
         {
+            // A client that sent DISCONNECT in place of an answer to a challenge: its code is the client's, for the
+            // log, and nothing is written back.
             return 0;
         }
 
@@ -329,10 +332,11 @@ public sealed partial class MqttWireConnection
     /// Narrows why a connection ended to what <see cref="IMqttWireHandler.OnClosed"/> reports: every cause that
     /// <see cref="MqttCloseReason"/> names is itself, an eviction for the server's total
     /// (<see cref="CloseCause.ServerOutgoingLimitPassed"/>) is <see cref="MqttCloseReason.OutgoingLimitPassed"/>, and
-    /// a fault of the send path is <see cref="MqttCloseReason.ConnectionLost"/>. The four ends before an admission
+    /// a fault of the send path is <see cref="MqttCloseReason.ConnectionLost"/>. The five ends before an admission
     /// (<see cref="CloseCause.RefusedByHost"/>, <see cref="CloseCause.AuthenticationTimedOut"/>,
-    /// <see cref="CloseCause.ConnectTimedOut"/> and <see cref="CloseCause.ConnectionLimitReached"/>) are never
-    /// narrowed: no <see cref="IMqttWireHandler.OnClosed"/> reports them.
+    /// <see cref="CloseCause.AuthenticationExchangeTimedOut"/>, <see cref="CloseCause.ConnectTimedOut"/> and
+    /// <see cref="CloseCause.ConnectionLimitReached"/>) are never narrowed: no
+    /// <see cref="IMqttWireHandler.OnClosed"/> reports them.
     /// </summary>
     /// <param name="cause">
     /// Why the connection ended.
@@ -1170,6 +1174,10 @@ public sealed partial class MqttWireConnection
 
             case CloseCause.ConnectionLimitReached:
                 ServerLog.ConnectionLimitReached(logger, ClientId);
+                break;
+
+            case CloseCause.AuthenticationExchangeTimedOut:
+                ServerLog.AuthenticationExchangeTimedOut(logger, ClientId);
                 break;
 
             case CloseCause.ReceiveMaximumPassed:

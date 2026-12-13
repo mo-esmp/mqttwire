@@ -66,4 +66,12 @@ public enum MqttClientCloseReason : byte
     /// The application's message handler threw.
     /// </summary>
     MessageHandlerThrew,
+
+    /// <summary>
+    /// An enhanced authentication failed on the client's side. The client could not answer a challenge of the
+    /// server's: the <see cref="MqttWireClientOptions.OnAuthenticate"/> callback threw, returned more than 65,535
+    /// bytes, or there is none. Or the application did not accept the server's last word: <see cref="MqttWireClientOptions.OnAuthenticated"/> returned
+    /// <see langword="false"/> or threw. Only a connect reports it, as its <see cref="MqttConnectAck.Failure"/>.
+    /// </summary>
+    AuthenticationFailed,
 }

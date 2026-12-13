@@ -108,6 +108,12 @@ internal enum CloseCause : byte
     AuthenticationTimedOut,
 
     /// <summary>
+    /// The client did not answer a challenge of its enhanced authentication, or did not take one, within the
+    /// authentication deadline; the connection was never admitted.
+    /// </summary>
+    AuthenticationExchangeTimedOut,
+
+    /// <summary>
     /// No complete CONNECT came within the connect deadline; the connection was never admitted and has no client id.
     /// </summary>
     ConnectTimedOut,

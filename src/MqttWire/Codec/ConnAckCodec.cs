@@ -83,8 +83,9 @@ internal static class ConnAckCodec
     /// The size in bytes.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// A string cannot be carried: too long, or containing U+0000 or an unpaired surrogate; or the remaining length
-    /// would pass <see cref="VariableByteInteger.MaxValue"/>.
+    /// A string cannot be carried: too long, or containing U+0000 or an unpaired surrogate; the authentication
+    /// method or data cannot be carried: too long, a method that is not well-formed UTF-8, or data with no method;
+    /// or the remaining length would pass <see cref="VariableByteInteger.MaxValue"/>.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <see cref="ConnAckFields.ReceiveMaximum"/> is 0 or <see cref="ConnAckFields.MaximumQoS"/> is above 1.
@@ -98,8 +99,8 @@ internal static class ConnAckCodec
     /// <summary>
     /// Writes a CONNACK packet with the Session Present flag, 0 for a refusal whatever the fields say, and the
     /// properties that are set, in the order Session Expiry
-    /// Interval, Receive Maximum, Maximum QoS, Subscription Identifier Available, Server Keep Alive, Reason String,
-    /// user properties.
+    /// Interval, Receive Maximum, Maximum QoS, Subscription Identifier Available, Server Keep Alive, Authentication
+    /// Method, Authentication Data, Reason String, user properties.
     /// </summary>
     /// <param name="destination">
     /// Where to write; it must hold at least <see cref="GetSize"/> bytes.
@@ -111,8 +112,9 @@ internal static class ConnAckCodec
     /// The number of bytes written, equal to <see cref="GetSize"/>.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// A string cannot be carried, the remaining length would pass <see cref="VariableByteInteger.MaxValue"/>, or the
-    /// destination is too small. Everything is checked before the first byte is written, so nothing is written.
+    /// A string, the authentication method or the authentication data cannot be carried, the remaining length would
+    /// pass <see cref="VariableByteInteger.MaxValue"/>, or the destination is too small. Everything is checked before
+    /// the first byte is written, so nothing is written.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <see cref="ConnAckFields.ReceiveMaximum"/> is 0 or <see cref="ConnAckFields.MaximumQoS"/> is above 1. Nothing
@@ -159,6 +161,8 @@ internal static class ConnAckCodec
             PropertyWriter.WriteUInt16(ref writer, PropertyId.ServerKeepAlive, serverKeepAlive);
         }
 
+        AuthenticationProperties.Write(ref writer, fields.AuthenticationMethod, fields.AuthenticationData);
+
         if (fields.ReasonString is not null)
         {
             PropertyWriter.WriteString(ref writer, PropertyId.ReasonString, fields.ReasonString);
@@ -182,7 +186,8 @@ internal static class ConnAckCodec
     /// The number of bytes after the fixed header.
     /// </returns>
     /// <exception cref="ArgumentException">
-    /// A string cannot be carried, or the remaining length would pass <see cref="VariableByteInteger.MaxValue"/>.
+    /// A string, the authentication method or the authentication data cannot be carried, or the remaining length
+    /// would pass <see cref="VariableByteInteger.MaxValue"/>.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// The Receive Maximum is 0 or the Maximum QoS is above 1.
@@ -225,6 +230,8 @@ internal static class ConnAckCodec
         {
             length += PropertyWriter.UInt16Size;
         }
+
+        length += AuthenticationProperties.GetSize(fields.AuthenticationMethod, fields.AuthenticationData);
 
         if (fields.ReasonString is not null)
         {

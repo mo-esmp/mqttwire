@@ -99,6 +99,44 @@ internal static class KnownPackets
     public static readonly byte[] DisconnectWithReason = Hex.Parse("E0 06 8E 04 1F 00 01 78");
 
     /// <summary>
+    /// AUTH in the short form: success, no reason code and no property.
+    /// </summary>
+    public static readonly byte[] Auth = Hex.Parse("F0 00");
+
+    /// <summary>
+    /// AUTH that continues authentication with the method "m" and the data 01 02.
+    /// </summary>
+    public static readonly byte[] AuthContinue = Hex.Parse("F0 0B 18 09 15 00 01 6D 16 00 02 01 02");
+
+    /// <summary>
+    /// AUTH that continues authentication with the method "m" and no data.
+    /// </summary>
+    public static readonly byte[] AuthContinueWithoutData = Hex.Parse("F0 06 18 04 15 00 01 6D");
+
+    /// <summary>
+    /// AUTH that starts re-authentication with the method "m".
+    /// </summary>
+    public static readonly byte[] AuthReAuthenticate = Hex.Parse("F0 06 19 04 15 00 01 6D");
+
+    /// <summary>
+    /// AUTH with success in the full form, naming the method "m".
+    /// </summary>
+    public static readonly byte[] AuthSuccess = Hex.Parse("F0 06 00 04 15 00 01 6D");
+
+    /// <summary>
+    /// The CONNECT of <see cref="Connect"/> with the Authentication Method "m" and the Authentication Data 01 02
+    /// behind its Receive Maximum.
+    /// </summary>
+    public static readonly byte[] ConnectWithAuthentication = Hex.Parse(
+        "10 21 00 04 4D 51 54 54 05 C2 00 0F 0C 21 04 00 15 00 01 6D 16 00 02 01 02 00 02 63 31 00 01 75 00 01 70");
+
+    /// <summary>
+    /// The CONNACK of <see cref="ConnAck"/> with the Authentication Method "m" and the Authentication Data 01 02
+    /// behind its other properties.
+    /// </summary>
+    public static readonly byte[] ConnAckWithAuthentication = Hex.Parse("20 11 00 00 0E 21 01 00 29 00 15 00 01 6D 16 00 02 01 02");
+
+    /// <summary>
     /// SUBSCRIBE with packet identifier 1 and the one filter "a/+" at QoS 1, no other option.
     /// </summary>
     public static readonly byte[] Subscribe = Hex.Parse("82 09 00 01 00 00 03 61 2F 2B 01");

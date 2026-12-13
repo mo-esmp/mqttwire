@@ -141,6 +141,24 @@ internal struct PacketReadBuffer
     }
 
     /// <summary>
+    /// Moves the bytes not yet consumed to the start of the array, as <see cref="Compact"/> does, and clears what
+    /// the move left behind them: for the buffer of a connect phase, where the bytes are part of a packet that may
+    /// hold authentication data, of which no copy is to stay in the array. The caller must not have a read in
+    /// progress into the array.
+    /// </summary>
+    public void CompactCleared()
+    {
+        if (_start == 0)
+        {
+            return;
+        }
+
+        int end = _end;
+        Compact();
+        _array.AsSpan(_end, end - _end).Clear();
+    }
+
+    /// <summary>
     /// Drops a handled packet from the start of the bytes not yet consumed.
     /// </summary>
     /// <param name="length">

@@ -252,7 +252,9 @@ internal static class ConnectCodec
     /// The client id is <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// A string or the password cannot be carried: too long, or a string containing U+0000 or an unpaired surrogate.
+    /// A string, the password, the authentication method or the authentication data cannot be carried: too long, a
+    /// string containing U+0000 or an unpaired surrogate, a method that is not well-formed UTF-8, or data with no
+    /// method.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <see cref="ConnectFields.ReceiveMaximum"/> or <see cref="ConnectFields.MaximumPacketSize"/> is 0, which the
@@ -266,7 +268,8 @@ internal static class ConnectCodec
 
     /// <summary>
     /// Writes a CONNECT packet: protocol 5, Clean Start as <see cref="ConnectFields.ResumeSession"/> says, no Will, a
-    /// Session Expiry Interval when given, a Receive Maximum and, when given, a Maximum Packet Size after it.
+    /// Session Expiry Interval when given, a Receive Maximum, when given a Maximum Packet Size after it and, when
+    /// given, an Authentication Method and its Authentication Data after that.
     /// </summary>
     /// <param name="destination">
     /// Where to write; it must hold at least <see cref="GetSize"/> bytes.
@@ -281,8 +284,8 @@ internal static class ConnectCodec
     /// The client id is <see langword="null"/>. Nothing is written.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// A string or the password cannot be carried, or the destination is too small. Everything is checked before the
-    /// first byte is written, so nothing is written.
+    /// A string, the password, the authentication method or the authentication data cannot be carried, or the
+    /// destination is too small. Everything is checked before the first byte is written, so nothing is written.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <see cref="ConnectFields.ReceiveMaximum"/> or <see cref="ConnectFields.MaximumPacketSize"/> is 0, which the
@@ -327,6 +330,8 @@ internal static class ConnectCodec
             PropertyWriter.WriteUInt32(ref writer, PropertyId.MaximumPacketSize, maximumPacketSize);
         }
 
+        AuthenticationProperties.Write(ref writer, fields.AuthenticationMethod, fields.AuthenticationData);
+
         writer.WriteUtf8String(fields.ClientId);
 
         if (fields.UserName is not null)
@@ -358,7 +363,7 @@ internal static class ConnectCodec
     /// The client id is <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// A string or the password cannot be carried.
+    /// A string, the password, the authentication method or the authentication data cannot be carried.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// The Receive Maximum or the Maximum Packet Size is 0.
@@ -386,8 +391,11 @@ internal static class ConnectCodec
             propertiesLength += PropertyWriter.UInt32Size;
         }
 
-        // The property block is short, so its length prefix is one byte.
-        int length = FixedVariableHeaderSize + 1 + propertiesLength + FieldSize.Utf8String(fields.ClientId);
+        propertiesLength += AuthenticationProperties.GetSize(fields.AuthenticationMethod, fields.AuthenticationData);
+
+        // Without authentication data the block is short and its length prefix is one byte; with it, up to three.
+        int length = FixedVariableHeaderSize + VariableByteInteger.GetLength(propertiesLength) + propertiesLength
+            + FieldSize.Utf8String(fields.ClientId);
 
         if (fields.UserName is not null)
         {

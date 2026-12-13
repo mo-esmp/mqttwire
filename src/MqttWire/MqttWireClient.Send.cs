@@ -94,7 +94,21 @@ public sealed partial class MqttWireClient
     /// so the read loop never carries on inside the send path. It allocates, but only for a server that has broken
     /// its window or floods the client with packets that each call for an answer.
     /// </summary>
+    /// <remarks>
+    /// Before the CONNACK no answer is owed, and the same field is what the read loop waits for after it has
+    /// answered a challenge of an enhanced authentication: the end of the handshake's writes
+    /// (<see cref="WhenHandshakeWrittenAsync"/>), completed by the end of the last of them
+    /// (<see cref="EndHandshakeWrite"/>) and by the end of the connection, as above.
+    /// </remarks>
     private TaskCompletionSource? _answerRoom;
+
+    /// <summary>
+    /// How many of the handshake's writes, the CONNECT and the answers to the challenges of an enhanced
+    /// authentication, were handed over and have not ended; under <see cref="_sendGate"/>. Counted up before a
+    /// write is handed over (<see cref="SendHandshake"/>) and down by its end, whatever the outcome
+    /// (<see cref="EndHandshakeWrite"/>).
+    /// </summary>
+    private int _handshakeWrites;
 
     /// <summary>
     /// What <see cref="HandOver"/> does with a write once <see cref="DecideHandOver"/> has decided, outside the lock.
@@ -155,6 +169,78 @@ public sealed partial class MqttWireClient
     /// </remarks>
     private bool Send(byte[] packet, int length, SendKind kind) =>
         HandOver(new QueuedWrite(packet, length, kind, answers: 0), out _);
+
+    /// <summary>
+    /// Hands a packet of the handshake to the send path, the CONNECT or the answer to a challenge of an enhanced
+    /// authentication, as <see cref="SendKind.Connect"/>, whose buffer is cleared before it goes back to the pool;
+    /// and counts it among the handshake's writes that have not ended (<see cref="_handshakeWrites"/>), which the
+    /// read loop waits for after it has answered a challenge (<see cref="WhenHandshakeWrittenAsync"/>).
+    /// </summary>
+    /// <param name="packet">
+    /// The rented buffer; it belongs to the send path from now on.
+    /// </param>
+    /// <param name="length">
+    /// The packet's length.
+    /// </param>
+    private void SendHandshake(byte[] packet, int length)
+    {
+        lock (_sendGate)
+        {
+            _handshakeWrites++;
+        }
+
+        // Not awaited: a failed write ends the connection, and the read loop then fails the connect. A write that
+        // is refused is given back, which counts it down again.
+        Send(packet, length, SendKind.Connect);
+    }
+
+    /// <summary>
+    /// Counts down a write of the handshake that has ended, or was refused or dropped; when it was the last one,
+    /// completes the wait of a read loop that has answered a challenge, outside the lock. A wait that belongs to
+    /// answers past the cap is left alone: only a server that sent its CONNACK before it had the client's CONNECT
+    /// gets there.
+    /// </summary>
+    private void EndHandshakeWrite()
+    {
+        TaskCompletionSource? written = null;
+        lock (_sendGate)
+        {
+            if (--_handshakeWrites == 0 && _waitingAnswers <= ClientLimits.MaxWaitingAnswers)
+            {
+                written = _answerRoom;
+                _answerRoom = null;
+            }
+        }
+
+        written?.TrySetResult();
+    }
+
+    /// <summary>
+    /// Waits until every write of the handshake that was handed over has ended: the backpressure of an enhanced
+    /// authentication. The read loop calls it after it has answered a challenge and before it handles the next
+    /// packet, so that at most one answer waits to be written, the application is not asked for the next answer
+    /// while the last is still on its way, and no CONNACK completes the connect before the answers are written. A
+    /// write that ended at once, the usual case, costs a hold of the lock and no allocation.
+    /// </summary>
+    /// <returns>
+    /// A task that is complete when no write of the handshake is in flight or the end of the connection is
+    /// recorded; otherwise one that completes when the last of them ends or the connection does
+    /// (<see cref="ReleaseAnswerRoom"/>). It never fails, and its continuations run asynchronously.
+    /// </returns>
+    private ValueTask WhenHandshakeWrittenAsync()
+    {
+        lock (_sendGate)
+        {
+            // Once the end is recorded no wait is created: its recorder has released the wait there was, or will.
+            if (_handshakeWrites == 0 || _phase >= Phase.Closing)
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            _answerRoom ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return new ValueTask(_answerRoom.Task);
+        }
+    }
 
     /// <summary>
     /// Hands the read loop's answers to the send path, as <see cref="Send"/> does, and counts them among the answers
@@ -781,7 +867,7 @@ public sealed partial class MqttWireClient
     /// The work of a write's end, whatever the outcome, outside the lock: records the time of the last send after a
     /// write that succeeded, clears a CONNECT's bytes, gives back a PUBLISH's queued bytes or the PINGREQ's flag, and
     /// returns the buffer to the client's pool, once; then tells whoever waits for a DISCONNECT whether it was
-    /// written, or counts answers down. The marker of <see cref="WhenWritesEndedAsync"/> has no buffer: its end
+    /// written, counts answers down, or counts a write of the handshake down. The marker of <see cref="WhenWritesEndedAsync"/> has no buffer: its end
     /// completes it.
     /// </summary>
     /// <param name="write">
@@ -836,13 +922,13 @@ public sealed partial class MqttWireClient
                 // the end of this write below or an acknowledgement on the read loop, rents its copy after it.
                 Interlocked.Add(ref _pendingPublishBytes, -write.Length);
             }
-            else if (write.Kind == SendKind.Disconnect)
-            {
-                Volatile.Read(ref _disconnectWritten)?.TrySetResult(succeeded);
-            }
             else if (write.Kind == SendKind.Answers)
             {
                 CountDownAnswers(write.Answers);
+            }
+            else
+            {
+                EndRareWrite(write.Kind, succeeded);
             }
         }
 
@@ -851,6 +937,29 @@ public sealed partial class MqttWireClient
         if (write.Kind == SendKind.Publish && Volatile.Read(ref _resends) is not null)
         {
             ScheduleResends();
+        }
+    }
+
+    /// <summary>
+    /// The last step of a write's end for the kinds that are rare: tells whoever waits for a DISCONNECT whether it
+    /// was written, and counts a write of the handshake down (<see cref="EndHandshakeWrite"/>). The other kinds
+    /// have nothing more to do.
+    /// </summary>
+    /// <param name="kind">
+    /// The kind of the write that has ended; not a PUBLISH and not answers.
+    /// </param>
+    /// <param name="succeeded">
+    /// Whether the link took it.
+    /// </param>
+    private void EndRareWrite(SendKind kind, bool succeeded)
+    {
+        if (kind == SendKind.Disconnect)
+        {
+            Volatile.Read(ref _disconnectWritten)?.TrySetResult(succeeded);
+        }
+        else if (kind == SendKind.Connect)
+        {
+            EndHandshakeWrite();
         }
     }
 
@@ -879,7 +988,8 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Ends the read loop's wait at the cap, if it waits, once the end of the connection is recorded; called by
+    /// Ends the read loop's wait, at the cap or for the handshake's writes, if it waits, once the end of the
+    /// connection is recorded; called by
     /// whoever recorded it or found it recorded, after its hold of the client's lock (<see cref="TryBeginEnd"/>,
     /// <see cref="DisposeAsync"/>, the connect's deadline). Once the end is recorded no wait is created again: a hold
     /// of <see cref="_sendGate"/> after this one sees the end and refuses the answers. A wait created in a hold before

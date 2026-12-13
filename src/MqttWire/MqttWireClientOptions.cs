@@ -28,6 +28,54 @@ public sealed class MqttWireClientOptions
     public string? Password { get; init; }
 
     /// <summary>
+    /// Gets the Authentication Method the CONNECT names, which asks the server for enhanced authentication (MQTT 5,
+    /// 4.12), or <see langword="null"/>, the default, for none: not empty, at most 65,535 bytes in UTF-8, and free
+    /// of U+0000. With a method, the server may send challenges before its CONNACK, each answered by
+    /// <see cref="OnAuthenticate"/>, and the CONNACK that accepts the connection must name the same method.
+    /// </summary>
+    public string? AuthenticationMethod { get; init; }
+
+    /// <summary>
+    /// Gets the Authentication Data the CONNECT carries, at most 65,535 bytes; empty, the default, for none. It
+    /// needs an <see cref="AuthenticationMethod"/>. The client reads it when it connects, so the bytes must stay
+    /// unchanged until then.
+    /// </summary>
+    public ReadOnlyMemory<byte> AuthenticationData { get; init; }
+
+    /// <summary>
+    /// Gets the callback that answers each challenge of the server's during enhanced authentication, or
+    /// <see langword="null"/>, the default, for a method whose server sends none. It needs an
+    /// <see cref="AuthenticationMethod"/>. A challenge that comes when there is no callback ends the connect with
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/>.
+    /// </summary>
+    /// <remarks>
+    /// It runs on the read loop, within the connect's deadline of 10 seconds, which covers the link, every
+    /// challenge and the CONNACK together. It must compute its answer and return, as a message handler must: the
+    /// deadline cannot interrupt it, and <see cref="MqttWireClient.ConnectAsync"/> and the client's disposal wait
+    /// for a callback that does not return. It is not called again, and the connect does not complete, before the
+    /// answer it returned is written. What the server sends last, with its CONNACK, goes to
+    /// <see cref="OnAuthenticated"/> and is in <see cref="MqttConnectAck.AuthenticationData"/>.
+    /// </remarks>
+    public MqttAuthenticationHandler? OnAuthenticate { get; init; }
+
+    /// <summary>
+    /// Gets the callback that checks the server's last word of an enhanced authentication, the Authentication Data
+    /// of the CONNACK that accepts the connection, or <see langword="null"/>, the default, for a method in which
+    /// the server proves nothing. It needs an <see cref="AuthenticationMethod"/>. When it returns
+    /// <see langword="false"/> or throws, the connect ends with
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/> and the client sends the server nothing but a
+    /// DISCONNECT.
+    /// </summary>
+    /// <remarks>
+    /// It runs on the read loop, as <see cref="OnAuthenticate"/> does, before the client is connected: before a
+    /// <see cref="Session"/> is resumed and what it kept is sent again, and before
+    /// <see cref="MqttWireClient.ConnectAsync"/> completes. A mechanism in which the server proves itself (the
+    /// server's signature of SCRAM) is checked here, and not after the connect: a server that has not proved
+    /// itself must not be sent the messages a session kept.
+    /// </remarks>
+    public MqttAuthenticatedHandler? OnAuthenticated { get; init; }
+
+    /// <summary>
     /// Gets the keep-alive interval, from 1 to 65,535 seconds. A fraction is rounded up to whole seconds.
     /// </summary>
     public TimeSpan KeepAlive { get; init; } = TimeSpan.FromSeconds(15);

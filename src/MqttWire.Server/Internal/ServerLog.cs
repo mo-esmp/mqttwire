@@ -584,4 +584,20 @@ internal static partial class ServerLog
     [LoggerMessage(EventId = 28, Level = LogLevel.Debug,
         Message = "The session of client {ClientId} ended while the client was away: {Reason}.")]
     public static partial void AwaySessionEnded(ILogger logger, string clientId, MqttCloseReason reason);
+
+    /// <summary>
+    /// Logs that a client did not answer a challenge of its enhanced authentication, or did not take one, within the
+    /// authentication deadline, so the connection was refused with CONNACK 0x82, or aborted when the challenge was
+    /// still being written. It is the client's doing, so it is a debug line; a host that does not answer is event 4.
+    /// The line never holds the authentication method or data.
+    /// </summary>
+    /// <param name="logger">
+    /// The server's logger.
+    /// </param>
+    /// <param name="clientId">
+    /// The client identifier of the CONNECT.
+    /// </param>
+    [LoggerMessage(EventId = 29, Level = LogLevel.Debug,
+        Message = "Client {ClientId} did not complete its authentication exchange within the authentication deadline; the connection was refused.")]
+    public static partial void AuthenticationExchangeTimedOut(ILogger logger, string clientId);
 }

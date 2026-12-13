@@ -14,7 +14,11 @@ stopping (`0x8B`). They also cover retained messages: one is sent to a later sub
 retain flag, at each QoS and before the SUBACK; Retain Handling 2 gets none; an empty payload
 removes one; and a client that asked for No Local does not get its own publish back. And they
 cover a group of shared subscribers with an MQTT.js member and an MQTTnet member: each message
-reaches one member, in turn, and a plain subscriber of the topic gets every one.
+reaches one member, in turn, and a plain subscriber of the topic gets every one. And they cover
+enhanced authentication against a host started with `--enhanced-authentication true`: MQTT.js names
+the host's method, answers its challenge and gets the host's last word with the CONNACK; a wrong
+answer is refused with `0x87`, another method with `0x8C`, and so is any method by a host that takes
+no part.
 
 ## Running them
 

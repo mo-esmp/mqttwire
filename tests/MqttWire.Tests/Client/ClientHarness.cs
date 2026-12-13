@@ -102,6 +102,18 @@ internal sealed class ClientHarness
     /// <param name="session">
     /// The session the client connects with, or <see langword="null"/> for none.
     /// </param>
+    /// <param name="authenticationMethod">
+    /// The Authentication Method the client connects with, or <see langword="null"/> for none.
+    /// </param>
+    /// <param name="authenticationData">
+    /// The Authentication Data of the CONNECT; empty for none.
+    /// </param>
+    /// <param name="onAuthenticate">
+    /// The callback that answers the server's challenges, or <see langword="null"/> for none.
+    /// </param>
+    /// <param name="onAuthenticated">
+    /// The callback that checks the server's last word, or <see langword="null"/> for none.
+    /// </param>
     /// <returns>
     /// The harness.
     /// </returns>
@@ -111,7 +123,11 @@ internal sealed class ClientHarness
         MqttMessageHandler? onMessage = null,
         Action<MqttClientCloseInfo>? onClosed = null,
         int? maxIncomingPacketBytes = null,
-        MqttClientSession? session = null)
+        MqttClientSession? session = null,
+        string? authenticationMethod = null,
+        ReadOnlyMemory<byte> authenticationData = default,
+        MqttAuthenticationHandler? onAuthenticate = null,
+        MqttAuthenticatedHandler? onAuthenticated = null)
     {
         MqttWireClientOptions options = new()
         {
@@ -122,6 +138,10 @@ internal sealed class ClientHarness
             KeepAlive = keepAlive ?? TimeSpan.FromSeconds(15),
             MaxIncomingPacketBytes = maxIncomingPacketBytes ?? 1_048_576,
             Session = session,
+            AuthenticationMethod = authenticationMethod,
+            AuthenticationData = authenticationData,
+            OnAuthenticate = onAuthenticate,
+            OnAuthenticated = onAuthenticated,
         };
         List<MqttClientCloseInfo> closed = [];
         MemoryLinkConnector connector = new();
