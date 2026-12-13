@@ -1,4 +1,5 @@
 ﻿using System.Net.WebSockets;
+using MqttWire.Client;
 using MqttWire.Codec;
 using MqttWire.Tests.Codec;
 
@@ -618,8 +619,188 @@ public sealed class AuthenticationTests
     }
 
     /// <summary>
+    /// Proves the server's last word, the Authentication Data of the accepting CONNACK, is handed to
+    /// <c>OnAuthenticated</c> once, and that a callback that accepts it lets the connect complete.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_OnAuthenticatedAcceptsTheServersLastWord_Connects()
+    {
+        // Arrange
+        List<byte[]> lastWords = [];
+        ClientHarness harness = ClientHarness.Create(authenticationMethod: "m", onAuthenticated: data =>
+        {
+            lastWords.Add(data.ToArray());
+            return true;
+        });
+
+        // Act
+        MqttConnectAck ack = await harness.ConnectAsync(s_connAckWithData).Within("The connect");
+
+        // Assert
+        ack.IsConnected.ShouldBeTrue();
+        ack.AuthenticationData.ToArray().ShouldBe([0x09, 0x08]);
+        lastWords.Count.ShouldBe(1);
+        lastWords[0].ShouldBe([0x09, 0x08]);
+        harness.Client.IsConnected.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves a server whose last word the application does not accept is not connected to: the connect fails with
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/>, with the exception when the callback threw and
+    /// none when it returned <see langword="false"/>, and the client sends DISCONNECT 0x83 and closes the link.
+    /// </summary>
+    /// <param name="throws">
+    /// Whether the callback throws; otherwise it returns <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConnectAsync_OnAuthenticatedDoesNotAcceptTheServer_ReturnsAuthenticationFailed(bool throws)
+    {
+        // Arrange
+        CountingPool pool = new();
+        InvalidOperationException thrown = new("The server's signature is wrong.");
+        ClientHarness harness = ClientHarness.Create(pool: pool, authenticationMethod: "m",
+            onAuthenticated: _ => throws ? throw thrown : false);
+
+        // Act
+        MqttConnectAck ack = await harness.ConnectAsync(s_connAckWithData).Within("The connect");
+        WebSocketCloseStatus? closedWith = harness.Link.ClosedWith;
+        harness.Link.EndFromPeer();
+
+        // Assert
+        ack.IsConnected.ShouldBeFalse();
+        ack.Failure.ShouldBe(MqttClientCloseReason.AuthenticationFailed);
+        ack.Exception.ShouldBeSameAs(throws ? thrown : null);
+        harness.NextPacket().ShouldBe(s_connectWithoutData);
+        harness.NextPacket().ShouldBe(s_disconnectImplementationSpecific);
+        closedWith.ShouldBe(WebSocketCloseStatus.NormalClosure);
+        harness.Client.IsConnected.ShouldBeFalse();
+        harness.Closed.ShouldBeEmpty();
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves a server that has not proved itself is sent nothing a session kept: with a CONNACK that says Session
+    /// Present 1 and a last word the application does not accept, the client writes its CONNECT and a DISCONNECT
+    /// and no publish again, and the session keeps the publish for a server that does prove itself.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_OnAuthenticatedRefusesAServerThatResumesTheSession_SendsNothingTheSessionKept()
+    {
+        // Arrange
+        MqttClientSession session = new(TimeSpan.FromMinutes(5));
+        ClientHarness first = ClientHarness.Create(session: session, authenticationMethod: "m");
+        (await first.ConnectAsync(s_connAck).Within("The first connect")).IsConnected.ShouldBeTrue();
+        _ = first.Client.PublishAsync("a/b", "hi"u8.ToArray(), MqttQoS.AtLeastOnce);
+        first.Link.EndFromPeer();
+        await first.Client.DisposeAsync().AsTask().Within("The first client's end");
+        ClientHarness second = ClientHarness.Create(session: session, authenticationMethod: "m",
+            onAuthenticated: static _ => false);
+
+        // Act: Session Present 1, the method "m" and the data 09 08.
+        MqttConnectAck ack = await second.ConnectAsync(Hex.Parse("20 0C 01 00 09 15 00 01 6D 16 00 02 09 08"))
+            .Within("The second connect");
+        second.Link.EndFromPeer();
+
+        // Assert
+        ack.Failure.ShouldBe(MqttClientCloseReason.AuthenticationFailed);
+        second.NextPacket()[0].ShouldBe((byte)0x10);
+        second.NextPacket().ShouldBe(s_disconnectImplementationSpecific);
+        Should.Throw<InvalidOperationException>(() => second.NextPacket());
+        session.KeptCount.ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves a client answers as many challenges as its cap allows, sixteen, and connects.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_AsManyChallengesAsTheCap_AnswersThemAllAndConnects()
+    {
+        // Arrange
+        int calls = 0;
+        ClientHarness harness = ClientHarness.Create(authenticationMethod: "m", onAuthenticate: _ =>
+        {
+            calls++;
+            return new byte[] { 0x01, 0x02 };
+        });
+        Task<MqttConnectAck> connect = harness.Client.ConnectAsync();
+        harness.NextPacket().ShouldBe(s_connectWithoutData);
+
+        // Act
+        for (int challenge = 0; challenge < ClientLimits.MaxAuthenticationChallenges; challenge++)
+        {
+            harness.Link.Deliver(s_challenge);
+            harness.NextPacket().ShouldBe(KnownPackets.AuthContinue);
+        }
+
+        harness.Link.Deliver(s_connAck);
+        MqttConnectAck ack = await connect.Within("The connect");
+
+        // Assert
+        ack.IsConnected.ShouldBeTrue();
+        calls.ShouldBe(16);
+    }
+
+    /// <summary>
+    /// Proves a server cannot make a client hold answers without end by sending challenges while a write of the
+    /// client's does not complete: the client answers sixteen, each waiting in a pooled buffer, and the next ends
+    /// the connect with <see cref="MqttClientCloseReason.AuthenticationFailed"/>; the callback is not asked again,
+    /// and every buffer is back when the held write ends.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_ChallengesKeepComingWhileAWriteIsHeld_AnswersSixteenAndFails()
+    {
+        // Arrange
+        CountingPool pool = new();
+        int calls = 0;
+        ClientHarness harness = ClientHarness.Create(pool: pool, authenticationMethod: "m", onAuthenticate: _ =>
+        {
+            calls++;
+            return new byte[ushort.MaxValue];
+        });
+        Task<MqttConnectAck> connect = harness.Client.ConnectAsync();
+        harness.NextPacket().ShouldBe(s_connectWithoutData);
+        harness.Link.HoldWrites();
+
+        // Act
+        for (int challenge = 0; challenge < 40; challenge++)
+        {
+            harness.Link.Deliver(s_challenge);
+        }
+
+        int callsWhileHeld = calls;
+        harness.Link.CompleteHeldWrites();
+        MqttConnectAck ack = await connect.Within("The connect");
+        harness.Link.EndFromPeer();
+
+        // Assert
+        callsWhileHeld.ShouldBe(16);
+        calls.ShouldBe(16);
+        ack.Failure.ShouldBe(MqttClientCloseReason.AuthenticationFailed);
+        ack.Exception.ShouldBeOfType<InvalidOperationException>().Message.ShouldContain("16");
+        harness.Client.IsConnected.ShouldBeFalse();
+        pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves the options of enhanced authentication are checked when the client is created: a method MQTT cannot
-    /// carry, data over 65,535 bytes, and data or a callback without a method each throw, naming the options.
+    /// carry, data over 65,535 bytes, and data or either callback without a method each throw, naming the options.
     /// </summary>
     /// <param name="what">
     /// What is wrong with the options.
@@ -632,6 +813,7 @@ public sealed class AuthenticationTests
     [InlineData("data over 65,535 bytes")]
     [InlineData("data without a method")]
     [InlineData("callback without a method")]
+    [InlineData("verifying callback without a method")]
     public void Constructor_AuthenticationOptionsNotUsable_ThrowsArgumentException(string what)
     {
         // Arrange
@@ -655,6 +837,7 @@ public sealed class AuthenticationTests
                 _ => default,
             },
             OnAuthenticate = what == "callback without a method" ? static _ => ReadOnlyMemory<byte>.Empty : null,
+            OnAuthenticated = what == "verifying callback without a method" ? static _ => true : null,
         };
 
         // Act

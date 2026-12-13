@@ -87,6 +87,12 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     private readonly byte[]? _authenticationMethod;
 
     /// <summary>
+    /// How many challenges of an enhanced authentication this connect has been sent; read and written by the read
+    /// loop alone, and compared with <see cref="ClientLimits.MaxAuthenticationChallenges"/>.
+    /// </summary>
+    private int _challenges;
+
+    /// <summary>
     /// Where the connection is; changed under <see cref="_gate"/>.
     /// </summary>
     private volatile Phase _phase;
@@ -358,10 +364,11 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     {
         if (options.AuthenticationMethod is not { } method)
         {
-            if (!options.AuthenticationData.IsEmpty || options.OnAuthenticate is not null)
+            if (!options.AuthenticationData.IsEmpty || options.OnAuthenticate is not null
+                || options.OnAuthenticated is not null)
             {
                 throw new ArgumentException(
-                    "Authentication data and an OnAuthenticate callback need an authentication method.",
+                    "Authentication data, an OnAuthenticate callback and an OnAuthenticated callback need an authentication method.",
                     nameof(options));
             }
 

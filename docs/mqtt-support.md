@@ -400,7 +400,13 @@ the client's AUTH `0x18`, at most 65,535 bytes. An AUTH with another reason code
 method ends the connect with DISCONNECT `0x82`; so does any AUTH for a client that named no
 method, and any AUTH after the CONNACK. A challenge the application cannot answer (the callback
 throws, returns too much, or there is none) ends the connect with DISCONNECT `0x83` and the
-failure `AuthenticationFailed`.
+failure `AuthenticationFailed`. So does a seventeenth challenge: a client answers at most 16 in
+one connect, which bounds the answers a server can make it hold while a write does not
+complete. The Authentication Data of an accepting CONNACK is handed to the `OnAuthenticated`
+callback before the client is connected: when the callback returns `false` or throws, the
+connect ends with DISCONNECT `0x83` and `AuthenticationFailed`, no session is resumed, and
+nothing a session kept is sent. Both callbacks run on the read loop, and the connect's deadline
+of 10 seconds does not interrupt them: `ConnectAsync` waits for a callback that does not return.
 
 **What else the client does with what it reads.** A PUBLISH with a Topic Alias ends the
 connection with DISCONNECT `0x94`; a packet over `MaxIncomingPacketBytes` with `0x95`, before
@@ -505,6 +511,7 @@ the subscribe ran.
 | QoS 2 publishes from the server waiting for PUBREL | 1,024; a new QoS 1 or 2 publish beyond them ends the connection with `0x93` |
 | Publish bytes waiting for a slow link | 1 MiB; a publish beyond it fails with `SendQueueFull`, except that one is always taken when nothing waits |
 | Answers waiting to be written (PUBACK, PUBREC, PUBREL, PUBCOMP) | 4,096, checked after each batch of up to 16 is handed over, so at most 4,112 wait; once the count passes 4,096 the client stops reading until enough of them are written to bring it back to 4,096 or fewer |
+| Challenges answered in one connect (enhanced authentication) | 16; one more ends the connect with `AuthenticationFailed` and DISCONNECT `0x83` |
 
 ## 7. Deadlines
 

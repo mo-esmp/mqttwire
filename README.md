@@ -722,20 +722,25 @@ await using MqttWireClient client = new(new MqttWireClientOptions
     AuthenticationMethod = "SCRAM-SHA-256",
     AuthenticationData = scram.FirstMessage(),
     OnAuthenticate = challenge => scram.Answer(challenge),           // the challenge is valid only during the call
+    OnAuthenticated = lastWord => scram.Verify(lastWord),            // the server's proof, before anything else is sent
 });
 MqttConnectAck ack = await client.ConnectAsync(cancellationToken);
-bool trusted = ack.IsConnected && scram.Verify(ack.AuthenticationData.Span);   // the server's last word
 ```
 
 - `OnAuthenticate` runs on the client's read loop, once for each challenge: compute the answer
-  and return it, as in `OnMessage`. What it needs between two challenges it keeps itself.
+  and return it, as in `OnMessage`. What it needs between two challenges it keeps itself. The
+  connect's deadline cannot interrupt your code: `ConnectAsync` waits for a callback that does
+  not return. A client answers at most 16 challenges in one connect.
 - The exchange is part of the connect and shares its 10 seconds. A refusal is in the result as
   any other (`ack.Failure`, `ack.ReasonCode`), with the data the server sent with it.
 - If the callback throws, or the server sends a challenge and there is no callback,
   `ack.Failure` is `AuthenticationFailed` and `ack.Exception` says why; `ConnectAsync` does not
   throw for it.
-- A mechanism in which the server proves itself too puts its proof in
-  `ack.AuthenticationData`: check it, and dispose the client when it does not hold.
+- A mechanism in which the server proves itself too puts its proof in the CONNACK: check it in
+  `OnAuthenticated`, which gets that data before the client is connected. Return `false`, or
+  throw, and the connect ends with `AuthenticationFailed`: no session is resumed, and none of
+  the messages a `Session` kept is sent to a server that has not proved itself. Checking
+  `ack.AuthenticationData` after `ConnectAsync` would be too late for those.
 - Without `AuthenticationMethod` the client connects as before.
 
 ### Reconnecting client
@@ -745,9 +750,10 @@ your `ClientOptions` callback before each one (so an expired token can be replac
 between attempts, and subscribes again to what you subscribed to through it, with the QoS and
 the Subscription Identifier you gave. It stops when
 retrying cannot help, such as a bad password. A client that authenticates with a challenge does
-so again on every connection, with the method, the data and the `OnAuthenticate` of the options
-your callback returns for that attempt; an exchange your callback could not answer is reported
-to `OnCallbackError` and tried again.
+so again on every connection, with the method, the data, the `OnAuthenticate` and the
+`OnAuthenticated` of the options your callback returns for that attempt; an exchange your
+callback could not answer, or whose last word it did not accept, is reported to
+`OnCallbackError` when there is an exception, and tried again.
 
 By default it does not bring back messages missed while disconnected, does not queue publishes
 while disconnected, and does not send anything a second time. `OnConnected` with `IsReconnect`

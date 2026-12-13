@@ -91,9 +91,11 @@ public sealed class MqttConnectAck
     public IReadOnlyList<MqttWireUserProperty> UserProperties { get; }
 
     /// <summary>
-    /// Gets the network error behind <see cref="MqttClientCloseReason.Unreachable"/>, if any, or what kept the
-    /// client from answering a challenge behind <see cref="MqttClientCloseReason.AuthenticationFailed"/>: the
-    /// exception <see cref="MqttWireClientOptions.OnAuthenticate"/> threw, or one that says what is wrong.
+    /// Gets the network error behind <see cref="MqttClientCloseReason.Unreachable"/>, if any, or what is behind
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/>: the exception
+    /// <see cref="MqttWireClientOptions.OnAuthenticate"/> or <see cref="MqttWireClientOptions.OnAuthenticated"/>
+    /// threw, or one that says what kept the client from answering a challenge; <see langword="null"/> when
+    /// <see cref="MqttWireClientOptions.OnAuthenticated"/> returned <see langword="false"/>.
     /// </summary>
     public Exception? Exception { get; }
 }

@@ -111,6 +111,9 @@ internal sealed class ClientHarness
     /// <param name="onAuthenticate">
     /// The callback that answers the server's challenges, or <see langword="null"/> for none.
     /// </param>
+    /// <param name="onAuthenticated">
+    /// The callback that checks the server's last word, or <see langword="null"/> for none.
+    /// </param>
     /// <returns>
     /// The harness.
     /// </returns>
@@ -123,7 +126,8 @@ internal sealed class ClientHarness
         MqttClientSession? session = null,
         string? authenticationMethod = null,
         ReadOnlyMemory<byte> authenticationData = default,
-        MqttAuthenticationHandler? onAuthenticate = null)
+        MqttAuthenticationHandler? onAuthenticate = null,
+        MqttAuthenticatedHandler? onAuthenticated = null)
     {
         MqttWireClientOptions options = new()
         {
@@ -137,6 +141,7 @@ internal sealed class ClientHarness
             AuthenticationMethod = authenticationMethod,
             AuthenticationData = authenticationData,
             OnAuthenticate = onAuthenticate,
+            OnAuthenticated = onAuthenticated,
         };
         List<MqttClientCloseInfo> closed = [];
         MemoryLinkConnector connector = new();

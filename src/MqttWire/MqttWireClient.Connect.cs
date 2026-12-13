@@ -270,8 +270,9 @@ public sealed partial class MqttWireClient
     /// reason ended it first; <see cref="EndStep.Close"/> for a refusal this call recorded;
     /// <see cref="EndStep.DisconnectAndClose"/> for a packet that is not CONNACK, a malformed CONNACK, one with
     /// Session Present or a reason code that is neither success nor a refusal, or one that accepts a client that
-    /// named an Authentication Method without naming the same; for a challenge, what <see cref="HandleChallenge"/>
-    /// returns.
+    /// named an Authentication Method without naming the same; <see cref="EndStep.DisconnectRecorded"/> when the
+    /// application's <see cref="MqttWireClientOptions.OnAuthenticated"/> did not accept the server's last word and
+    /// this call recorded the end; for a challenge, what <see cref="HandleChallenge"/> returns.
     /// </returns>
     private EndStep HandleConnAck(in PacketHeader header, ReadOnlySpan<byte> packet, out MqttReasonCode disconnect)
     {
@@ -308,6 +309,27 @@ public sealed partial class MqttWireClient
             return EndStep.DisconnectAndClose;
         }
 
+        // The server's last word is checked before anything is done with its acceptance: a server that has not
+        // proved itself is sent nothing that a session kept.
+        return TryVerifyServer(connAck.Properties, out Exception? failure)
+            ? AcceptConnAck(connAck)
+            : FailAuthentication(failure, out disconnect);
+    }
+
+    /// <summary>
+    /// Makes the client connected on a CONNACK that accepts the connection and has passed every check: takes the
+    /// server's limits, resumes or clears the session, hands a resumed session's first publishes to the send path
+    /// and completes the connect.
+    /// </summary>
+    /// <param name="connAck">
+    /// The decoded CONNACK, with reason code 0.
+    /// </param>
+    /// <returns>
+    /// <see cref="EndStep.None"/>: the connection is accepted and the connect completes now, or another reason
+    /// ended it first.
+    /// </returns>
+    private EndStep AcceptConnAck(in ConnAckPacket connAck)
+    {
         // The last packet of an authentication exchange: cleared when it leaves the buffer, and nothing after it.
         _receive.StopClearingAfterThisPacket();
         OutgoingRecords records = ReadServerLimits(connAck.Properties, out MqttQoS maximumQoS,
@@ -403,7 +425,9 @@ public sealed partial class MqttWireClient
     /// application's <see cref="MqttWireClientOptions.OnAuthenticate"/> is called with its data, and what it returns
     /// is sent as the data of an AUTH with reason code 0x18, in a pooled buffer that is cleared when its write has
     /// ended. When the client cannot answer, because the callback threw, returned more than 65,535 bytes, or there
-    /// is none, the connect ends with <see cref="MqttClientCloseReason.AuthenticationFailed"/> and DISCONNECT 0x83.
+    /// is none, or because the server has sent more challenges than
+    /// <see cref="ClientLimits.MaxAuthenticationChallenges"/>, the connect ends with
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/> and DISCONNECT 0x83.
     /// </summary>
     /// <param name="packet">
     /// The whole packet, a view of the receive buffer.
@@ -436,10 +460,7 @@ public sealed partial class MqttWireClient
 
         if (!TryAnswerChallenge(auth.Data, out ReadOnlyMemory<byte> answer, out Exception? failure))
         {
-            disconnect = MqttReasonCode.ImplementationSpecificError;
-            MqttClientCloseInfo info = new(MqttClientCloseReason.AuthenticationFailed,
-                MqttReasonCode.ImplementationSpecificError, ReasonString: null, failure);
-            return TryBeginEnd(info, EndMode.Close) ? EndStep.DisconnectRecorded : EndStep.None;
+            return FailAuthentication(failure, out disconnect);
         }
 
         byte[] buffer = _pool.Rent(AuthCodec.GetSize(method, answer.Span));
@@ -452,7 +473,67 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Asks the application's <see cref="MqttWireClientOptions.OnAuthenticate"/> for the answer to a challenge.
+    /// Ends a connect whose enhanced authentication failed on the client's side: a challenge it could not answer,
+    /// or a last word of the server's that the application did not accept. Records
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/>, for the caller to send DISCONNECT 0x83 and close.
+    /// </summary>
+    /// <param name="failure">
+    /// The exception behind the failure, which <see cref="MqttConnectAck.Exception"/> hands to the caller, or
+    /// <see langword="null"/> when <see cref="MqttWireClientOptions.OnAuthenticated"/> returned
+    /// <see langword="false"/>.
+    /// </param>
+    /// <param name="disconnect">
+    /// The DISCONNECT's reason code, 0x83.
+    /// </param>
+    /// <returns>
+    /// <see cref="EndStep.DisconnectRecorded"/> when this call recorded the end; <see cref="EndStep.None"/> when
+    /// another reason ended the connection first.
+    /// </returns>
+    private EndStep FailAuthentication(Exception? failure, out MqttReasonCode disconnect)
+    {
+        disconnect = MqttReasonCode.ImplementationSpecificError;
+        MqttClientCloseInfo info = new(MqttClientCloseReason.AuthenticationFailed,
+            MqttReasonCode.ImplementationSpecificError, ReasonString: null, failure);
+        return TryBeginEnd(info, EndMode.Close) ? EndStep.DisconnectRecorded : EndStep.None;
+    }
+
+    /// <summary>
+    /// Asks the application's <see cref="MqttWireClientOptions.OnAuthenticated"/> whether the server's last word of
+    /// an enhanced authentication, the Authentication Data of its accepting CONNACK, holds. A client without the
+    /// callback, which only one that named an Authentication Method can have, accepts every server.
+    /// </summary>
+    /// <param name="properties">
+    /// The properties of the accepting CONNACK, a view of the receive buffer, valid during the call.
+    /// </param>
+    /// <param name="failure">
+    /// What the callback threw when the result is <see langword="false"/>; <see langword="null"/> when it returned
+    /// <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when there is no callback or it accepted the server.
+    /// </returns>
+    private bool TryVerifyServer(in PropertyBlock properties, out Exception? failure)
+    {
+        failure = null;
+        if (Options.OnAuthenticated is not { } onAuthenticated)
+        {
+            return true;
+        }
+
+        try
+        {
+            return onAuthenticated(properties.GetBytes(PropertyId.AuthenticationData));
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Asks the application's <see cref="MqttWireClientOptions.OnAuthenticate"/> for the answer to a challenge,
+    /// unless the server has sent more challenges than <see cref="ClientLimits.MaxAuthenticationChallenges"/>.
     /// </summary>
     /// <param name="challenge">
     /// The challenge's Authentication Data, a view of the receive buffer, valid during the call.
@@ -462,7 +543,7 @@ public sealed partial class MqttWireClient
     /// </param>
     /// <param name="failure">
     /// Why there is no answer when the result is <see langword="false"/>: what the callback threw, or an exception
-    /// that says there is no callback or that its answer is too long.
+    /// that says there is no callback, that its answer is too long, or that the server sent too many challenges.
     /// </param>
     /// <returns>
     /// <see langword="true"/> when the callback gave an answer MQTT can carry.
@@ -472,6 +553,15 @@ public sealed partial class MqttWireClient
     {
         answer = default;
         failure = null;
+        if (++_challenges > ClientLimits.MaxAuthenticationChallenges)
+        {
+            // Each answer waits in a pooled buffer until it is written, and a server can send challenges faster
+            // than a stalled write takes the answers: the count bounds what it can make the client hold.
+            failure = new InvalidOperationException(
+                $"The server sent more than {ClientLimits.MaxAuthenticationChallenges} authentication challenges.");
+            return false;
+        }
+
         if (Options.OnAuthenticate is not { } onAuthenticate)
         {
             failure = new InvalidOperationException(

@@ -14,7 +14,9 @@ This is for both sides. It changes `src/MqttWire/Codec`, which the client and th
 
 Status: written on 2026-12-13, before the change, and brought in step with it where the
 implementation showed a better way (the method kept once, section 5.3; the interop tests in one
-file, section 9). The choices of section 6 were made by the owner on 2026-12-13; those of
+file, section 9) and where the review of the pull request found a gap (the check of the
+server's last word and the cap on the challenges a client answers, section 5.5; proposals 14 to
+16 of section 7). The choices of section 6 were made by the owner on 2026-12-13; those of
 section 7 by Claude, for the owner to check in the review of the pull request.
 
 ## 1. Intent
@@ -237,7 +239,9 @@ The connection stays Authenticating from the CONNECT to the host's last answer.
   | the client's AUTH, or the write of a challenge | CONNACK `0x82`, event 29, when nothing is being written; otherwise the link is aborted | CONNACK `0x8B` likewise |
 
   A read that is left pending by either is awaited to its end, which the close brings within the
-  close deadline, before its buffer goes back (design 6.8, rule 4).
+  close deadline, before its buffer goes back (design 6.8, rule 4). The token is looked at once
+  more before an answer is framed: an answer that needed no wait, because it lay in the buffer
+  or was read at once, is not handed to the host of an exchange whose deadline has passed.
 - **At most 8 challenges** for one connection (section 5.2).
 - **The admission step, the CONNACK and everything after are as they are.** `OnAdmit` and
   `OnClosed` see no difference. A connection is admitted only after the exchange, so an exchange
@@ -270,7 +274,10 @@ public sealed class MqttWireClientOptions
     public string? AuthenticationMethod { get; init; }             // new
     public ReadOnlyMemory<byte> AuthenticationData { get; init; }  // new; sent in the CONNECT
     public MqttAuthenticationHandler? OnAuthenticate { get; init; } // new
+    public MqttAuthenticatedHandler? OnAuthenticated { get; init; } // new
 }
+
+public delegate bool MqttAuthenticatedHandler(ReadOnlySpan<byte> authenticationData);            // new
 
 public sealed class MqttConnectAck
 {
@@ -287,35 +294,55 @@ public enum MqttClientCloseReason
 
 - **The options are checked when the client is created:** the method is not empty, holds no
   U+0000 and no unpaired surrogate, and is at most 65,535 bytes of UTF-8; the data is at most
-  65,535 bytes; data or a callback without a method throws `ArgumentException`.
+  65,535 bytes; data or either callback without a method throws `ArgumentException`.
 - **With a method,** the CONNECT carries it, and the data when there is some. Until the CONNACK
   the client accepts an AUTH `0x18` that names the same method: `OnAuthenticate` is called on the
   read loop with the challenge's data, a view valid during the call, and what it returns is sent
   as the data of an AUTH `0x18`. The callback keeps what it needs between two challenges itself.
-- **The server's last word is in the result.** An accepting CONNACK must name the same method
-  (MQTT-4.12.0-5); its data, and that of a refusal, is in `MqttConnectAck.AuthenticationData`.
-  An application that must check it (the server's signature of SCRAM) does so after
-  `ConnectAsync`, and disposes the client when it does not hold.
+- **The server's last word is checked before the client is connected.** An accepting CONNACK
+  must name the same method (MQTT-4.12.0-5). Its data is handed to `OnAuthenticated`, on the read
+  loop, before anything is done with the acceptance: before a session is resumed, before what
+  the session kept is sent again, and before `ConnectAsync` completes. A mechanism in which the
+  server proves itself (the server's signature of SCRAM) is checked there. When the callback
+  returns `false` or throws, the connect ends with `AuthenticationFailed` and DISCONNECT `0x83`,
+  and the server has been sent nothing but the exchange: a server that sends an accepting
+  CONNACK with Session Present 1 and a proof that does not hold gets none of the session's
+  messages. Checking after `ConnectAsync` would be too late for them. The data, and that of a
+  refusal, is also in `MqttConnectAck.AuthenticationData`.
 - **Faults of the server** end the connect with `ProtocolError` and DISCONNECT `0x82`: an AUTH
   with another reason code or another method, an accepting CONNACK with another method or none,
   and, as today, any AUTH for a client that named no method or after the CONNACK.
 - **`AuthenticationFailed`** is the connect's `Failure` when the client could not answer:
   `OnAuthenticate` threw, returned more than 65,535 bytes, or there is none and the server sent a
-  challenge. The exception is in `MqttConnectAck.Exception`. The client sends DISCONNECT `0x83`
-  and closes. `ConnectAsync` does not throw for it.
+  challenge; when the server sent a seventeenth challenge; and when `OnAuthenticated` did not
+  accept the server's last word. The exception is in `MqttConnectAck.Exception`, which is `null`
+  when `OnAuthenticated` returned `false`. The client sends DISCONNECT `0x83` and closes.
+  `ConnectAsync` does not throw for it.
+- **A client answers at most 16 challenges in one connect.** An answer is not awaited: it waits
+  in a pooled buffer until it is written, and a server can send challenges faster than a write
+  that does not complete takes the answers. A server cannot send a challenge before it has the
+  answer to the last, so an honest one sends a few; the cap bounds what any server can make the
+  client hold until the connect deadline, at 16 answers.
 - **The connect deadline bounds the exchange:** 10 seconds for the link, every challenge and the
-  CONNACK together, as before.
+  CONNACK together, as before. It cannot interrupt the application's code: the callbacks run on
+  the read loop, as `OnMessage` does, and must compute and return. `ConnectAsync`, and the
+  disposal of the client, wait for a callback that does not return, because the connect
+  completes only when the connection has ended, its buffers are back and its session is free
+  for the next client; the deadline has by then aborted the link, and what the callback returns
+  is dropped.
 - **Without a method** nothing changes: the bytes of the CONNECT, and what the client accepts.
 
 ### 5.6 The reconnecting client
 
 - **It runs the exchange on every connection:** the options of an attempt, the method, the data
-  and the callback with whatever it captured, come from `ClientOptions`, which is called before
-  each one.
+  and the callbacks with whatever they captured, come from `ClientOptions`, which is called
+  before each one. `OnAuthenticated` checks the server of every connection before the session
+  is resumed on it.
 - **`0x8C` (bad authentication method) stops it,** as the refusals do that the same CONNECT would
   meet again (design 6.3).
 - **`AuthenticationFailed` counts as a failed attempt,** which is retried; its exception goes to
-  `OnCallbackError`.
+  `OnCallbackError`. An `OnAuthenticated` that returned `false` has no exception and is not
+  reported: the application's own code said no.
 - **The final data** is in `MqttConnectedInfo.Ack`, which `OnConnected` already gets.
 
 ### 5.7 Logging (design 6.12)
@@ -353,7 +380,7 @@ for a host's mistake, 16 for the stop, 17 for a client that disconnected, 18 for
 | A connect without a method, server | - | one test of the CONNECT's properties, which it already made |
 | A connect with a method, server | refused | the method as a string, a copy of each step's data, an array for each AUTH and for the CONNACK, and two small objects for a wait for the client that does not end at once |
 | `MqttConnectRequest` | - | three references |
-| A client | - | one reference (the method's bytes), and one flag in its receive buffer |
+| A client | - | one reference (the method's bytes), one count of challenges, and one flag in its receive buffer |
 | A packet after the CONNACK, either side | - | nothing more |
 
 ## 6. Decided by the owner (2026-12-13)
@@ -393,6 +420,19 @@ for a host's mistake, 16 for the stop, 17 for a client that disconnected, 18 for
 13. **The test host takes a flag,** `--enhanced-authentication`, and then runs a method of its
     own for the MQTT.js interop.
 
+Added in the review of the pull request, each for a gap the review found:
+
+14. **`OnAuthenticated` checks the server's last word before the client is connected,** and
+    before a session is resumed (section 5.5). The first version left the check to the
+    application, after `ConnectAsync`, by when a resumed session's messages were on their way.
+15. **A client answers at most 16 challenges in one connect** (section 5.5): twice what the
+    server sends, and far more than a mechanism needs. The seventeenth is
+    `AuthenticationFailed`, not a protocol error: MQTT sets no limit, the client does.
+16. **A blocked callback is the application's, and the connect waits for it** (section 5.5),
+    as the client's disposal waits for a blocked `OnMessage`. The review asked that the connect
+    complete at its deadline all the same; it does not, because a completed connect promises
+    that the connection has ended and its session is free.
+
 ## 8. What changes for a host that does nothing
 
 Nothing. The option is off: a CONNECT with a method is refused with `0x8C` and an AUTH ends a
@@ -423,7 +463,8 @@ The server (`EnhancedAuthenticationTests`, and the files that exist):
   CONNACK's method and data; a refusal by the host at the first and at a later step;
 - the client's packets of the table in section 5.3, each with its CONNACK and its log event;
 - the deadline while the host is asked and while the client is waited for, at the first step and
-  at a later one; a partial AUTH; a challenge the client does not take;
+  at a later one; a partial AUTH; a challenge the client does not take; the deadline passing
+  before an answer that lay in the buffer is framed;
 - too many challenges, `Continue` without a method, data over the limit, a method too long;
 - the server stopping in each of the two waits; the link lost;
 - bytes behind the CONNECT and behind the last AUTH;
@@ -437,6 +478,9 @@ The client (`AuthenticationTests`, and the files that exist):
   the result, for an acceptance and for a refusal;
 - the faults of section 5.5, each with its `Failure` and its DISCONNECT;
 - the callback throwing, none, and too much data;
+- the server's last word accepted, refused and throwing; refused on a resumed session, with
+  nothing the session kept sent;
+- sixteen challenges answered; more while a write is held, with sixteen answers and no more;
 - the connect deadline in the middle of an exchange;
 - the buffers cleared; without a method, the bytes of today and no change in what is accepted.
 
@@ -461,5 +505,6 @@ Interop:
   change: the codec (`CodecBenchmarks`) and the client's receive path (`ClientBenchmarks`), which
   gains one test of a flag where its buffer goes back to the pool.
 
-The report, `docs/bench/2026-12-enhanced-authentication.md`, names the commits, the machine, the
-method and the run counts, and keeps every number it relies on.
+[The report](../bench/2026-12-enhanced-authentication.md) names the commits, the machine, the
+method and the run counts, and keeps every number it relies on. It found a client 8 bytes
+larger, for the reference to the method's bytes, and nothing else that moved.

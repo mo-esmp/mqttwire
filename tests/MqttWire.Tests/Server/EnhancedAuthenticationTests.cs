@@ -809,6 +809,59 @@ public sealed class EnhancedAuthenticationTests
     }
 
     /// <summary>
+    /// Proves an exchange whose deadline has passed hands the host no further answer, also when the answer needs
+    /// no wait: it came behind the CONNECT, and the deadline passes while the challenge is being written, so
+    /// nothing suspends between the challenge and the answer. The client is refused with CONNACK 0x82, and the
+    /// host, which would have accepted, is not asked again.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Exchange_DeadlinePassesBeforeABufferedAnswerIsFramed_RefusesWithoutAskingTheHostAgain()
+    {
+        // Arrange
+        ServerHarness harness = Create();
+        CancellationToken exchange = CancellationToken.None;
+        int calls = 0;
+        harness.Handler.Connect = (_, token) =>
+        {
+            exchange = token;
+            return ValueTask.FromResult(++calls == 1
+                ? MqttConnectResult.Continue(new byte[] { 0xA1 })
+                : MqttConnectResult.Accept());
+        };
+        TestConnection connection = harness.Accept();
+        bool passed = false;
+        connection.Link.Writing = _ =>
+        {
+            if (passed)
+            {
+                return;
+            }
+
+            // The challenge is being written: the deadline passes now, and its token is cancelled on a thread-pool
+            // thread before the write returns.
+            passed = true;
+            harness.Advance(ServerLimits.AuthenticationDeadline);
+            SpinWait.SpinUntil(() => exchange.IsCancellationRequested, TimeSpan.FromSeconds(30)).ShouldBeTrue();
+        };
+
+        // Act
+        connection.DeliverInline([.. ConnectNaming("m"), .. s_answer]);
+        await connection.Link.WhenWrittenAsync(2);
+        connection.Link.EndFromPeer();
+        await connection.RunEnded();
+
+        // Assert
+        connection.TakeWritten().ShouldBe([.. s_challenge, .. Refused(MqttReasonCode.ProtocolError)]);
+        calls.ShouldBe(1);
+        harness.Log.Entries.ShouldContain(static entry => entry.Id.Id == ExchangeTimedOutEvent);
+        harness.ClosedCalls().ShouldBeEmpty();
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that a client that does not answer a challenge within the authentication deadline, measured from its
     /// CONNECT, is refused with CONNACK 0x82 and the end is logged for what it is, at whichever step it stops
     /// answering; the run ends when the peer closes, and nothing is reported closed.

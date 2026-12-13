@@ -108,7 +108,7 @@ public sealed class AuthenticationInteropTests
     /// <summary>
     /// Proves MqttWire's client completes a challenge and response exchange with MQTTnet's broker: its CONNECT
     /// carries the method and the data, its callback answers the broker's challenge, and the broker's last word is
-    /// in the result of the connect. The connection then carries a message.
+    /// handed to <c>OnAuthenticated</c> and is in the result of the connect. The connection then carries a message.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -120,6 +120,7 @@ public sealed class AuthenticationInteropTests
         await using MqttNetBroker broker = await MqttNetBroker.StartAsync(authenticate: ChallengeAsync);
         Inbox<MqttQoS> inbox = new();
         List<string> challenges = [];
+        List<string> lastWords = [];
         await using MqttWireClient client = new(new MqttWireClientOptions
         {
             Uri = broker.WebSocketUri,
@@ -130,6 +131,11 @@ public sealed class AuthenticationInteropTests
             {
                 challenges.Add(Encoding.UTF8.GetString(challenge));
                 return (byte[])[.. "r:"u8, .. challenge];
+            },
+            OnAuthenticated = lastWord =>
+            {
+                lastWords.Add(Encoding.UTF8.GetString(lastWord));
+                return true;
             },
             OnMessage = (in MqttPublish message) =>
                 inbox.Add(new Received<MqttQoS>(message.GetTopic(), Encoding.UTF8.GetString(message.Payload), message.QoS)),
@@ -146,6 +152,7 @@ public sealed class AuthenticationInteropTests
         ack.AuthenticationMethod.ShouldBe(ExactTopicHandler.ChallengeMethod);
         Encoding.UTF8.GetString(ack.AuthenticationData.Span).ShouldBe("ok");
         challenges.ShouldBe(["c:hello"]);
+        lastWords.ShouldBe(["ok"]);
         received.Payload.ShouldBe("hi");
     }
 

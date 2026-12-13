@@ -110,12 +110,18 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   by the new `OnAuthenticate` callback (`MqttAuthenticationHandler`), which runs on the read
   loop, gets the challenge as a view valid during the call and returns the answer.
   `MqttConnectAck.AuthenticationMethod` and `AuthenticationData` hold the server's last word,
-  for an acceptance and for a refusal. The exchange shares the 10 seconds of the connect. An
+  for an acceptance and for a refusal. The new `OnAuthenticated` callback
+  (`MqttAuthenticatedHandler`) checks the data of an accepting CONNACK, the server's proof in a
+  mechanism such as SCRAM, before the client is connected: when it returns `false` or throws,
+  the connect ends with `AuthenticationFailed`, no session is resumed and nothing a session
+  kept is sent. The exchange shares the 10 seconds of the connect, which do not interrupt a
+  callback. A client answers at most 16 challenges in one connect; one more ends it with
+  `AuthenticationFailed`. An
   AUTH with another reason code or method, and an accepting CONNACK that does not name the
   method, end the connect with `ProtocolError`. A challenge the application cannot answer (the
   callback throws, returns more than 65,535 bytes, or there is none) ends it with the new
   failure `AuthenticationFailed`, the exception in `MqttConnectAck.Exception`, and DISCONNECT
-  `0x83`; `ConnectAsync` does not throw for it. Data or a callback without a method throws
+  `0x83`; `ConnectAsync` does not throw for it. Data or either callback without a method throws
   `ArgumentException` when the client is created. What held Authentication Data is cleared
   before it goes back to a pool. The reconnecting client runs the exchange on every connection,
   with the options of that attempt, reports an `AuthenticationFailed` to `OnCallbackError` and

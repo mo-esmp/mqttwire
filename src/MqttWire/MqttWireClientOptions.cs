@@ -50,11 +50,30 @@ public sealed class MqttWireClientOptions
     /// </summary>
     /// <remarks>
     /// It runs on the read loop, within the connect's deadline of 10 seconds, which covers the link, every
-    /// challenge and the CONNACK together. What the server sends last, with its CONNACK, is in
-    /// <see cref="MqttConnectAck.AuthenticationData"/>: an application that must check it does so when
-    /// <see cref="MqttWireClient.ConnectAsync"/> has returned, and disposes the client when it does not hold.
+    /// challenge and the CONNACK together. It must compute its answer and return, as a message handler must: the
+    /// deadline cannot interrupt it, and <see cref="MqttWireClient.ConnectAsync"/> and the client's disposal wait
+    /// for a callback that does not return. A client answers at most 16 challenges in one connect; one more ends
+    /// the connect with <see cref="MqttClientCloseReason.AuthenticationFailed"/>. What the server sends last, with
+    /// its CONNACK, goes to <see cref="OnAuthenticated"/> and is in <see cref="MqttConnectAck.AuthenticationData"/>.
     /// </remarks>
     public MqttAuthenticationHandler? OnAuthenticate { get; init; }
+
+    /// <summary>
+    /// Gets the callback that checks the server's last word of an enhanced authentication, the Authentication Data
+    /// of the CONNACK that accepts the connection, or <see langword="null"/>, the default, for a method in which
+    /// the server proves nothing. It needs an <see cref="AuthenticationMethod"/>. When it returns
+    /// <see langword="false"/> or throws, the connect ends with
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/> and the client sends the server nothing but a
+    /// DISCONNECT.
+    /// </summary>
+    /// <remarks>
+    /// It runs on the read loop, as <see cref="OnAuthenticate"/> does, before the client is connected: before a
+    /// <see cref="Session"/> is resumed and what it kept is sent again, and before
+    /// <see cref="MqttWireClient.ConnectAsync"/> completes. A mechanism in which the server proves itself (the
+    /// server's signature of SCRAM) is checked here, and not after the connect: a server that has not proved
+    /// itself must not be sent the messages a session kept.
+    /// </remarks>
+    public MqttAuthenticatedHandler? OnAuthenticated { get; init; }
 
     /// <summary>
     /// Gets the keep-alive interval, from 1 to 65,535 seconds. A fraction is rounded up to whole seconds.

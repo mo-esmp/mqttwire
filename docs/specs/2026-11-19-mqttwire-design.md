@@ -365,10 +365,16 @@ MqttRequestResult asked = await client.PublishAsync("some/request", payload, Mqt
   the CONNECT names the method and carries `AuthenticationData`, each challenge of the server
   (AUTH `0x18`) is answered on the read loop by `OnAuthenticate`
   (`MqttAuthenticationHandler`: the challenge as a view, the answer returned), within the same
-  10 seconds, and the CONNACK's method and data are in the result. A challenge the client
-  cannot answer (the callback threw, returned more than 65,535 bytes, or there is none) ends
+  10 seconds, and the CONNACK's method and data are in the result. The data of an accepting
+  CONNACK, the server's last word, is first handed to `OnAuthenticated`
+  (`MqttAuthenticatedHandler`: the data as a view, `true` to go on), on the read loop, before
+  the client is connected and before a session is resumed. A challenge the client
+  cannot answer (the callback threw, returned more than 65,535 bytes, or there is none), a
+  seventeenth challenge in one connect, and a last word that `OnAuthenticated` did not accept
+  (it returned `false` or threw) each end
   the connect with `Failure` `AuthenticationFailed`, the exception in `Exception` and
-  DISCONNECT `0x83` ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.5).
+  DISCONNECT `0x83`. The deadline does not interrupt a callback: the connect waits for one
+  that does not return ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.5).
   It throws only for a caller bug (a second
   call to `ConnectAsync` throws `InvalidOperationException`), for the caller's own
   cancellation, for an exception from `ConfigureWebSocket`, and with `ObjectDisposedException`
@@ -440,7 +446,7 @@ MqttRequestResult asked = await client.PublishAsync("some/request", payload, Mqt
 
 | Type | Contract |
 |---|---|
-| `MqttConnectAck` | `IsConnected`; `Failure` (an `MqttClientCloseReason`, null when connected); the CONNACK's `ReasonCode`, `ReasonString` and `UserProperties` (`MqttWireUserProperty`: `Name`, `Value`); its `AuthenticationMethod` and `AuthenticationData`, a copy, for a client that named a method; and `Exception`, the network error behind `Unreachable` or what the challenge callback threw behind `AuthenticationFailed`. |
+| `MqttConnectAck` | `IsConnected`; `Failure` (an `MqttClientCloseReason`, null when connected); the CONNACK's `ReasonCode`, `ReasonString` and `UserProperties` (`MqttWireUserProperty`: `Name`, `Value`); its `AuthenticationMethod` and `AuthenticationData`, a copy, for a client that named a method; and `Exception`, the network error behind `Unreachable` or what a callback of the authentication threw behind `AuthenticationFailed`. |
 | `MqttClientCloseInfo` | Why a connection ended: `Reason`; the `ReasonCode` of the DISCONNECT received or sent; the server's `ReasonString`; and the `Exception` behind the end, if any. Passed to `OnClosed`, and to the reconnecting client's `OnDisconnected`. |
 | `MqttClientCloseReason` | `None`, `Disposed`, `ServerDisconnected`, `ConnectionLost`, `WriteFailed`, `Unreachable`, `ConnectTimedOut`, `ConnectRefused`, `ProtocolError`, `KeepAliveTimedOut`, `AcknowledgementTimedOut`, `MessageHandlerThrew`, `AuthenticationFailed`. `MqttConnectAck.Failure` uses the connect ones. |
 | `MqttPublish` | A `ref struct` view valid only during the call to `OnMessage` (`MqttMessageHandler(in MqttPublish)`): `Topic` and `Payload` as bytes, `GetTopic()` for the topic as a string, `QoS`, `Retain`, `MessageExpiryInterval`, the lifetime the publisher gave the message, or `null`, and the other properties as the server's `MqttPublish` reads them (6.2). |

@@ -112,7 +112,8 @@ public sealed partial class MqttWireConnection
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            // The deadline, the stop or an abort, before the challenge's write had ended: no read is pending.
+            // The deadline, the stop or an abort, before the challenge's write had ended or before an answer that
+            // needed no wait was framed: no read is pending.
             ReleaseAuthentication();
             RefuseUnanswered(CloseCause.AuthenticationExchangeTimedOut, MqttReasonCode.ProtocolError);
             return false;
@@ -145,6 +146,9 @@ public sealed partial class MqttWireConnection
     /// <see langword="true"/> when the client answered; <see langword="false"/> when the exchange is over and the
     /// close has begun. No read is pending either way.
     /// </returns>
+    /// <exception cref="OperationCanceledException">
+    /// The token had fired when an answer was about to be framed. No read is pending.
+    /// </exception>
     /// <exception cref="Exception">
     /// The wait or a read failed. No read is pending.
     /// </exception>
@@ -182,6 +186,11 @@ public sealed partial class MqttWireConnection
             }
 
             mustRead = true;
+
+            // An answer that was in the buffer already, or was read at once, got here without a wait that the
+            // token ends: an exchange whose deadline has passed, or whose server is stopping, hands the host no
+            // further answer. No read is pending here.
+            token.ThrowIfCancellationRequested();
             AuthFrame frame = FrameAuth(request, state);
             if (frame == AuthFrame.NeedMoreData)
             {
