@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Http;
 using MqttWire.Codec;
 using MqttWire.Link;
@@ -621,7 +622,9 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Checks a message of the host's and hands it on (<see cref="TakeDelivery"/>): the body of the overloads of
-    /// <c>TrySend</c> that carry a lifetime, properties or a Subscription Identifier.
+    /// <c>TrySend</c> that carry a lifetime, properties or a Subscription Identifier. It is compiled into each of
+    /// them: as a call of its own it cost an overload without an identifier up to 3 ns, and the retained message
+    /// sent at a subscribe about 2 (<c>docs/bench/2026-12-subscription-identifiers.md</c>, section 5).
     /// </summary>
     /// <param name="topic">
     /// The topic of the message.
@@ -650,6 +653,7 @@ public sealed partial class MqttWireConnection
     /// <exception cref="ArgumentException">
     /// <paramref name="topic"/> is the default value or <paramref name="qos"/> is not 0, 1 or 2; nothing changes.
     /// </exception>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private MqttSendResult SendChecked(MqttTopic topic, ReadOnlyMemory<byte> payload, MqttQoS qos, bool retain,
         TimeSpan? expiresIn, MqttMessageProperties properties, uint subscriptionIdentifier)
     {
