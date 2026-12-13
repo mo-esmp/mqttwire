@@ -6,7 +6,8 @@ sends it, and the client subscribes with one and reads those of a message
 ([the design](../specs/2026-12-12-subscription-identifiers-design.md)). Section 10 of the design
 asks that the paths that were there do not move, and for the cost of the new ones. This report
 measures both, and two changes the measurements called for (sections 5 and 7.2). One
-difference it found is not explained (section 7.3).
+difference it found is not explained (section 7.3). Section 10 measures a change the review of
+the pull request called for, in the reconnecting client.
 
 ## 1. Summary
 
@@ -767,3 +768,64 @@ the struct. The client keeps one more flag, in padding its fields had.
 - **The cause of the slow runs of section 7.3,** and whether `PublishQoS1AwaitAck` on .NET 11
   moved (section 7.1).
 - **Linux:** CI runs the tests there, not the benchmarks.
+
+## 10. After the review: the end of a connection with a session
+
+The review of the pull request found that the reconnecting client, when a connection with a
+session ended, searched the list of unconfirmed filters once for each filter it added to it
+(design, section 5.8): with n remembered filters that each have a request without an answer,
+n(n-1)/2 comparisons of strings under the client's lock. The list is now built anew with one
+lookup for each filter (f32b926, `MqttWireReconnectingClient.UnconfirmedFilters`).
+
+**What was measured.** `SessionSnapshotBenchmarks.Reconnecting_UnconfirmedFilters`, which
+f32b926 adds, on the machine of section 2, on 2026-12-13. "Before" is 4ae9065 with the old
+loop made a static method of the same name, so that the benchmark can call it, and with the
+benchmark class of f32b926; "after" is f32b926. Two pairs: before 12:12 and after 12:36, with
+both benchmarks of the class; after 13:16 and before 13:25, with this one alone. In ns.
+
+| Remembered | Without an answer | Runtime | Before | After | Allocated, both |
+|---|---|---|---|---|---|
+| 16 | 0 | .NET 10 | 0.52, 0.51 | (1.49), 0.52 | 0 B |
+| | | .NET 11 | 0.85, 0.49 | (1.20), 0.52 | 0 B |
+| 16 | 1, not remembered | .NET 10 | 4.06, 4.00 | (12.07), 4.17 | 0 B |
+| | | .NET 11 | 3.95, 4.77 | (4.82), 3.92 | 0 B |
+| 16 | 2, one of them remembered | .NET 10 | 17.9, 21.2 | (24.6), 19.5 | 88 B |
+| | | .NET 11 | 16.9, 20.5 | (43.9), 18.4 | 88 B |
+| 16 | 4,095, of which 16 remembered | .NET 10 | 16,879, 16,743 | (27,104), 15,668 | 328 B |
+| | | .NET 11 | 16,969, 16,119 | (29,045), 15,472 | 328 B |
+| 4,095 | 0 | .NET 10 | 2.05, 0.55 | 0.03, 0.52 | 0 B |
+| | | .NET 11 | 0.53, 0.53 | 0.54, 0.53 | 0 B |
+| 4,095 | 1, not remembered | .NET 10 | 3.56, 3.52 | 3.51, 4.19 | 0 B |
+| | | .NET 11 | 3.28, 3.25 | 4.05, 3.84 | 0 B |
+| 4,095 | 2, one of them remembered | .NET 10 | 38.3, 20.6 | 22.3, 21.7 | 88 B |
+| | | .NET 11 | 21.0, 20.3 | 20.5, 21.5 | 88 B |
+| 4,095 | 4,095, all remembered | .NET 10 | 17,905,336, 17,162,274 | 39,809, 40,702 | 65,800 B |
+| | | .NET 11 | 11,439,342, 10,902,929 | 42,451, 37,824 | 65,800 B |
+
+- **With 4,095 remembered filters that each have a request without an answer, the end of a
+  connection took 17 to 18 ms under the lock on .NET 10 and 11 ms on .NET 11, and takes 38 to
+  42 µs.** It allocates what it did: the list grows by doubling, to 65,800 bytes.
+- **The other cases do the same work in both builds, and are level** as far as these runs can
+  tell. The figures in brackets are of the first "after" run, whose cases with 16 remembered
+  filters were disturbed: 12.07 ns where the three other readings are 4.00 to 4.17, with
+  standard deviations of 0.7 to 11 ns at the six small ones and of 7,981 and 9,576 at the two
+  large ones. Other single readings have a large deviation too, on a machine that was no
+  longer steady (section 2): 2.05 and 38.3 ns "before" on .NET 10 (1.2 and 11.2), and 21.2 and
+  20.5 "before" (3.3 and 2.8). The 0.03 ns "after" is a method BenchmarkDotNet could not tell
+  from an empty one.
+- **One request for a filter that is not remembered, beside 4,095 remembered ones, is not
+  settled:** it reads 0.6 to 0.8 ns more "after" in three of four readings (3.25 to 3.56 ns
+  before; 3.51, 3.84, 4.05 and 4.19 after), and is level beside 16. Both builds make one
+  lookup there and add nothing.
+- **`Reconnecting_SessionSnapshot`,** whose method f32b926 does not change, ran in the first
+  pair only. With 4,095 remembered filters it is level: 9,363 to 9,478 ns before and 9,053 to
+  10,030 after on .NET 10, 6,082 to 6,452 and 5,282 to 6,060 on .NET 11, and 38,528 and 37,379
+  ns, 35,577 and 33,773, with 4,095 requests without an answer. Its cases with 16 remembered
+  filters are among the disturbed ones of that "after" run (65 to 108 ns, with a standard
+  deviation of 12 to 24, against 28 to 51 before) and were not run again.
+
+**The resume.** The same review found that resuming a session with nothing to confirm made a
+task for an outcome that was at hand: 80 bytes for each reconnect, as the reviewer measured
+it. `ResumeSubscriptionsAsync` returns the outcome in a `ValueTask` now, and
+`ClientAllocationTests.ResumeSubscriptions_NothingToConfirm_AllocatesNothing` measures 1,000
+resumes at 0 bytes on both runtimes. No benchmark was run for it.
