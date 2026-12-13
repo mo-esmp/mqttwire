@@ -35,6 +35,13 @@ public sealed partial class MqttWireClient
         WriteAnswers,
 
         /// <summary>
+        /// Returned by the handler of a challenge of an enhanced authentication: the answer is handed to the send
+        /// path, and the next packet is handled only once the handshake's writes have ended
+        /// (<see cref="WhenHandshakeWrittenAsync"/>), or the connection has.
+        /// </summary>
+        AwaitHandshakeWrite,
+
+        /// <summary>
         /// This read loop recorded the end: close the link without a DISCONNECT.
         /// </summary>
         Close,
@@ -56,10 +63,11 @@ public sealed partial class MqttWireClient
     /// The read loop: waits for data holding no buffer, reads, handles every whole packet, until the link ends.
     /// Then it finishes the connection. When the wait does not complete at once, the answers waiting are handed to
     /// the send path first, so that no answer waits in the loop while the loop does; the wait is awaited once,
-    /// whatever that write does. The loop never waits for a write, but for one case: a hand-over that leaves more
+    /// whatever that write does. The loop never waits for a write, but for two cases: a hand-over that leaves more
     /// than <see cref="ClientLimits.MaxWaitingAnswers"/> answers waiting in the send path makes it wait, before it
     /// waits for the link, until enough of them are written to bring the count back to the cap or below, or the
-    /// connection ends.
+    /// connection ends; and after it has answered a challenge of an enhanced authentication it waits for the
+    /// handshake's writes to end before it handles the next packet (<see cref="WhenHandshakeWrittenAsync"/>).
     /// </summary>
     /// <param name="link">
     /// The link.
@@ -114,10 +122,32 @@ public sealed partial class MqttWireClient
             keepAliveTimer?.Dispose();
             SetClosed();
 
-            // Both are set with the link, before the read loop started.
-            _connectResult!.TrySetException(ex);
+            // Both are set with the link, before the read loop started; the connect's is let go of once completed.
+            _connectResult?.TrySetException(ex);
             _ended!.TrySetException(ex);
         }
+    }
+
+    /// <summary>
+    /// Ends the connection for a link the server has ended: drops what was buffered, records
+    /// <see cref="MqttClientCloseReason.ConnectionLost"/> unless another reason was recorded first, and answers the
+    /// server's close, but only with no write in progress: a close then would overlap it, and waiting would hold up
+    /// the end for a link that has ended. With a write in progress the close is left out, and finishing the
+    /// connection aborts the link, which ends that write.
+    /// </summary>
+    /// <param name="link">
+    /// The link.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the close is answered, or at once when it is left out.
+    /// </returns>
+    private ValueTask AnswerPeerCloseAsync(IMqttLink link)
+    {
+        _receive.Clear();
+        return TryBeginEnd(new MqttClientCloseInfo(MqttClientCloseReason.ConnectionLost, MqttReasonCode.Success, null, null), EndMode.Close)
+            && WhenWritesEndedAsync().IsCompleted
+            ? CloseLinkAsync(link, null)
+            : ValueTask.CompletedTask;
     }
 
     /// <summary>
@@ -125,7 +155,8 @@ public sealed partial class MqttWireClient
     /// for behind the ones waiting. The answers are handed to the send path when the read does not complete at once,
     /// before the loop waits for it, and before the sixteenth packet after the oldest of them is handled; it does not
     /// wait for their write, unless the hand-over leaves more than <see cref="ClientLimits.MaxWaitingAnswers"/>
-    /// answers waiting, and then waits before it handles the next packet or awaits the read. Once the end has begun,
+    /// answers waiting, and then waits before it handles the next packet or awaits the read. After a challenge of an
+    /// enhanced authentication it waits for the answer's write before it handles the next packet. Once the end has begun,
     /// what is read is dropped unhandled, until the server ends the link or the close deadline aborts it. It uses the
     /// pooling builder, so a call that suspends allocates nothing in steady state.
     /// </summary>
@@ -153,16 +184,7 @@ public sealed partial class MqttWireClient
         int read = await reading.ConfigureAwait(false);
         if (read == 0)
         {
-            _receive.Clear();
-            if (TryBeginEnd(new MqttClientCloseInfo(MqttClientCloseReason.ConnectionLost, MqttReasonCode.Success, null, null), EndMode.Close)
-                && WhenWritesEndedAsync().IsCompleted)
-            {
-                // Answer the server's close, but only with no write in progress: a close then would overlap it, and
-                // waiting would hold up the end for a link that has ended. With a write in progress the close is left
-                // out, and finishing the connection aborts the link, which ends that write.
-                await CloseLinkAsync(link, null).ConfigureAwait(false);
-            }
-
+            await AnswerPeerCloseAsync(link).ConfigureAwait(false);
             return false;
         }
 
@@ -189,6 +211,16 @@ public sealed partial class MqttWireClient
             {
                 _receive.Compact();
                 return true;
+            }
+
+            if (step == EndStep.AwaitHandshakeWrite)
+            {
+                // The answer to a challenge is on its way. What the server sent behind the challenge waits for
+                // its write: the application is not asked for another answer, and no CONNACK completes the
+                // connect, while one is still to be written. A failed write ends the connection, which the next
+                // turn sees.
+                await WhenHandshakeWrittenAsync().ConfigureAwait(false);
+                continue;
             }
 
             _receive.Clear();

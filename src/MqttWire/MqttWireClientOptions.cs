@@ -52,9 +52,9 @@ public sealed class MqttWireClientOptions
     /// It runs on the read loop, within the connect's deadline of 10 seconds, which covers the link, every
     /// challenge and the CONNACK together. It must compute its answer and return, as a message handler must: the
     /// deadline cannot interrupt it, and <see cref="MqttWireClient.ConnectAsync"/> and the client's disposal wait
-    /// for a callback that does not return. A client answers at most 16 challenges in one connect; one more ends
-    /// the connect with <see cref="MqttClientCloseReason.AuthenticationFailed"/>. What the server sends last, with
-    /// its CONNACK, goes to <see cref="OnAuthenticated"/> and is in <see cref="MqttConnectAck.AuthenticationData"/>.
+    /// for a callback that does not return. It is not called again, and the connect does not complete, before the
+    /// answer it returned is written. What the server sends last, with its CONNACK, goes to
+    /// <see cref="OnAuthenticated"/> and is in <see cref="MqttConnectAck.AuthenticationData"/>.
     /// </remarks>
     public MqttAuthenticationHandler? OnAuthenticate { get; init; }
 

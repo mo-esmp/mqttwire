@@ -730,7 +730,7 @@ MqttConnectAck ack = await client.ConnectAsync(cancellationToken);
 - `OnAuthenticate` runs on the client's read loop, once for each challenge: compute the answer
   and return it, as in `OnMessage`. What it needs between two challenges it keeps itself. The
   connect's deadline cannot interrupt your code: `ConnectAsync` waits for a callback that does
-  not return. A client answers at most 16 challenges in one connect.
+  not return. It is not called for the next challenge before its last answer is written.
 - The exchange is part of the connect and shares its 10 seconds. A refusal is in the result as
   any other (`ack.Failure`, `ack.ReasonCode`), with the data the server sent with it.
 - If the callback throws, or the server sends a challenge and there is no callback,

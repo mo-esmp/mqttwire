@@ -87,12 +87,6 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     private readonly byte[]? _authenticationMethod;
 
     /// <summary>
-    /// How many challenges of an enhanced authentication this connect has been sent; read and written by the read
-    /// loop alone, and compared with <see cref="ClientLimits.MaxAuthenticationChallenges"/>.
-    /// </summary>
-    private int _challenges;
-
-    /// <summary>
     /// Where the connection is; changed under <see cref="_gate"/>.
     /// </summary>
     private volatile Phase _phase;
@@ -124,7 +118,9 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     private ITimer? _closeTimer;
 
     /// <summary>
-    /// The outcome of the connect; set once, before the read loop starts.
+    /// The outcome of the connect while it is awaited: set before the read loop starts, and
+    /// <see langword="null"/> again once it is completed, so that the client does not keep the result, with its
+    /// copy of the server's Authentication Data, for as long as it lives.
     /// </summary>
     private TaskCompletionSource<MqttConnectAck>? _connectResult;
 

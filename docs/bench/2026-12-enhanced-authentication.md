@@ -20,8 +20,8 @@ this work itself (section 2.3), and three differences are not explained (section
   target is 1,024. The 8 and 22 bytes between them are of the size the floor itself moved by
   between the two runs, 5 and 14 bytes (section 5).
 - **A client is 8 bytes larger:** a client that never connects allocates 536 bytes where it
-  allocated 528, for the reference to the method's bytes. The count of challenges that the
-  review added took no more (section 6).
+  allocated 528, for the reference to the method's bytes. The count of the handshake's writes
+  in flight, which the review added, took no more (section 6).
 - **The codec did not move** beyond what two runs of one build differ by (section 3):
   `DecodeConnect`, which now also reads the two authentication properties, takes 28.79 and
   29.12 ns before and 28.58 and 28.97 after on .NET 10, and 28.93 and 29.38 before and 28.11
@@ -225,8 +225,8 @@ changes (section 8). The same on .NET 10 and .NET 11.
   exchange needs lives in the locals of the connect and in the request, and is gone at the
   CONNACK.
 - **A client has one reference more,** to the method's bytes, 8 bytes. The count of the
-  challenges it answered, which the review added, is an `int` that fits where the object had
-  room.
+  handshake's writes in flight, which the review added, is an `int` that fits where the object
+  had room. The wait it serves uses a field the client had.
 
 ## 7. The tests that hold the figures
 
@@ -241,14 +241,16 @@ changes (section 8). The same on .NET 10 and .NET 11.
 
 ## 8. After the measured commit
 
-The review of the pull request led to three changes after `093eb31`:
+The review of the pull request led to these changes after `093eb31`:
 
 | Change | Where | On a measured path? |
 |---|---|---|
 | The exchange's token is looked at before an answer is framed | the server's exchange, before the CONNACK | no: only a connect with a method reaches it |
-| A client answers at most 16 challenges in one connect | the client's connect, one `int` | no: only a challenge reaches it |
 | `OnAuthenticated` checks the server's last word before the client is connected | the client's handling of the CONNACK | no: one test of a reference for each connect |
+| The read loop waits for an answer's write before it handles the next packet | `ReadAndHandleAsync`: one more test of the step, behind the one that ends a read with nothing left to do; its handling of a link the server ended moved to a method of its own | **yes:** every receive benchmark runs the method, though none reaches the new test |
+| A write of the handshake is counted down at its end | `EndWrite`: the DISCONNECT's branch moved, with the new one, to a method that only a write which is neither a PUBLISH nor answers calls | **yes:** every publish and every answer runs `EndWrite`; a PUBLISH and answers take the tests they took, the answers one fewer |
+| Neither client keeps the result of a connect; the method in it is the string of the options | the connect, the reconnecting client's attempt | no |
 
-None is on a path the benchmarks of sections 3 and 4 run, and none changes the server's
-connection, so those runs and the idle-memory runs were not repeated. The sizes of section 6
-were taken on the final code too, and are the same as at `093eb31`.
+Two of them change methods that the client's benchmarks of section 4 run. The sizes of section 6
+were taken on the final code. The client's benchmarks are to be taken again on it; until a
+section 9 says what they show, sections 3 to 5 describe `093eb31`.

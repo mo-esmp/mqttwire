@@ -1,4 +1,5 @@
-﻿using MqttWire.Tests.Codec;
+﻿using System.Runtime.CompilerServices;
+using MqttWire.Tests.Codec;
 using MqttWire.Tests.Link;
 
 namespace MqttWire.Tests.Client;
@@ -140,6 +141,55 @@ public sealed class ReconnectAuthenticationTests
         harness.Log.Events.ShouldBe(["stopped BadAuthenticationMethod"]);
         harness.Connector.Attempts.Count.ShouldBe(1);
         await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves a reconnecting client does not keep the result of its start: once the caller has dropped it, the
+    /// first connection's CONNACK, with its copy of the server's Authentication Data, can be collected while that
+    /// connection is still up.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task StartAsync_ResultDroppedByTheCaller_IsNotKeptByTheReconnectingClient()
+    {
+        // Arrange
+        ReconnectHarness harness = ReconnectHarness.Create((_, _) => ValueTask.FromResult(
+            WithMethod(static _ => new byte[] { 0x01, 0x02 })));
+
+        // Act
+        WeakReference<MqttConnectAck> result = await StartAndDropAsync(harness);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        // Assert
+        result.TryGetTarget(out _).ShouldBeFalse();
+        harness.Log.Events.ShouldBe(["connected first"]);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Starts the harness's client, completes its first connection with a CONNACK that carries Authentication Data,
+    /// and keeps nothing of the result but a weak reference; in a method of its own, so that no local of the test
+    /// holds the result.
+    /// </summary>
+    /// <param name="harness">
+    /// The harness, not yet started.
+    /// </param>
+    /// <returns>
+    /// A weak reference to the result of the start.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<WeakReference<MqttConnectAck>> StartAndDropAsync(ReconnectHarness harness)
+    {
+        Task<MqttConnectAck> start = harness.Client.StartAsync();
+        MemoryLink link = await harness.LinkAsync(1);
+        link.Deliver([.. s_challenge, .. s_connAck]);
+        MqttConnectAck ack = await start.WaitAsync(ReconnectHarness.Timeout);
+        ack.IsConnected.ShouldBeTrue();
+        return new WeakReference<MqttConnectAck>(ack);
     }
 
     /// <summary>

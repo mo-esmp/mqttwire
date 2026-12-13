@@ -90,14 +90,6 @@ internal static class ClientLimits
     public const int MaxIncomingPacketBytes = 268_435_460;
 
     /// <summary>
-    /// How many challenges of an enhanced authentication a client answers in one connect. A server cannot send the
-    /// next before it has the answer to the last, so a mechanism needs a few (SCRAM one, Kerberos one or two); the
-    /// cap bounds the answers, each in a pooled buffer of up to 65,535 bytes of data, that a server which keeps
-    /// sending challenges can make wait behind a write that does not complete.
-    /// </summary>
-    public const int MaxAuthenticationChallenges = 16;
-
-    /// <summary>
     /// How long a connect may wait for the CONNACK.
     /// </summary>
     public static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(seconds: 10);

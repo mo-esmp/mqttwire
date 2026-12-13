@@ -151,8 +151,7 @@ public sealed partial class MqttWireClient
             _ = ReadLoopAsync(link);
             byte[] connect = RentConnect(out int length);
 
-            // Not awaited: a failed write ends the connection, and the read loop then fails the connect.
-            Send(connect, length, SendKind.Connect);
+            SendHandshake(connect, length);
             return await result.Task.ConfigureAwait(false);
         }
         finally
@@ -353,8 +352,10 @@ public sealed partial class MqttWireClient
 
         ScheduleResends(); // A resumed session's publishes go first, within the room there is.
 
-        // Set before the read loop started, and the read loop is the caller.
+        // Set before the read loop started, and the read loop is the caller. Let go of once it is completed: the
+        // result, with its copy of the server's data, is the caller's to keep or drop, not the client's.
         _connectResult!.TrySetResult(ack);
+        _connectResult = null;
         return EndStep.None;
     }
 
@@ -395,12 +396,16 @@ public sealed partial class MqttWireClient
     /// <returns>
     /// The acceptance, with the CONNACK's reason string, user properties and Session Present.
     /// </returns>
-    private static MqttConnectAck CreateAcceptance(in ConnAckPacket connAck) =>
+    private MqttConnectAck CreateAcceptance(in ConnAckPacket connAck) =>
         new(failure: null, MqttReasonCode.Success, ReadReasonString(connAck.Properties),
             ReadUserProperties(connAck.Properties), exception: null)
         {
             SessionPresent = connAck.SessionPresent,
-            AuthenticationMethod = connAck.Properties.GetString(PropertyId.AuthenticationMethod),
+
+            // A client that named a method has checked that the CONNACK names the same (NamesTheMethod): the string
+            // of the options is the result's, and none is decoded.
+            AuthenticationMethod = Options.AuthenticationMethod
+                ?? connAck.Properties.GetString(PropertyId.AuthenticationMethod),
             AuthenticationData = connAck.Properties.GetBytes(PropertyId.AuthenticationData).ToArray(),
         };
 
@@ -424,9 +429,9 @@ public sealed partial class MqttWireClient
     /// challenge, which must have reason code 0x18 and name the same method (MQTT-4.12.0-2, MQTT-4.12.0-5). The
     /// application's <see cref="MqttWireClientOptions.OnAuthenticate"/> is called with its data, and what it returns
     /// is sent as the data of an AUTH with reason code 0x18, in a pooled buffer that is cleared when its write has
-    /// ended. When the client cannot answer, because the callback threw, returned more than 65,535 bytes, or there
-    /// is none, or because the server has sent more challenges than
-    /// <see cref="ClientLimits.MaxAuthenticationChallenges"/>, the connect ends with
+    /// ended. The read loop then waits for that write before it handles the next packet
+    /// (<see cref="EndStep.AwaitHandshakeWrite"/>). When the client cannot answer, because the callback threw,
+    /// returned more than 65,535 bytes, or there is none, the connect ends with
     /// <see cref="MqttClientCloseReason.AuthenticationFailed"/> and DISCONNECT 0x83.
     /// </summary>
     /// <param name="packet">
@@ -440,7 +445,8 @@ public sealed partial class MqttWireClient
     /// <see cref="EndStep.DisconnectRecorded"/>.
     /// </param>
     /// <returns>
-    /// <see cref="EndStep.None"/> when the answer is on its way, or when another reason ended the connection first;
+    /// <see cref="EndStep.AwaitHandshakeWrite"/> when the answer is handed over; <see cref="EndStep.None"/> when
+    /// another reason ended the connection first;
     /// <see cref="EndStep.DisconnectAndClose"/> for a malformed AUTH, another reason code or another method;
     /// <see cref="EndStep.DisconnectRecorded"/> when the client could not answer and this call recorded the end.
     /// </returns>
@@ -466,10 +472,10 @@ public sealed partial class MqttWireClient
         byte[] buffer = _pool.Rent(AuthCodec.GetSize(method, answer.Span));
         int length = AuthCodec.Write(buffer, MqttReasonCode.ContinueAuthentication, method, answer.Span);
 
-        // Not awaited, as the CONNECT is not: a failed write ends the connection, and the connect with it. The kind
-        // is the CONNECT's, whose buffer is cleared before it goes back to the pool.
-        _ = Send(buffer, length, SendKind.Connect);
-        return EndStep.None;
+        // Handed over as the CONNECT is, and its buffer cleared as the CONNECT's is. The read loop waits for the
+        // write before it handles the next packet: a failed write ends the connection, and the connect with it.
+        SendHandshake(buffer, length);
+        return EndStep.AwaitHandshakeWrite;
     }
 
     /// <summary>
@@ -532,8 +538,7 @@ public sealed partial class MqttWireClient
     }
 
     /// <summary>
-    /// Asks the application's <see cref="MqttWireClientOptions.OnAuthenticate"/> for the answer to a challenge,
-    /// unless the server has sent more challenges than <see cref="ClientLimits.MaxAuthenticationChallenges"/>.
+    /// Asks the application's <see cref="MqttWireClientOptions.OnAuthenticate"/> for the answer to a challenge.
     /// </summary>
     /// <param name="challenge">
     /// The challenge's Authentication Data, a view of the receive buffer, valid during the call.
@@ -543,7 +548,7 @@ public sealed partial class MqttWireClient
     /// </param>
     /// <param name="failure">
     /// Why there is no answer when the result is <see langword="false"/>: what the callback threw, or an exception
-    /// that says there is no callback, that its answer is too long, or that the server sent too many challenges.
+    /// that says there is no callback or that its answer is too long.
     /// </param>
     /// <returns>
     /// <see langword="true"/> when the callback gave an answer MQTT can carry.
@@ -553,15 +558,6 @@ public sealed partial class MqttWireClient
     {
         answer = default;
         failure = null;
-        if (++_challenges > ClientLimits.MaxAuthenticationChallenges)
-        {
-            // Each answer waits in a pooled buffer until it is written, and a server can send challenges faster
-            // than a stalled write takes the answers: the count bounds what it can make the client hold.
-            failure = new InvalidOperationException(
-                $"The server sent more than {ClientLimits.MaxAuthenticationChallenges} authentication challenges.");
-            return false;
-        }
-
         if (Options.OnAuthenticate is not { } onAuthenticate)
         {
             failure = new InvalidOperationException(
@@ -945,5 +941,9 @@ public sealed partial class MqttWireClient
                     MqttReasonCode.UnspecifiedError, null, null, info.Exception));
                 break;
         }
+
+        // Completed: the result is the caller's from here on. A second call, from the other of this method's two
+        // callers, finds none or a completed one, and returns above.
+        _connectResult = null;
     }
 }

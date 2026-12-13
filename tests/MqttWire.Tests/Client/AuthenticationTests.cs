@@ -1,5 +1,5 @@
 ﻿using System.Net.WebSockets;
-using MqttWire.Client;
+using System.Runtime.CompilerServices;
 using MqttWire.Codec;
 using MqttWire.Tests.Codec;
 
@@ -721,81 +721,122 @@ public sealed class AuthenticationTests
     }
 
     /// <summary>
-    /// Proves a client answers as many challenges as its cap allows, sixteen, and connects.
+    /// Proves the read loop waits for the write of an answer before it handles what the server sent behind the
+    /// challenge: with a second challenge and the CONNACK in the same read and the answer's write not complete, the
+    /// application is not asked for the second answer, so no second answer waits in a rented buffer, and the
+    /// connect does not complete; both happen once the write has ended.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
     /// </returns>
     [Fact]
-    public async Task ConnectAsync_AsManyChallengesAsTheCap_AnswersThemAllAndConnects()
+    public async Task ConnectAsync_PacketsBehindAChallengeWhileItsAnswerIsBeingWritten_WaitForTheWrite()
     {
         // Arrange
         int calls = 0;
         ClientHarness harness = ClientHarness.Create(authenticationMethod: "m", onAuthenticate: _ =>
         {
-            calls++;
+            Interlocked.Increment(ref calls);
             return new byte[] { 0x01, 0x02 };
-        });
-        Task<MqttConnectAck> connect = harness.Client.ConnectAsync();
-        harness.NextPacket().ShouldBe(s_connectWithoutData);
-
-        // Act
-        for (int challenge = 0; challenge < ClientLimits.MaxAuthenticationChallenges; challenge++)
-        {
-            harness.Link.Deliver(s_challenge);
-            harness.NextPacket().ShouldBe(KnownPackets.AuthContinue);
-        }
-
-        harness.Link.Deliver(s_connAck);
-        MqttConnectAck ack = await connect.Within("The connect");
-
-        // Assert
-        ack.IsConnected.ShouldBeTrue();
-        calls.ShouldBe(16);
-    }
-
-    /// <summary>
-    /// Proves a server cannot make a client hold answers without end by sending challenges while a write of the
-    /// client's does not complete: the client answers sixteen, each waiting in a pooled buffer, and the next ends
-    /// the connect with <see cref="MqttClientCloseReason.AuthenticationFailed"/>; the callback is not asked again,
-    /// and every buffer is back when the held write ends.
-    /// </summary>
-    /// <returns>
-    /// A task that completes when the test has run.
-    /// </returns>
-    [Fact]
-    public async Task ConnectAsync_ChallengesKeepComingWhileAWriteIsHeld_AnswersSixteenAndFails()
-    {
-        // Arrange
-        CountingPool pool = new();
-        int calls = 0;
-        ClientHarness harness = ClientHarness.Create(pool: pool, authenticationMethod: "m", onAuthenticate: _ =>
-        {
-            calls++;
-            return new byte[ushort.MaxValue];
         });
         Task<MqttConnectAck> connect = harness.Client.ConnectAsync();
         harness.NextPacket().ShouldBe(s_connectWithoutData);
         harness.Link.HoldWrites();
 
         // Act
-        for (int challenge = 0; challenge < 40; challenge++)
-        {
-            harness.Link.Deliver(s_challenge);
-        }
-
-        int callsWhileHeld = calls;
+        harness.Link.Deliver([.. s_challenge, .. s_challenge, .. s_connAck]);
+        int callsWhileHeld = Volatile.Read(ref calls);
+        bool completedWhileHeld = connect.IsCompleted;
         harness.Link.CompleteHeldWrites();
         MqttConnectAck ack = await connect.Within("The connect");
-        harness.Link.EndFromPeer();
 
         // Assert
-        callsWhileHeld.ShouldBe(16);
-        calls.ShouldBe(16);
-        ack.Failure.ShouldBe(MqttClientCloseReason.AuthenticationFailed);
-        ack.Exception.ShouldBeOfType<InvalidOperationException>().Message.ShouldContain("16");
+        callsWhileHeld.ShouldBe(1);
+        completedWhileHeld.ShouldBeFalse();
+        ack.IsConnected.ShouldBeTrue();
+        Volatile.Read(ref calls).ShouldBe(2);
+        harness.NextPacket().ShouldBe(KnownPackets.AuthContinue);
+        harness.NextPacket().ShouldBe(KnownPackets.AuthContinue);
+    }
+
+    /// <summary>
+    /// Proves an answer whose write fails ends the attempt: the CONNACK that came behind the challenge is not
+    /// handled, and the connect fails with <see cref="MqttClientCloseReason.Unreachable"/> and the write's
+    /// exception, as it does when the CONNECT's write fails.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_AnAnswersWriteFails_FailsTheConnect()
+    {
+        // Arrange
+        CountingPool pool = new();
+        IOException failure = new("The link is gone.");
+        ClientHarness harness = ClientHarness.Create(pool: pool, authenticationMethod: "m",
+            onAuthenticate: static _ => new byte[] { 0x01, 0x02 });
+        Task<MqttConnectAck> connect = harness.Client.ConnectAsync();
+        harness.NextPacket().ShouldBe(s_connectWithoutData);
+        harness.Link.HoldWrites();
+
+        // Act
+        harness.Link.Deliver([.. s_challenge, .. s_connAck]);
+        harness.Link.CompleteHeldWrites(failure);
+        MqttConnectAck ack = await connect.Within("The connect");
+
+        // Assert
+        ack.IsConnected.ShouldBeFalse();
+        ack.Failure.ShouldBe(MqttClientCloseReason.Unreachable);
+        ack.Exception.ShouldBeSameAs(failure);
         harness.Client.IsConnected.ShouldBeFalse();
+        harness.Closed.ShouldBeEmpty();
         pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves the method in the result of an accepted connect is the string of the options, not a second one
+    /// decoded from the CONNACK, whose bytes the client has already compared with it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_AcceptedWithTheMethod_ReportsTheStringOfTheOptions()
+    {
+        // Arrange
+        string method = new('m', 1);
+        ClientHarness harness = ClientHarness.Create(authenticationMethod: method);
+
+        // Act
+        MqttConnectAck ack = await harness.ConnectAsync(s_connAck).Within("The connect");
+
+        // Assert
+        ack.IsConnected.ShouldBeTrue();
+        ack.AuthenticationMethod.ShouldBeSameAs(method);
+    }
+
+    /// <summary>
+    /// Proves a connected client does not keep the result of its connect: once the caller has dropped it, the
+    /// result, with its copy of the server's Authentication Data, can be collected while the client stays connected.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task ConnectAsync_ResultDroppedByTheCaller_IsNotKeptByTheConnectedClient()
+    {
+        // Arrange
+        ClientHarness harness = ClientHarness.Create(authenticationMethod: "m");
+
+        // Act
+        WeakReference<MqttConnectAck> result = await ConnectAndDropAsync(harness);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        // Assert
+        result.TryGetTarget(out _).ShouldBeFalse();
+        harness.Client.IsConnected.ShouldBeTrue();
     }
 
     /// <summary>
@@ -902,5 +943,23 @@ public sealed class AuthenticationTests
         }
 
         return secret;
+    }
+
+    /// <summary>
+    /// Connects the harness's client with a CONNACK that carries Authentication Data and keeps nothing of the
+    /// result but a weak reference; in a method of its own, so that no local of the test holds the result.
+    /// </summary>
+    /// <param name="harness">
+    /// The harness, not yet connected.
+    /// </param>
+    /// <returns>
+    /// A weak reference to the result of the connect.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<WeakReference<MqttConnectAck>> ConnectAndDropAsync(ClientHarness harness)
+    {
+        MqttConnectAck ack = await harness.ConnectAsync(s_connAckWithData).Within("The connect");
+        ack.IsConnected.ShouldBeTrue();
+        return new WeakReference<MqttConnectAck>(ack);
     }
 }

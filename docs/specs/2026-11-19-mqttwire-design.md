@@ -369,11 +369,11 @@ MqttRequestResult asked = await client.PublishAsync("some/request", payload, Mqt
   CONNACK, the server's last word, is first handed to `OnAuthenticated`
   (`MqttAuthenticatedHandler`: the data as a view, `true` to go on), on the read loop, before
   the client is connected and before a session is resumed. A challenge the client
-  cannot answer (the callback threw, returned more than 65,535 bytes, or there is none), a
-  seventeenth challenge in one connect, and a last word that `OnAuthenticated` did not accept
-  (it returned `false` or threw) each end
+  cannot answer (the callback threw, returned more than 65,535 bytes, or there is none) and a
+  last word that `OnAuthenticated` did not accept (it returned `false` or threw) each end
   the connect with `Failure` `AuthenticationFailed`, the exception in `Exception` and
-  DISCONNECT `0x83`. The deadline does not interrupt a callback: the connect waits for one
+  DISCONNECT `0x83`. After a challenge the read loop handles the next packet only once the
+  answer is written. The deadline does not interrupt a callback: the connect waits for one
   that does not return ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.5).
   It throws only for a caller bug (a second
   call to `ConnectAsync` throws `InvalidOperationException`), for the caller's own
@@ -1382,7 +1382,9 @@ The inside of `MqttWireClient`.
   write when its own has ended, at most sixteen on a caller's thread before the thread pool
   takes over; a write that does not complete at once is carried on by its completion, through
   one kept object. No sender waits for its turn. The read loop waits only when more than 4,096
-  answers wait to be written, above, and only until the count is back at or below 4,096; the
+  answers wait to be written, above, and only until the count is back at or below 4,096, and,
+  before the CONNACK, after it has answered a challenge of an enhanced authentication, until
+  that answer is written ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.5); the
   end of a connection waits for the DISCONNECT's write and for every write handed over before
   it to end. See [the client's send path](2026-11-25-client-send-path-design.md).
 

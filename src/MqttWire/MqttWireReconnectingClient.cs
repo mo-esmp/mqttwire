@@ -88,9 +88,12 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
 #pragma warning restore S2930
 
     /// <summary>
-    /// The outcome of <see cref="StartAsync"/>.
+    /// The outcome of <see cref="StartAsync"/> until it is decided; <see langword="null"/> from then on, so that
+    /// the client does not keep the first connection's CONNACK, with its copy of the server's Authentication Data,
+    /// across the connections that follow. Whoever decides the start takes it (<see cref="CompleteStart"/>,
+    /// <see cref="FinishStart"/>).
     /// </summary>
-    private readonly TaskCompletionSource<MqttConnectAck> _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource<MqttConnectAck>? _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>
     /// Completes when the connection cycle has ended and every client it created is disposed.
@@ -360,10 +363,14 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
             _startCalled = true;
         }
 
+        // Read before the cycle starts, which lets go of the source once it has decided the start. Not null: only
+        // the cycle decides the start, and this call, the only one there can be, has not started it yet.
+        Task<MqttConnectAck> started = _started!.Task;
+
         // A token already cancelled runs the callback now, so the cycle stops before its first attempt.
         _startRegistration = cancellationToken.UnsafeRegister(s_startCanceled, this);
         _ = RunAsync(cancellationToken);
-        return _started.Task;
+        return started;
     }
 
     /// <summary>
@@ -1348,7 +1355,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         }
 
         _startRegistration.Unregister();
-        _started.TrySetResult(ack);
+        Interlocked.Exchange(ref _started, null)?.TrySetResult(ack);
     }
 
     /// <summary>
@@ -1376,17 +1383,18 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         }
 
         _startRegistration.Unregister();
+        TaskCompletionSource<MqttConnectAck>? started = Interlocked.Exchange(ref _started, null);
         if (failure is not null)
         {
-            _started.TrySetException(failure);
+            started?.TrySetException(failure);
         }
         else if (canceled)
         {
-            _started.TrySetCanceled(startToken);
+            started?.TrySetCanceled(startToken);
         }
         else
         {
-            _started.TrySetException(new ObjectDisposedException(GetType().FullName));
+            started?.TrySetException(new ObjectDisposedException(GetType().FullName));
         }
     }
 
@@ -1461,9 +1469,71 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Connects the client of an attempt and, when it connects, subscribes again to what is remembered, reports the
+    /// connection and completes the start. The CONNACK is this method's alone: it is handed to
+    /// <c>OnConnected</c> and to the start, and nothing of the client's keeps it once this method has returned.
+    /// </summary>
+    /// <param name="client">
+    /// The attempt's client, not yet connected.
+    /// </param>
+    /// <param name="isReconnect">
+    /// Whether a connection was reported before.
+    /// </param>
+    /// <param name="stop">
+    /// Stops the attempt.
+    /// </param>
+    /// <returns>
+    /// <c>Failed</c> is <see langword="null"/> when the connection was reported, with the time it was made at in
+    /// <c>ConnectedAt</c>; otherwise how the attempt ended, with the refusal when it is
+    /// <see cref="AttemptEnd.Stopped"/>.
+    /// </returns>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="stop"/> was cancelled.
+    /// </exception>
+    private async Task<(AttemptEnd? Failed, MqttConnectAck? Refusal, long ConnectedAt)> OpenConnectionAsync(
+        MqttWireClient client, bool isReconnect, CancellationToken stop)
+    {
+        MqttConnectAck ack;
+        try
+        {
+            ack = await client.ConnectAsync(stop).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            // Stopped, or ConfigureWebSocket threw.
+            stop.ThrowIfCancellationRequested();
+            ReportError(exception);
+            return (AttemptEnd.Failed, null, 0);
+        }
+
+        if (!ack.IsConnected)
+        {
+            (AttemptEnd end, MqttConnectAck? refusal) = EndFailedConnect(ack);
+            return (end, refusal, 0);
+        }
+
+        // With Session Present 1 the server kept the subscriptions: none is made again but those a SUBSCRIBE
+        // without an answer may have replaced, unless the session was being rebuilt when its last connection
+        // ended.
+        (bool resubscribed, List<string>? granted) = ack.SessionPresent && SessionHoldsSubscriptions()
+            ? await ResumeSubscriptionsAsync(client, stop).ConfigureAwait(false)
+            : await ResubscribeAsync(client, ack.SessionPresent, stop).ConfigureAwait(false);
+        if (!resubscribed)
+        {
+            return (AttemptEnd.Failed, null, 0);
+        }
+
+        PublishConnection(client, granted);
+        long connectedAt = _time.GetTimestamp();
+        Invoke(_options.OnConnected, new MqttConnectedInfo(isReconnect, ack));
+        CompleteStart(ack);
+        return (null, null, connectedAt);
+    }
+
+    /// <summary>
     /// Makes one attempt: asks for options, creates a new client and connects it; when it connects, subscribes again
-    /// to what is remembered, reports the connection, and waits for it to end. Every client it creates is disposed
-    /// before it returns or throws.
+    /// to what is remembered, reports the connection (<see cref="OpenConnectionAsync"/>), and waits for it to end.
+    /// Every client it creates is disposed before it returns or throws.
     /// </summary>
     /// <param name="isReconnect">
     /// Whether a connection was reported before.
@@ -1490,39 +1560,15 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
 
         try
         {
-            MqttConnectAck ack;
-            try
+            // In a method of its own, so that the CONNACK, with its copy of the server's Authentication Data, is
+            // not kept for as long as the connection lasts.
+            (AttemptEnd? failed, MqttConnectAck? refusal, long connectedAt) =
+                await OpenConnectionAsync(client, isReconnect, stop).ConfigureAwait(false);
+            if (failed is { } end)
             {
-                ack = await client.ConnectAsync(stop).ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                // Stopped, or ConfigureWebSocket threw.
-                stop.ThrowIfCancellationRequested();
-                ReportError(exception);
-                return (AttemptEnd.Failed, null);
+                return (end, refusal);
             }
 
-            if (!ack.IsConnected)
-            {
-                return EndFailedConnect(ack);
-            }
-
-            // With Session Present 1 the server kept the subscriptions: none is made again but those a SUBSCRIBE
-            // without an answer may have replaced, unless the session was being rebuilt when its last connection
-            // ended.
-            (bool resubscribed, List<string>? granted) = ack.SessionPresent && SessionHoldsSubscriptions()
-                ? await ResumeSubscriptionsAsync(client, stop).ConfigureAwait(false)
-                : await ResubscribeAsync(client, ack.SessionPresent, stop).ConfigureAwait(false);
-            if (!resubscribed)
-            {
-                return (AttemptEnd.Failed, null);
-            }
-
-            PublishConnection(client, granted);
-            long connectedAt = _time.GetTimestamp();
-            Invoke(_options.OnConnected, new MqttConnectedInfo(isReconnect, ack));
-            CompleteStart(ack);
             await EndConnectionAsync(client, closed, stop).ConfigureAwait(false);
 
             // A connection that ends at once, such as one a second client with the same identifier takes over, must

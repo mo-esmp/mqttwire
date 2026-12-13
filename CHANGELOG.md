@@ -115,8 +115,10 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   mechanism such as SCRAM, before the client is connected: when it returns `false` or throws,
   the connect ends with `AuthenticationFailed`, no session is resumed and nothing a session
   kept is sent. The exchange shares the 10 seconds of the connect, which do not interrupt a
-  callback. A client answers at most 16 challenges in one connect; one more ends it with
-  `AuthenticationFailed`. An
+  callback. After a challenge the client handles the next packet only once its answer is
+  written, so at most one answer waits for a slow link and no CONNACK completes the connect
+  before the answers are sent. Neither client keeps the result of a connect once the caller has
+  it. An
   AUTH with another reason code or method, and an accepting CONNACK that does not name the
   method, end the connect with `ProtocolError`. A challenge the application cannot answer (the
   callback throws, returns more than 65,535 bytes, or there is none) ends it with the new

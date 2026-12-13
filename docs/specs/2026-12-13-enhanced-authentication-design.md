@@ -15,8 +15,8 @@ This is for both sides. It changes `src/MqttWire/Codec`, which the client and th
 Status: written on 2026-12-13, before the change, and brought in step with it where the
 implementation showed a better way (the method kept once, section 5.3; the interop tests in one
 file, section 9) and where the review of the pull request found a gap (the check of the
-server's last word and the cap on the challenges a client answers, section 5.5; proposals 14 to
-16 of section 7). The choices of section 6 were made by the owner on 2026-12-13; those of
+server's last word, the wait for an answer's write and the result the client lets go of,
+section 5.5; proposals 14 to 17 of section 7). The choices of section 6 were made by the owner on 2026-12-13; those of
 section 7 by Claude, for the owner to check in the review of the pull request.
 
 ## 1. Intent
@@ -314,15 +314,25 @@ public enum MqttClientCloseReason
   and, as today, any AUTH for a client that named no method or after the CONNACK.
 - **`AuthenticationFailed`** is the connect's `Failure` when the client could not answer:
   `OnAuthenticate` threw, returned more than 65,535 bytes, or there is none and the server sent a
-  challenge; when the server sent a seventeenth challenge; and when `OnAuthenticated` did not
-  accept the server's last word. The exception is in `MqttConnectAck.Exception`, which is `null`
+  challenge; and when `OnAuthenticated` did not accept the server's last word. The exception is in `MqttConnectAck.Exception`, which is `null`
   when `OnAuthenticated` returned `false`. The client sends DISCONNECT `0x83` and closes.
   `ConnectAsync` does not throw for it.
-- **A client answers at most 16 challenges in one connect.** An answer is not awaited: it waits
-  in a pooled buffer until it is written, and a server can send challenges faster than a write
-  that does not complete takes the answers. A server cannot send a challenge before it has the
-  answer to the last, so an honest one sends a few; the cap bounds what any server can make the
-  client hold until the connect deadline, at 16 answers.
+- **The read loop waits for an answer's write before it handles the next packet.** A server
+  cannot send a challenge before it has the answer to the last, but one that does, while a write
+  of the client's does not complete, would otherwise have the application asked again and again
+  and an answer of up to 65,535 bytes rented for each; and a CONNACK behind the challenge would
+  complete the connect before the answer was written. So after a challenge the loop handles
+  nothing more until the handshake's writes, the CONNECT and the answers, have ended: at most
+  one answer waits to be written, the callback is not called again before then, and a write
+  that fails ends the attempt, with `Unreachable` as for the CONNECT's. A write that ends at
+  once, the usual case, costs a hold of a lock; the wait uses the field the loop already waits
+  on for answers past the cap (design 6.9), which nothing uses before the CONNACK, and the end
+  of the connection releases it in the same way.
+- **The result is the caller's.** The client lets go of the connect's completion source once it
+  is completed, and the reconnecting client of its start's and of each connection's CONNACK, so
+  that the result, with its copy of the server's data of up to 65,535 bytes, lives as long as
+  the caller keeps it and no longer. The method in the result of an accepted connect is the
+  string of the options, whose bytes the CONNACK's were compared with; none is decoded.
 - **The connect deadline bounds the exchange:** 10 seconds for the link, every challenge and the
   CONNACK together, as before. It cannot interrupt the application's code: the callbacks run on
   the read loop, as `OnMessage` does, and must compute and return. `ConnectAsync`, and the
@@ -380,7 +390,7 @@ for a host's mistake, 16 for the stop, 17 for a client that disconnected, 18 for
 | A connect without a method, server | - | one test of the CONNECT's properties, which it already made |
 | A connect with a method, server | refused | the method as a string, a copy of each step's data, an array for each AUTH and for the CONNACK, and two small objects for a wait for the client that does not end at once |
 | `MqttConnectRequest` | - | three references |
-| A client | - | one reference (the method's bytes), one count of challenges, and one flag in its receive buffer |
+| A client | - | one reference (the method's bytes), one count of the handshake's writes in flight, and one flag in its receive buffer |
 | A packet after the CONNACK, either side | - | nothing more |
 
 ## 6. Decided by the owner (2026-12-13)
@@ -425,13 +435,16 @@ Added in the review of the pull request, each for a gap the review found:
 14. **`OnAuthenticated` checks the server's last word before the client is connected,** and
     before a session is resumed (section 5.5). The first version left the check to the
     application, after `ConnectAsync`, by when a resumed session's messages were on their way.
-15. **A client answers at most 16 challenges in one connect** (section 5.5): twice what the
-    server sends, and far more than a mechanism needs. The seventeenth is
-    `AuthenticationFailed`, not a protocol error: MQTT sets no limit, the client does.
+15. **The read loop waits for an answer's write before it handles the next packet**
+    (section 5.5). The first answer to the review was a cap of 16 challenges for one connect;
+    the wait replaced it, since it bounds what waits at one answer, sets no limit MQTT does not
+    have, and keeps a CONNACK from completing the connect before the answers are written.
 16. **A blocked callback is the application's, and the connect waits for it** (section 5.5),
     as the client's disposal waits for a blocked `OnMessage`. The review asked that the connect
     complete at its deadline all the same; it does not, because a completed connect promises
     that the connection has ended and its session is free.
+17. **Neither client keeps the result of a connect** (section 5.5), and the method in it is
+    the string of the options.
 
 ## 8. What changes for a host that does nothing
 
@@ -480,7 +493,10 @@ The client (`AuthenticationTests`, and the files that exist):
 - the callback throwing, none, and too much data;
 - the server's last word accepted, refused and throwing; refused on a resumed session, with
   nothing the session kept sent;
-- sixteen challenges answered; more while a write is held, with sixteen answers and no more;
+- a second challenge and the CONNACK behind a challenge whose answer is still being written:
+  neither is handled before the write ends; an answer's write that fails;
+- the result of a connect, and of a reconnecting client's start, collected while the client is
+  connected; the method in the result the string of the options;
 - the connect deadline in the middle of an exchange;
 - the buffers cleared; without a method, the bytes of today and no change in what is accepted.
 
