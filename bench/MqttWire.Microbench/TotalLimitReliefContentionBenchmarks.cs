@@ -17,9 +17,10 @@ namespace MqttWire.Microbench;
 /// <remarks>
 /// BenchmarkDotNet's own columns are of the invocation as a whole, which lasts until every sender has finished, and
 /// so for as long as the evicting sender's own link work: that work is the same before and after the change, and so
-/// is that time. What the change is for is in the four columns the class adds (<see cref="ReliefTimesColumnsAttribute"/>),
-/// measured inside each invocation and kept as medians over the invocations that follow the warm-up. The class is not
-/// sealed because BenchmarkDotNet generates a class that derives from it.
+/// is that time. What the change is for is in the four columns the class adds
+/// (<see cref="ReliefTimesColumnsAttribute"/>), measured inside each invocation and kept as medians over the
+/// invocations that follow the warm-up. The class is not sealed because BenchmarkDotNet generates a class that
+/// derives from it.
 /// </remarks>
 [MemoryDiagnoser]
 [InvocationCount(1)]

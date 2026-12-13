@@ -1,21 +1,21 @@
 ﻿using System.Buffers;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace MqttWire.Server.Internal;
 
 /// <summary>
-/// The evictions one relief of the server's total began under its lock and has not finished (the design of the
-/// eviction outside the relief lock): each connection has moved to Closing, which made the room, and still has its
-/// end to log, its buffers to give back and its link to abort or to write its DISCONNECT to
-/// (<see cref="PendingClose"/>). The relief fills it under its lock (<see cref="TryBegin"/>); the thread that asked
-/// for room finishes it outside every lock (<see cref="Finish"/>), in the order the connections were evicted, once
-/// it has decided again on what it asked room for.
+/// The evictions that the reliefs of the server's total for one message or answer began under their lock and have
+/// not finished (the design of the eviction outside the relief lock): each connection has moved to Closing, which
+/// made the room, and still has its end to log, its buffers to give back and its link to abort or to write its
+/// DISCONNECT to (<see cref="PendingClose"/>). A relief fills it under its lock (<see cref="TryBegin"/>); the thread
+/// that asked for room finishes it outside every lock (<see cref="Finish"/>), in the order the connections were
+/// evicted, once what it asked room for is decided on. A thread that has to ask again, because the total was short
+/// again when it decided, hands the same one in again, with what the relief before began still in it.
 /// </summary>
 /// <remarks>
 /// A mutable struct on the stack of the thread that asks for room, handed on by reference and never copied: the
-/// usual relief, which evicts one connection, keeps that one in the struct itself and rents nothing; only a relief
-/// that evicts more rents an array from the shared pool for the others (<see cref="Reserve"/>), which
+/// usual relief, which evicts one connection, keeps that one in the struct itself and rents nothing; only when more
+/// are evicted is an array rented from the shared pool for the others (<see cref="Reserve"/>), which
 /// <see cref="Finish"/> returns. Not thread-safe, and it needs no lock: one thread fills and finishes it. Whoever
 /// holds one that is not empty owes its connections <see cref="Finish"/>, whatever is thrown in between.
 /// </remarks>
@@ -23,13 +23,13 @@ namespace MqttWire.Server.Internal;
 internal struct PendingEvictions
 {
     /// <summary>
-    /// The first eviction of the relief; the default value while there is none.
+    /// The first eviction kept; the default value while there is none.
     /// </summary>
     private PendingClose _first;
 
     /// <summary>
-    /// The evictions that followed the first, in an array rented from the shared pool; <see langword="null"/> for a
-    /// relief that has not had to evict more than one.
+    /// The evictions that followed the first, in an array rented from the shared pool; <see langword="null"/> while
+    /// no more than one has been begun or reserved for.
     /// </summary>
     private PendingClose[]? _more;
 
@@ -39,7 +39,8 @@ internal struct PendingEvictions
     private int _moreCount;
 
     /// <summary>
-    /// Rents the array for the evictions that may follow the first, before the relief evicts more than one.
+    /// Makes room for the evictions a relief may begin behind those kept, in one rent, before it evicts more than
+    /// one connection.
     /// </summary>
     /// <param name="count">
     /// The most evictions that may follow, at least 1.
@@ -47,11 +48,7 @@ internal struct PendingEvictions
     /// <exception cref="Exception">
     /// The shared pool had no array; nothing changed.
     /// </exception>
-    public void Reserve(int count)
-    {
-        Debug.Assert(_more is null, "One relief reserves once.");
-        _more = ArrayPool<PendingClose>.Shared.Rent(count);
-    }
+    public void Reserve(int count) => _ = EnsureRoom(count);
 
     /// <summary>
     /// Begins the eviction of a connection for the server's total, its first half only
@@ -69,7 +66,8 @@ internal struct PendingEvictions
     /// was, and nothing is kept.
     /// </returns>
     /// <exception cref="Exception">
-    /// The clock threw as the move was stamped; nothing is kept for that connection, and what was kept before stays.
+    /// The shared pool had no array, and the connection was left as it was; or the clock threw as the move was
+    /// stamped. Nothing is kept for that connection either way, and what was kept before stays.
     /// </exception>
     public bool TryBegin(MqttWireConnection connection, bool onlyWithQueuedBytes)
     {
@@ -78,8 +76,9 @@ internal struct PendingEvictions
             return connection.TryBeginEvictionForServerTotal(onlyWithQueuedBytes, out _first);
         }
 
-        // Not null: a relief reserves before it evicts a second connection, for as many as it may evict.
-        PendingClose[] more = _more!;
+        // A relief that evicts many has reserved for them all; this rents only for the one connection a relief
+        // begins with when the relief before it, for the same message, left its own here.
+        PendingClose[] more = EnsureRoom(1);
         if (!connection.TryBeginEvictionForServerTotal(onlyWithQueuedBytes, out more[_moreCount]))
         {
             return false;
@@ -92,8 +91,8 @@ internal struct PendingEvictions
     /// <summary>
     /// Finishes every eviction kept, in the order they were begun
     /// (<see cref="MqttWireConnection.FinishEvictionForServerTotal"/>), returns the array to the shared pool with
-    /// only the entries written cleared, and leaves this empty, ready for another relief. Called outside every lock.
-    /// With nothing kept it does nothing. It never throws, since no eviction's second half does.
+    /// only the entries written cleared, and leaves this empty. Called outside every lock. With nothing kept it does
+    /// nothing. It never throws, since no eviction's second half does.
     /// </summary>
     public void Finish()
     {
@@ -123,5 +122,41 @@ internal struct PendingEvictions
         // Only what was written: the pool may have handed out an array far longer than was asked for.
         Array.Clear(more, index: 0, count);
         ArrayPool<PendingClose>.Shared.Return(more);
+    }
+
+    /// <summary>
+    /// Makes sure the array holds as many more evictions as asked for behind those written: rents it, or rents a
+    /// longer one and moves the entries written over to it, which a relief for a message that already has evictions
+    /// here may have to do.
+    /// </summary>
+    /// <param name="count">
+    /// How many more evictions the array is to hold, at least 1.
+    /// </param>
+    /// <returns>
+    /// The array, with room for <paramref name="count"/> entries from <see cref="_moreCount"/> on.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The shared pool had no array; nothing changed.
+    /// </exception>
+    private PendingClose[] EnsureRoom(int count)
+    {
+        PendingClose[]? held = _more;
+        int needed = _moreCount + count;
+        if (held is not null && held.Length >= needed)
+        {
+            return held;
+        }
+
+        PendingClose[] longer = ArrayPool<PendingClose>.Shared.Rent(needed);
+        if (held is not null)
+        {
+            // Only what was written, as when the array goes back at the end.
+            Array.Copy(held, longer, _moreCount);
+            Array.Clear(held, index: 0, _moreCount);
+            ArrayPool<PendingClose>.Shared.Return(held);
+        }
+
+        _more = longer;
+        return longer;
     }
 }

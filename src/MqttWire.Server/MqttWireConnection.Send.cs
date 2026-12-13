@@ -190,8 +190,9 @@ public sealed partial class MqttWireConnection
     /// (<see cref="PendingEvictions.Finish"/>): their log lines, their buffers, and the aborts of their links or their
     /// DISCONNECTs. In that order the room is taken by the message it was made for, or found unneeded, before this
     /// thread spends time on other connections' links, during which the senders that waited for the relief would
-    /// take it. Should the total be short again by the time of the decision, it asks again. The evictions are
-    /// finished whatever is thrown in between: each evicted connection waits for it to end.
+    /// take it. Should the total be short again by the time of the decision, it asks again at once, with the
+    /// evictions begun so far still unfinished, for the same reason, and finishes them all when the message is
+    /// decided on. They are finished whatever is thrown in between: each evicted connection waits for it to end.
     /// </summary>
     /// <param name="delivery">
     /// The message.
@@ -227,13 +228,13 @@ public sealed partial class MqttWireConnection
         out MqttSendResult result, out bool write, out ushort packetIdentifier)
     {
         PendingEvictions evictions = default;
-        bool full;
-        do
+        try
         {
-            bool deciding = false;
-            try
+            bool full;
+            do
             {
                 // Outside the lock: the relief takes the lock of the connection it evicts, which may be this one.
+                // What the relief throws is not caught here: it is the caller's, as it was.
                 if (!_server.TryMakeRoom(this, GetCharge(delivery), delivery.QoS, ref evictions))
                 {
                     result = MqttSendResult.Evicted;
@@ -242,28 +243,30 @@ public sealed partial class MqttWireConnection
                     return false;
                 }
 
-                deciding = true;
-                result = DecideDelivery(delivery, tooLarge, now, out write, out packetIdentifier, out full);
+                try
+                {
+                    result = DecideDelivery(delivery, tooLarge, now, out write, out packetIdentifier, out full);
+                }
+                catch (Exception exception)
+                {
+                    // An object pool threw in the hold, as in the first decision: nothing changed, and the fault
+                    // ends the connection.
+                    EndFaulted(exception);
+                    result = MqttSendResult.NotOpen;
+                    write = false;
+                    packetIdentifier = 0;
+                    return false;
+                }
             }
-            catch (Exception exception) when (deciding)
-            {
-                // An object pool threw in the hold, as in the first decision: nothing changed, and the fault ends
-                // the connection. What the relief threw is not caught here: it is the caller's, as it was.
-                EndFaulted(exception);
-                result = MqttSendResult.NotOpen;
-                write = false;
-                packetIdentifier = 0;
-                return false;
-            }
-            finally
-            {
-                // Outside every lock, the message decided on, and whatever was thrown.
-                evictions.Finish();
-            }
-        }
-        while (full);
+            while (full);
 
-        return true;
+            return true;
+        }
+        finally
+        {
+            // Outside every lock, the message decided on, and whatever was thrown.
+            evictions.Finish();
+        }
     }
 
     /// <summary>
@@ -831,8 +834,8 @@ public sealed partial class MqttWireConnection
     /// so), or adds it behind the control packets that wait, outside the lock: asks the server to make room
     /// (<see cref="MqttWireServer.TryMakeRoom"/>), decides again in a new hold, and only then finishes the evictions
     /// that made the room (<see cref="PendingEvictions.Finish"/>), as <see cref="TryDecideWithRoomMade"/> does for a
-    /// message and for the same reason; it asks again for as long as the total is short at the decision. When the
-    /// relief evicted this connection the answer goes with it.
+    /// message and for the same reason; it asks again, with those evictions still unfinished, for as long as the
+    /// total is short at the decision. When the relief evicted this connection the answer goes with it.
     /// </summary>
     /// <param name="buffer">
     /// The rented buffer that holds the encoded answer.
@@ -863,11 +866,11 @@ public sealed partial class MqttWireConnection
         out bool evict)
     {
         PendingEvictions evictions = default;
-        bool write;
-        bool full;
-        do
+        try
         {
-            try
+            bool write;
+            bool full;
+            do
             {
                 // Outside the lock: the relief takes the lock of the connection it evicts, which may be this one.
                 if (!_server.TryMakeRoom(this, size, deliveryQoS: null, ref evictions))
@@ -878,15 +881,15 @@ public sealed partial class MqttWireConnection
 
                 write = TryTakeOrAddAnswer(buffer, size, isPingResp, endsIncomingPublish, out evict, out full);
             }
-            finally
-            {
-                // Outside every lock, the answer decided on, and whatever was thrown.
-                evictions.Finish();
-            }
-        }
-        while (full);
+            while (full);
 
-        return write;
+            return write;
+        }
+        finally
+        {
+            // Outside every lock, the answer decided on, and whatever was thrown.
+            evictions.Finish();
+        }
     }
 
     /// <summary>

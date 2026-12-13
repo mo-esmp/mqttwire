@@ -609,9 +609,10 @@ public sealed class MqttWireServer
     /// and the abort of its link or its DISCONNECT, is left in <paramref name="evictions"/> for the caller, so that
     /// the threads that wait for the relief's lock meanwhile wait for no link. The caller finishes them
     /// (<see cref="PendingEvictions.Finish"/>) outside every lock, once it has decided again on what it asked room
-    /// for, so that the room is taken by the message it was made for before this thread spends time on links; and
-    /// it finishes them whatever is thrown here or there, since a connection moved to Closing does not end before
-    /// its abort has been issued.
+    /// for, so that the room is taken by the message it was made for before this thread spends time on links; a
+    /// caller that finds the total short again at that decision asks again first, with what this call began still
+    /// in <paramref name="evictions"/>. It finishes them whatever is thrown here or there, since a connection moved
+    /// to Closing does not end before its abort has been issued.
     /// </remarks>
     /// <param name="requester">
     /// The connection that asks for room.
@@ -624,8 +625,8 @@ public sealed class MqttWireServer
     /// The QoS of the delivery that asks, or <see langword="null"/> for an answer of the read path.
     /// </param>
     /// <param name="evictions">
-    /// Where the evictions begun here are kept for the caller to finish; empty when it is handed in. The requester's
-    /// own is among them when the result is <see langword="false"/>.
+    /// Where the evictions begun here are kept for the caller to finish, behind those an earlier call for the same
+    /// message or answer left in it. The requester's own is among them when the result is <see langword="false"/>.
     /// </param>
     /// <returns>
     /// <see langword="true"/> when the requester is to decide again: there may be room now, or it may not need it any
@@ -740,8 +741,8 @@ public sealed class MqttWireServer
     /// connections have bytes waiting by now than the arrays hold, the walk stops when they are full, and the
     /// connections it did not reach are left for the next relief: the requester asks again if it is still short. An
     /// eviction here is its first half only, as in <see cref="TryMakeRoom"/>; for those it begins,
-    /// <paramref name="evictions"/> rents a third array, as long as the connections this walk found, which outlives
-    /// the lock.
+    /// <paramref name="evictions"/> rents a third array, with room for the connections this walk found, which
+    /// outlives the lock.
     /// </summary>
     /// <param name="budget">
     /// The server's total.
@@ -762,7 +763,7 @@ public sealed class MqttWireServer
     /// How many connections the first walk left with bytes waiting, at least 1: the least the arrays hold.
     /// </param>
     /// <param name="evictions">
-    /// Where the evictions begun here are kept, behind the one the relief began with.
+    /// Where the evictions begun here are kept, behind the one the relief began with and those before it.
     /// </param>
     /// <returns>
     /// <see langword="true"/> when the requester is to decide again; <see langword="false"/> when it was evicted.
