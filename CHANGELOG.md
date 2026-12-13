@@ -229,6 +229,13 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
     without the limits.
   - Two new log events: 23 for a client refused for the connection limit, 24 for a connection
     evicted for the total.
+  - A sender that has to disconnect many connections to make room no longer keeps the other
+    senders that are short of room waiting while it ends those connections (#64). Under the
+    server's lock it only takes them out of the count; it aborts their links, or writes their
+    DISCONNECT, after it has queued its own message. What is disconnected, and in which order,
+    is the same
+    ([the design](docs/specs/2026-12-13-eviction-outside-the-relief-lock-design.md),
+    [the measurement](docs/bench/2026-12-eviction-outside-the-relief-lock.md)).
   - A limit on how fast clients connect is left to ASP.NET Core's rate limiter, on the endpoint
     `MapMqttWire` returns
   ([the design](docs/specs/2026-12-07-limits-across-connections-design.md),

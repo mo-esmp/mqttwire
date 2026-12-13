@@ -67,7 +67,8 @@ internal struct PendingEvictions
     /// </returns>
     /// <exception cref="Exception">
     /// The shared pool had no array, and the connection was left as it was; or the clock threw as the move was
-    /// stamped. Nothing is kept for that connection either way, and what was kept before stays.
+    /// stamped, which leaves that connection as a clock that throws leaves any close: moved to Closing, with nothing
+    /// begun for it. Nothing is kept for that connection either way, and what was kept before stays.
     /// </exception>
     public bool TryBegin(MqttWireConnection connection, bool onlyWithQueuedBytes)
     {

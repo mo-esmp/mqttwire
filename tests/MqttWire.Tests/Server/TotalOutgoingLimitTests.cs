@@ -897,6 +897,79 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
+    /// Proves that an eviction begun for an answer of the read path is finished whatever the relief throws
+    /// afterwards: when the clock throws as the second connection is moved to Closing, the first still has its link
+    /// aborted, outside the relief's lock, and its end logged and reported, and the connection that was answering
+    /// ends as a fault.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task SendAnswer_TheClockThrowsAsTheSecondConnectionIsEvicted_StillFinishesTheFirstEviction()
+    {
+        // Arrange
+        int answer = ServerPackets.SubAckGrantedQoS1.Length;
+        ServerHarness harness = CreateAtTheLimit();
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        Lock reliefGate = ReliefGate(harness);
+        TestConnection largest = harness.Connect("c1");
+        TestConnection next = harness.Connect("c2");
+        TestConnection reader = harness.Connect("c3");
+        Plug(largest);
+        Plug(next);
+        Plug(reader);
+        Send(largest, 1).ShouldBe(MqttSendResult.Taken);
+        Send(next, 0).ShouldBe(MqttSendResult.Taken);
+
+        // As a charge being made on another thread looks to the relief. With it the answer is one byte short of
+        // room when the four bytes that wait for c1 have gone, so that c2 has to go too.
+        int waiting = (1 + TopicBytes) + TopicBytes;
+        budget.TryCharge(Limit - waiting - (answer - 1 - (1 + TopicBytes))).ShouldBeTrue();
+        InvalidOperationException clockFailed = new("The clock failed.");
+        MqttWireConnection second = next.Connection.ShouldNotBeNull();
+
+        // The stamp of a move to Closing is read once the connection has moved: this is the stamp of c2's.
+        harness.Timers.ReadingTimestamp = () =>
+        {
+            if (second.StateNow == ConnectionState.Closing)
+            {
+                harness.Timers.ReadingTimestamp = null;
+                throw clockFailed;
+            }
+        };
+        bool? heldWhenAborted = null;
+
+        // The eviction's abort is the first; the link is aborted again when its held write fails.
+        largest.Link.Aborting = () =>
+        {
+            largest.Link.Aborting = null;
+            heldWhenAborted = reliefGate.IsHeldByCurrentThread;
+        };
+
+        // Act
+        reader.Deliver(ServerPackets.Subscribe);
+        bool aborted = largest.Link.IsAborted;
+        largest.CompleteHeldWrites(new IOException("The socket was aborted."));
+        reader.CompleteHeldWrites(new IOException("The socket was aborted."));
+        if (aborted)
+        {
+            await largest.RunEnded();
+        }
+
+        await reader.RunEnded();
+
+        // Assert
+        aborted.ShouldBeTrue();
+        heldWhenAborted.ShouldBe(false);
+        harness.Log.EntriesNow().Where(static entry => entry.Id.Id == ServerOutgoingLimitPassedEvent)
+            .ShouldHaveSingleItem().Message.ShouldContain("c1");
+        harness.Log.EntriesNow().ShouldContain(entry => ReferenceEquals(entry.Exception, clockFailed));
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed", "OnClosed c3 ConnectionLost"],
+            ignoreOrder: true);
+    }
+
+    /// <summary>
     /// Proves that the eviction for the server's total looks again under the connection's lock and leaves open a
     /// connection with nothing waiting, its write in progress apart: such a connection would free no room.
     /// </summary>

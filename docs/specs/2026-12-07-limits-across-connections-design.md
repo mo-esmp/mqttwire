@@ -12,6 +12,12 @@ changes.
 Status: written on 2026-12-07, before the change, and built as written. The choices of section 6
 were made by Claude, for the owner to check in the review of the pull request.
 
+Amended since: [the link work of an eviction outside the relief lock](2026-12-13-eviction-outside-the-relief-lock-design.md),
+for issue #64, amends section 5.3: under the relief lock a candidate is only moved to Closing,
+which takes what waits for it out of the total; the caller logs its end, returns its buffers and
+aborts its link, or writes its DISCONNECT, once the lock is released and it has decided again on
+its own message. The text below stays as it was approved.
+
 ## 1. Intent
 
 Every limit in MqttWire is per connection: `MaxOutgoingMessages`, `MaxOutgoingBytes`,

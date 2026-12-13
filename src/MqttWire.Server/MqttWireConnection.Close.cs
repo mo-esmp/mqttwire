@@ -58,7 +58,8 @@ public sealed partial class MqttWireConnection
     /// and nothing changed.
     /// </returns>
     /// <exception cref="Exception">
-    /// The clock threw as the move was stamped; <paramref name="eviction"/> was not written.
+    /// The clock threw as the move was stamped; <paramref name="eviction"/> was not written, and the connection is
+    /// left as that leaves any close: moved to Closing, with nothing begun for it.
     /// </exception>
     internal bool TryBeginEvictionForServerTotal(bool onlyWithQueuedBytes, out PendingClose eviction) =>
         TryBeginClose(CloseCause.ServerOutgoingLimitPassed, WebSocketCloseStatus.NormalClosure, onlyWithQueuedBytes,
@@ -158,7 +159,9 @@ public sealed partial class MqttWireConnection
     /// changed.
     /// </returns>
     /// <exception cref="Exception">
-    /// The clock threw as the move was stamped; <paramref name="pending"/> was not written.
+    /// The clock threw as the move was stamped; <paramref name="pending"/> was not written. The connection has moved
+    /// to Closing all the same, with nothing detached and no abort registered, as before the close had two halves:
+    /// the move is made before its time is read.
     /// </exception>
     private bool TryBeginClose(CloseCause cause, WebSocketCloseStatus status, bool onlyWithQueuedBytes,
         out PendingClose pending)

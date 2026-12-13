@@ -436,6 +436,68 @@ public sealed class SendHardeningTests
     }
 
     /// <summary>
+    /// Proves that an eviction begun for a message is finished when the pool of the queues throws as the sender
+    /// decides again on that message: the message is not taken and its connection ends as a fault, the evicted
+    /// connection still has its link aborted and its end reported, and nothing is left in the server's total.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_QueuesPoolThrowsAtTheDecisionAfterTheRelief_StillFinishesTheEviction()
+    {
+        // Arrange
+        const int Limit = 65_536;
+        ThrowingQueuesPool queues = new();
+        ServerPools pools = new(queues, new ThrowingRecordsPool());
+        ServerHarness harness = ServerHarness.Create(
+            static options =>
+            {
+                options.MaxOutgoingBytes = Limit;
+                options.MaxTotalOutgoingBytes = Limit;
+            },
+            pools: pools);
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection largest = harness.Connect("c1");
+        TestConnection sender = harness.Connect("c2");
+        MqttWireConnection holding = largest.Connection.ShouldNotBeNull();
+        MqttWireConnection sending = sender.Connection.ShouldNotBeNull();
+
+        // Each has a write held; 60,000 bytes wait for the first, in a queue of its own, and none for the sender.
+        largest.Link.HoldWrites();
+        sender.Link.HoldWrites();
+        holding.TrySend(ServerHarness.Topic, ReadOnlyMemory<byte>.Empty, MqttQoS.AtMostOnce)
+            .ShouldBe(MqttSendResult.Taken);
+        holding.TrySend(ServerHarness.Topic, new byte[60_000], MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+        sending.TrySend(ServerHarness.Topic, ReadOnlyMemory<byte>.Empty, MqttQoS.AtMostOnce)
+            .ShouldBe(MqttSendResult.Taken);
+        queues.ThrowOnGet = true;
+
+        // Act
+        // No room for 10,000 more until the first connection is evicted; then the sender's queue cannot be had.
+        MqttSendResult result = sending.TrySend(ServerHarness.Topic, new byte[10_000], MqttQoS.AtMostOnce);
+        bool aborted = largest.Link.IsAborted;
+        long afterThrow = budget.Total;
+        largest.CompleteHeldWrites(new IOException("The socket was aborted."));
+        sender.CompleteHeldWrites(new IOException("The socket was aborted."));
+        if (aborted)
+        {
+            await largest.RunEnded();
+        }
+
+        await sender.RunEnded();
+
+        // Assert
+        result.ShouldBe(MqttSendResult.NotOpen);
+        aborted.ShouldBeTrue();
+        afterThrow.ShouldBe(0);
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed", "OnClosed c2 ConnectionLost"],
+            ignoreOrder: true);
+        harness.Log.Entries.ShouldContain(entry => entry.Id.Id == SendPathFaultedEvent && entry.Exception == queues.Thrown);
+        budget.Total.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that the records' pool throwing when the drain takes a record ends the connection like any fault of the
     /// send path: a QoS 1 delivery waits behind a held QoS 0 write while the connection holds no records object; when
     /// the write ends, the drain's attempt to take a record throws; the connection ends with
