@@ -56,7 +56,7 @@ public sealed partial class MqttWireClient
             throw new ArgumentOutOfRangeException(nameof(qos), qos, "The QoS must be 0, 1 or 2.");
         }
 
-        return RequestAsync(topicFilter, qos, subscriptionIdentifier: 0, RecordKind.Subscribe, cancellationToken);
+        return RequestAsync(topicFilter, qos, subscriptionIdentifier: 0, RecordKind.Subscribe, out _, cancellationToken);
     }
 
     /// <summary>
@@ -113,8 +113,41 @@ public sealed partial class MqttWireClient
 
         ArgumentOutOfRangeException.ThrowIfZero(subscriptionIdentifier);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(subscriptionIdentifier, (uint)VariableByteInteger.MaxValue);
-        return RequestAsync(topicFilter, qos, subscriptionIdentifier, RecordKind.Subscribe, cancellationToken);
+        return RequestAsync(topicFilter, qos, subscriptionIdentifier, RecordKind.Subscribe, out _, cancellationToken);
     }
+
+    /// <summary>
+    /// Subscribes as the two <c>SubscribeAsync</c> do, for the reconnecting client, which has checked the QoS and
+    /// the Subscription Identifier, and says whether a SUBSCRIBE was handed to the send path. The task alone does
+    /// not say it: one that is cancelled when the call returns may be of a token cancelled before anything was
+    /// sent, or of a wait that was cancelled just after the SUBSCRIBE went out.
+    /// </summary>
+    /// <param name="topicFilter">
+    /// The topic filter; not <see langword="null"/>.
+    /// </param>
+    /// <param name="qos">
+    /// The highest QoS asked for, 0 to 2.
+    /// </param>
+    /// <param name="subscriptionIdentifier">
+    /// The Subscription Identifier, from 1 to 268,435,455; 0 for none.
+    /// </param>
+    /// <param name="sent">
+    /// Whether the SUBSCRIBE was handed to the send path, so that the server may have it. <see langword="false"/>
+    /// when the call throws, when it fails at once, and when the token was cancelled before the SUBSCRIBE was made:
+    /// then nothing was sent, no packet identifier is used, and the task returned is complete.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// Ends the wait for the SUBACK.
+    /// </param>
+    /// <returns>
+    /// The outcome, as <see cref="SubscribeAsync(string, MqttQoS, uint, CancellationToken)"/> reports it.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="topicFilter"/> is not a valid topic filter, or cannot be encoded.
+    /// </exception>
+    internal ValueTask<MqttRequestResult> SendSubscribeAsync(string topicFilter, MqttQoS qos,
+        uint subscriptionIdentifier, out bool sent, CancellationToken cancellationToken) =>
+        RequestAsync(topicFilter, qos, subscriptionIdentifier, RecordKind.Subscribe, out sent, cancellationToken);
 
     /// <summary>
     /// Unsubscribes from one topic filter and waits for the server's UNSUBACK.
@@ -145,7 +178,7 @@ public sealed partial class MqttWireClient
     {
         ArgumentNullException.ThrowIfNull(topicFilter);
         return RequestAsync(topicFilter, MqttQoS.AtMostOnce, subscriptionIdentifier: 0, RecordKind.Unsubscribe,
-            cancellationToken);
+            out _, cancellationToken);
     }
 
     /// <summary>
@@ -163,6 +196,10 @@ public sealed partial class MqttWireClient
     /// <param name="kind">
     /// <see cref="RecordKind.Subscribe"/> or <see cref="RecordKind.Unsubscribe"/>.
     /// </param>
+    /// <param name="sent">
+    /// Whether the packet was handed to the send path; <see langword="false"/> when the call throws, fails at once
+    /// or finds the token cancelled, and then the task returned is complete.
+    /// </param>
     /// <param name="cancellationToken">
     /// Ends the wait.
     /// </param>
@@ -173,8 +210,9 @@ public sealed partial class MqttWireClient
     /// The filter is invalid. Nothing is sent and no packet identifier is used.
     /// </exception>
     private ValueTask<MqttRequestResult> RequestAsync(string topicFilter, MqttQoS qos, uint subscriptionIdentifier,
-        RecordKind kind, CancellationToken cancellationToken)
+        RecordKind kind, out bool sent, CancellationToken cancellationToken)
     {
+        sent = false;
         int filterLength = TopicChecks.MeasureTopicFilter(topicFilter);
         byte[]? rentedFilter = filterLength <= TopicChecks.StackTopicBytes ? null : _pool.Rent(filterLength);
         Span<byte> utf8Filter = rentedFilter is null ? stackalloc byte[TopicChecks.StackTopicBytes] : rentedFilter;
@@ -196,6 +234,7 @@ public sealed partial class MqttWireClient
                 return FailPublish(failure);
             }
 
+            sent = true;
             ValueTask<MqttRequestResult> answer = completion.Task;
             return cancellationToken.CanBeCanceled
                 ? new ValueTask<MqttRequestResult>(answer.AsTask().WaitAsync(cancellationToken))

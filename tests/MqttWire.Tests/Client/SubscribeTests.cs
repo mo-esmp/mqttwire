@@ -399,6 +399,48 @@ public sealed class SubscribeTests
     }
 
     /// <summary>
+    /// Proves that the connection tells the reconnecting client whether a SUBSCRIBE went to the send path: not for
+    /// a token cancelled before the call, nor for a subscribe that fails at once, which both write nothing and
+    /// return a complete task; and for one that was written, also when its wait is cancelled afterwards.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task SendSubscribeAsync_SentOrNot_SaysWhetherTheSubscribeWentOut()
+    {
+        // Arrange
+        ClientHarness harness = await ConnectAsync(ClientPackets.ConnAckNoSubscriptionIdentifiers);
+        using CancellationTokenSource cancelled = new();
+        await cancelled.CancelAsync();
+        using CancellationTokenSource later = new();
+
+        // Act
+        ValueTask<MqttRequestResult> never = harness.Client.SendSubscribeAsync("a/+", MqttQoS.AtLeastOnce, 0,
+            out bool sentWhenCancelled, cancelled.Token);
+        bool cancelledAtOnce = never.IsCanceled;
+        ValueTask<MqttRequestResult> refused = harness.Client.SendSubscribeAsync("a/+", MqttQoS.AtLeastOnce, 7,
+            out bool sentWhenRefused, CancellationToken.None);
+        bool refusedAtOnce = refused.IsCompleted;
+        byte[] writtenByThem = harness.Link.TakeWritten();
+        Task<MqttRequestResult> waiting = harness.Client.SendSubscribeAsync("a/+", MqttQoS.AtLeastOnce, 0,
+            out bool sentWhenWritten, later.Token).AsTask();
+        byte[] written = harness.NextPacket();
+        await later.CancelAsync();
+
+        // Assert
+        sentWhenCancelled.ShouldBeFalse();
+        cancelledAtOnce.ShouldBeTrue();
+        sentWhenRefused.ShouldBeFalse();
+        refusedAtOnce.ShouldBeTrue();
+        (await refused).Status.ShouldBe(MqttRequestStatus.SubscriptionIdentifiersNotSupported);
+        writtenByThem.ShouldBeEmpty();
+        sentWhenWritten.ShouldBeTrue();
+        written.ShouldBe(KnownPackets.Subscribe);
+        await waiting.ShouldThrowAsync<OperationCanceledException>();
+    }
+
+    /// <summary>
     /// Proves a subscribe still waiting when the connection ends completes with
     /// <see cref="MqttRequestStatus.ConnectionLost"/>.
     /// </summary>

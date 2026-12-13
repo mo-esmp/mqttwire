@@ -528,15 +528,26 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
 
         int unsubscribes = BeginSubscribe(topicFilter, out int? counted);
         ValueTask<MqttRequestResult> request;
+        bool sent;
         try
         {
-            request = Subscribe(client, topicFilter, asked, cancellationToken);
+            request = client.SendSubscribeAsync(topicFilter, asked.QoS, asked.SubscriptionIdentifier, out sent,
+                cancellationToken);
         }
         catch
         {
             // Thrown at the call: nothing was sent.
             _ = EndSubscribe(topicFilter, asked, unsubscribes, granted: false, counted, answered: true);
             throw;
+        }
+
+        if (!sent)
+        {
+            // Nothing went to the connection: the subscribe failed at once, or its token was cancelled between
+            // the check above and the connection's own. The connection says so, since a cancelled task does not
+            // tell it from a wait cancelled after the send, which leaves the SUBSCRIBE with the server and counted.
+            _ = EndSubscribe(topicFilter, asked, unsubscribes, granted: false, counted, answered: true);
+            return request;
         }
 
         return RememberWhenGrantedAsync(request, topicFilter, asked, unsubscribes, counted);
@@ -1118,10 +1129,10 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
         => new(new MqttRequestResult(MqttRequestStatus.NotConnected, MqttReasonCode.UnspecifiedError));
 
     /// <summary>
-    /// Waits for a subscribe and remembers the filter when the server granted it. With a session, a subscribe whose
-    /// connection ended before its SUBACK (<see cref="MqttRequestStatus.ConnectionLost"/>), or whose wait was
-    /// cancelled, stays counted among those not answered: the server may have made the subscription, so the session
-    /// may keep a filter that is not remembered, and the resumed connection unsubscribes it.
+    /// Waits for a subscribe that was sent and remembers the filter when the server granted it. With a session, a
+    /// subscribe whose connection ended before its SUBACK (<see cref="MqttRequestStatus.ConnectionLost"/>), or whose
+    /// wait was cancelled, stays counted among those not answered: the server may have made the subscription, so
+    /// the session may keep a filter that is not remembered, and the resumed connection unsubscribes it.
     /// </summary>
     /// <param name="request">
     /// The subscribe on the current connection.
