@@ -17,7 +17,9 @@ Amended by [the client writes its answers when it runs out of input](2026-11-24-
 [shared subscriptions](2026-12-12-shared-subscriptions-design.md) (3, 6.6, 6.7, 6.10, 6.11,
 6.13) and
 [subscription identifiers](2026-12-12-subscription-identifiers-design.md) (3, 6.2, 6.3, 6.4, 6.6,
-6.7, 6.8, 6.9, 6.13, 6.14).
+6.7, 6.8, 6.9, 6.13, 6.14) and
+[enhanced authentication](2026-12-13-enhanced-authentication-design.md) (3, 6.2, 6.3, 6.4, 6.6,
+6.7, 6.8, 6.9, 6.11, 6.12, 6.13).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.
@@ -81,7 +83,13 @@ Non-goals:
   gives a message. The optional `MqttTopicRouter` keeps
   them for a host that wants it ([their design](2026-12-01-retained-messages-design.md)), with
   their properties ([the properties' design](2026-12-03-publish-properties-design.md)).
-- Will messages, topic aliases, enhanced authentication (AUTH), WebSocket compression.
+- Will messages, topic aliases, WebSocket compression.
+- **Re-authentication** (AUTH `0x19` on a live connection). Enhanced authentication at the
+  connect is built since, behind an option of the server that is off by default
+  ([its design](2026-12-13-enhanced-authentication-design.md)): the host runs the challenge and
+  response exchange in `OnConnectAsync`, and the client answers each challenge in a callback.
+  MqttWire carries the method's name and the data; the mechanism is the host's and the
+  application's. An AUTH after the CONNACK stays a protocol error on both sides.
 - **More than one Subscription Identifier on one delivery.** Subscription identifiers themselves
   are built since, behind an option of the server that is off by default
   ([their design](2026-12-12-subscription-identifiers-design.md)): the server passes the identifier of a SUBSCRIBE to the host, a delivery
@@ -250,8 +258,8 @@ public sealed class MqttWireServer
 
 | Member | Contract |
 |---|---|
-| `MqttConnectRequest` | The CONNECT as the host needs it: client id, user name, password (bytes), the user properties the client sent, the remote end point, whether the connection is secure, and the `HttpContext` of the WebSocket request (headers, cookies, the authenticated user). It owns copies of what it holds, so it may be used across awaits inside `OnConnectAsync`. |
-| `MqttConnectResult` | Accept, with the host's state object for the connection and optional user properties for CONNACK; or refuse, with a reason code and a reason string. `Accept` throws `ArgumentException` for user properties that cannot be encoded or that are over 1 KiB encoded; a host that changes the array afterwards so that it cannot be encoded is treated as a handler that threw (CONNACK `0x83`, and `OnClosed` says "handler threw"). Every `Refuse` throws `ArgumentOutOfRangeException` for a reason code below `0x80`, and `ArgumentException` for a reason string that no packet can carry (U+0000, an unpaired surrogate); `Close` throws the same `ArgumentException`. |
+| `MqttConnectRequest` | The CONNECT as the host needs it: client id, user name, password (bytes), the user properties the client sent, the remote end point, whether the connection is secure, and the `HttpContext` of the WebSocket request (headers, cookies, the authenticated user). It owns copies of what it holds, so it may be used across awaits inside `OnConnectAsync`. With the server's `EnhancedAuthentication` on, a CONNECT that names an Authentication Method also gives `AuthenticationMethod`, `AuthenticationData` (the CONNECT's, then that of each AUTH of the client) and `AuthenticationState` (what the host's last `Continue` gave); the same request is handed to every call of one exchange ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.2). |
+| `MqttConnectResult` | Accept, with the host's state object for the connection and optional user properties for CONNACK; or refuse, with a reason code and a reason string; or, for a CONNECT that names an Authentication Method, `Continue` with a challenge and a state for the exchange, after which `OnConnectAsync` is called again with the client's answer, at most 8 times for one connection. An overload of `Accept` takes the Authentication Data of the CONNACK. The host's data is at most 2,048 bytes, beyond which both throw `ArgumentException`; a `Continue`, or an `Accept` with data, for a CONNECT that named no method, and a ninth `Continue`, are treated as a handler that threw (CONNACK `0x83`). `Accept` throws `ArgumentException` for user properties that cannot be encoded or that are over 1 KiB encoded; a host that changes the array afterwards so that it cannot be encoded is treated as a handler that threw (CONNACK `0x83`, and `OnClosed` says "handler threw"). Every `Refuse` throws `ArgumentOutOfRangeException` for a reason code below `0x80`, and `ArgumentException` for a reason string that no packet can carry (U+0000, an unpaired surrogate); `Close` throws the same `ArgumentException`. |
 | `MqttAdmitResult` | Accept or refuse (reason code and string). When `replaces` is not null and the host accepts, the new connection takes over and the old one is closed with "session taken over" (6.6). |
 | `MqttSubscribeResult` | Grant at a QoS, or refuse with a reason code and string. The SUBACK carries the lowest of the host's grant, the QoS the client asked for that filter and `MaxQoS`: a client is never granted more than it asked for (MQTT 5, 3.9.3), whatever the host answers. MqttWire keeps no record of subscriptions: what a subscription means, and remembering it, is the host's. |
 | `MqttSubscribeOptions` | What the client asked for one filter: the QoS, and the options No Local, Retain As Published and Retain Handling (MQTT 5, 3.8.3.1). The server does nothing with the three options itself: what they mean is the host's, as the QoS is. `WithQoS` gives the same options at another QoS ([the retained messages' design](2026-12-01-retained-messages-design.md), 5.1). `SubscriptionIdentifier` is the Subscription Identifier of the SUBSCRIBE the filter came in, the same for every filter of one packet, and 0 when it had none; it is not 0 only when the server's `SubscriptionIdentifiers` is on. A host that grants the filter sends the identifier with every message it delivers because of that subscription, and a later SUBSCRIBE to the same filter replaces or clears it ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.2). |
@@ -310,6 +318,7 @@ value throws `OptionsValidationException`, and the host does not start):
 | `MaxConnections` | none | The most connections admitted at once; past it a CONNECT the host has accepted is refused with CONNACK `0x97` before `OnAdmit`, unless it takes over a client id. At least 1 ([the limits across connections](2026-12-07-limits-across-connections-design.md), 4). |
 | `MaxTotalOutgoingBytes` | none | The most bytes waiting to be sent for all open connections together: what `MaxOutgoingBytes` counts for each, less the delivery being written; past it the connections that have the most waiting are evicted with `0x97`, largest first. At least `MaxOutgoingBytes` (the same design, 5). |
 | `SubscriptionIdentifiers` | off | Whether the server announces Subscription Identifiers Available 1 and passes the identifier of a SUBSCRIBE to the host, in `MqttSubscribeOptions`. Off, it announces 0 and refuses a SUBSCRIBE that carries one with DISCONNECT `0xA1`. A host turns it on when it sends each subscription's identifier with the subscription's deliveries, which `MqttTopicRouter` does for a host that routes with it ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.1). |
+| `EnhancedAuthentication` | off | Whether a CONNECT that names an Authentication Method reaches `OnConnectAsync`. Off, it is refused with CONNACK `0x8C` before the host is asked. A host turns it on when its `OnConnectAsync` looks at the method of every request, and refuses one it does not know with `0x8C`. A method that is empty or longer than 256 bytes is refused with `0x8C` either way ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.1). |
 
 The deadlines, the receive maximum (256) and the other bounds of 6.6 are internal constants.
 
@@ -352,7 +361,15 @@ MqttRequestResult asked = await client.PublishAsync("some/request", payload, Mqt
   refused by the server (its CONNACK reason code, reason string and user properties); or no
   valid CONNACK (unreachable, timed out, malformed, a protocol error). When the client is not
   connected, `Failure` says why. The whole connect, link and CONNACK together, is bounded by 10
-  seconds; past it `Failure` is `ConnectTimedOut`. It throws only for a caller bug (a second
+  seconds; past it `Failure` is `ConnectTimedOut`. With `AuthenticationMethod` in the options
+  the CONNECT names the method and carries `AuthenticationData`, each challenge of the server
+  (AUTH `0x18`) is answered on the read loop by `OnAuthenticate`
+  (`MqttAuthenticationHandler`: the challenge as a view, the answer returned), within the same
+  10 seconds, and the CONNACK's method and data are in the result. A challenge the client
+  cannot answer (the callback threw, returned more than 65,535 bytes, or there is none) ends
+  the connect with `Failure` `AuthenticationFailed`, the exception in `Exception` and
+  DISCONNECT `0x83` ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.5).
+  It throws only for a caller bug (a second
   call to `ConnectAsync` throws `InvalidOperationException`), for the caller's own
   cancellation, for an exception from `ConfigureWebSocket`, and with `ObjectDisposedException`
   when the client is disposed before or during the connect. `OnClosed` is called only for a connection that `ConnectAsync` reported as
@@ -423,9 +440,9 @@ MqttRequestResult asked = await client.PublishAsync("some/request", payload, Mqt
 
 | Type | Contract |
 |---|---|
-| `MqttConnectAck` | `IsConnected`; `Failure` (an `MqttClientCloseReason`, null when connected); the CONNACK's `ReasonCode`, `ReasonString` and `UserProperties` (`MqttWireUserProperty`: `Name`, `Value`); and `Exception`, the network error behind `Unreachable`. |
+| `MqttConnectAck` | `IsConnected`; `Failure` (an `MqttClientCloseReason`, null when connected); the CONNACK's `ReasonCode`, `ReasonString` and `UserProperties` (`MqttWireUserProperty`: `Name`, `Value`); its `AuthenticationMethod` and `AuthenticationData`, a copy, for a client that named a method; and `Exception`, the network error behind `Unreachable` or what the challenge callback threw behind `AuthenticationFailed`. |
 | `MqttClientCloseInfo` | Why a connection ended: `Reason`; the `ReasonCode` of the DISCONNECT received or sent; the server's `ReasonString`; and the `Exception` behind the end, if any. Passed to `OnClosed`, and to the reconnecting client's `OnDisconnected`. |
-| `MqttClientCloseReason` | `None`, `Disposed`, `ServerDisconnected`, `ConnectionLost`, `WriteFailed`, `Unreachable`, `ConnectTimedOut`, `ConnectRefused`, `ProtocolError`, `KeepAliveTimedOut`, `AcknowledgementTimedOut`, `MessageHandlerThrew`. `MqttConnectAck.Failure` uses the connect ones. |
+| `MqttClientCloseReason` | `None`, `Disposed`, `ServerDisconnected`, `ConnectionLost`, `WriteFailed`, `Unreachable`, `ConnectTimedOut`, `ConnectRefused`, `ProtocolError`, `KeepAliveTimedOut`, `AcknowledgementTimedOut`, `MessageHandlerThrew`, `AuthenticationFailed`. `MqttConnectAck.Failure` uses the connect ones. |
 | `MqttPublish` | A `ref struct` view valid only during the call to `OnMessage` (`MqttMessageHandler(in MqttPublish)`): `Topic` and `Payload` as bytes, `GetTopic()` for the topic as a string, `QoS`, `Retain`, `MessageExpiryInterval`, the lifetime the publisher gave the message, or `null`, and the other properties as the server's `MqttPublish` reads them (6.2). |
 | `MqttPublishProperties` | The properties a publisher gives a message: `PayloadFormat` (`MqttPayloadFormat.Unspecified` or `Utf8`), `ContentType`, `ResponseTopic`, `CorrelationData` and `UserProperties`, as a `readonly ref struct` of `init` properties, so that the byte values and the user properties are spans the caller keeps. One left at its default is not sent. |
 | `MqttReasonCode` | Every MQTT 5 reason code, named. |
@@ -485,10 +502,13 @@ ValueTask<MqttRequestResult> done = client.PublishAsync("groups/42", payload, Mq
   after an unsubscribe of the same filter is not remembered.
 - **It stops when retrying cannot help.** A refusal that the same CONNECT would meet again
   (unsupported protocol version, client id not valid, bad user name or password, not
-  authorized, banned) ends the wrapper: `OnStopped` is called once with the reason, and
+  authorized, banned, bad authentication method) ends the wrapper: `OnStopped` is called once with the reason, and
   `StartAsync` returns its `MqttConnectAck` if that happens on the first attempt. Every other
-  failure (unreachable, timed out, server unavailable, a lost connection) is retried until the
-  wrapper is disposed. The token of `StartAsync` matters only until the start completes:
+  failure (unreachable, timed out, server unavailable, a lost connection, a challenge of an
+  enhanced authentication that the application could not answer, whose exception goes to
+  `OnCallbackError`) is retried until the wrapper is disposed. An enhanced authentication is run
+  again on every connection, with the method, the data and the callback of that attempt's
+  options. The token of `StartAsync` matters only until the start completes:
   cancelling it before then stops the wrapper.
 
 **What it does not do, and the application must know**
@@ -563,7 +583,7 @@ Internal to `MqttWire`. Reads and writes MQTT 5 packets; pure functions over spa
 | UNSUBSCRIBE / UNSUBACK | reads UNSUBSCRIBE | writes UNSUBACK | reads UNSUBACK | writes UNSUBSCRIBE |
 | PINGREQ / PINGRESP | reads PINGREQ | writes PINGRESP | reads PINGRESP | writes PINGREQ |
 | DISCONNECT | yes | yes | yes | yes |
-| AUTH | recognised only to refuse it | | | |
+| AUTH | reads `0x18` during the exchange of a connect; anywhere else, recognised only to refuse it | writes `0x18` | reads `0x18` before the CONNACK | writes `0x18` |
 
 The codec reads and writes the retain flag of a PUBLISH and the options of a SUBSCRIBE; it does
 not reject them. What they mean is decided above it.
@@ -625,7 +645,7 @@ One `MqttWireConnection` per connection holds the MQTT state and the host's stat
 | State | Entered when | Leaves by | May hold |
 |---|---|---|---|
 | **Accepted** | the WebSocket is accepted | a complete CONNECT (to Authenticating); the connect deadline, a malformed or wrong first packet, a CONNECT that fails MqttWire's own checks, the server stopping (to Closing) | one read buffer, at most 16 KB |
-| **Authenticating** | CONNECT is valid so far | `OnConnectAsync` answers (to admission); its deadline; the socket closing; the server stopping | the request and a short-lived cancellation source; the read buffer only when packets came behind the CONNECT in it, which are handled, in order, after the CONNACK. With nothing behind the CONNECT, the buffer is returned before `OnConnectAsync` is called. |
+| **Authenticating** | CONNECT is valid so far | `OnConnectAsync` answers, for the last time when it runs an enhanced authentication (to admission); its deadline; a packet of the client's that an exchange does not allow; the socket closing; the server stopping | the request and a short-lived cancellation source; the read buffer only when packets came behind the CONNECT in it, which are handled, in order, after the CONNACK, or while an AUTH of the client's is being read. With nothing behind the CONNECT, the buffer is returned before `OnConnectAsync` is called. |
 | **Active** | the admission step accepted | any end of the connection (to Closing) | what the rest of 6.6 allows |
 | **Closing** | the decision to end is made, once | the bounded close below | no new work is accepted |
 | **Closed** | the read loop has ended, no write is in progress and no abort of the link is in flight | | nothing |
@@ -643,7 +663,7 @@ Authenticating state.
 | Deadline | Length | What happens |
 |---|---|---|
 | Connect | 10 s from accept until a complete CONNECT has arrived | abort |
-| Authentication | 10 s for `OnConnectAsync` to answer | CONNACK `0x88` (server unavailable) if it can be written, then close; abort when the call has not even come back 2 s after its token was cancelled |
+| Authentication | 10 s for `OnConnectAsync` to answer; for an enhanced authentication, 10 s from the CONNECT to the host's last answer, every challenge and every answer of the client's included | while the host is being waited for: CONNACK `0x88` (server unavailable) if it can be written, then close; abort when the call has not even come back 2 s after its token was cancelled. While the client's AUTH, or the write of a challenge, is being waited for: CONNACK `0x82` if it can be written, then close |
 | Partial packet | 10 s from the moment the read buffer is rented for a packet (the wait for data has ended) to the packet's last byte; for a packet that follows another in the same read, from that read | close (`0x82`) |
 | Keep-alive | 1.5 times the connection's keep-alive without a packet from the client, counted from the move to Active until the first packet, so a slow `OnConnectAsync` or `OnAdmit` does not use it up | close (`0x8D`) |
 | Write | 15 s for one piece of at most 64 KB handed to the link to complete | abort |
@@ -681,6 +701,24 @@ into pieces.
   the connection's slot, the read buffer if packets came behind the CONNECT (6.8), and the
   request. A late answer changes nothing: the admission step refuses a connection that is no
   longer Authenticating.
+
+**An enhanced authentication** ([its design](2026-12-13-enhanced-authentication-design.md), 5.3)
+keeps the connection Authenticating from the CONNECT to the host's last answer. For each
+`Continue` the server writes AUTH `0x18` with the method and the host's data through the send
+path, waits for the client's packet holding no buffer, and reads it:
+
+| The client sends | The server answers |
+|---|---|
+| AUTH `0x18` with the CONNECT's method | the host's next call, with the AUTH's data |
+| AUTH with another reason code, with another method or with none | CONNACK `0x82` |
+| DISCONNECT | nothing, and no CONNACK; the connection ends as "the client disconnected" |
+| any other packet | CONNACK `0x82` |
+| a packet over 16 KB | CONNACK `0x95`, from its fixed header |
+| a malformed packet | CONNACK `0x81` |
+
+One deadline and one cancellation source cover the whole exchange, and at most 8 challenges are
+sent for one connection. The exchange ends before the admission step, so `OnAdmit` and
+`OnClosed` see nothing of it, and an AUTH after the CONNACK is a protocol error.
 
 #### Life of a connection
 
@@ -1157,7 +1195,7 @@ Where MQTT names a more specific reason code, that one is used.
 | Request Response Information | Ignored. |
 | Request Problem Information | **Honoured.** When it is 0, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK and UNSUBACK carry their reason code but no reason string and no user property. |
 | User Property | Passed to the host in `MqttConnectRequest`. |
-| Authentication Method, Authentication Data | Refused: CONNACK `0x8C`. |
+| Authentication Method, Authentication Data | With `EnhancedAuthentication` off, the default, refused: CONNACK `0x8C`. On, passed to the host in `MqttConnectRequest`, and the method is written back in every AUTH and in the accepting CONNACK, with the host's data ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md)). A method that is empty or over 256 bytes: CONNACK `0x8C`. Data without a method: CONNACK `0x82`. The client sends both when its options name a method, and insists on the same method in every AUTH and in an accepting CONNACK. |
 | Will flag and Will properties | Refused: CONNACK `0x87`. |
 
 **PUBLISH, SUBSCRIBE, UNSUBSCRIBE, DISCONNECT from a client**
@@ -1231,6 +1269,13 @@ refuses them with `0x9E` ([the shared subscriptions' design](2026-12-12-shared-s
    The client does the same on its side: it clears the CONNECT it has written before it returns
    that buffer.
 
+   **Authentication Data is kept out of the pool in the same way**
+   ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.4): the
+   server clears each AUTH of the client's in its read buffer when it has been decoded, and
+   encodes each challenge and a CONNACK that names a method into an array of its own, not a
+   pooled one. The client clears each AUTH it has written, and, from a CONNECT with a method to
+   its CONNACK, what leaves its receive buffer.
+
 A Subscription Identifier owns nothing: it is a number in the word of a waiting delivery that
 holds its QoS and its retain flag, and it is written into the delivery's rented buffer with the
 header ([the subscription identifiers' design](2026-12-12-subscription-identifiers-design.md), 5.3).
@@ -1241,7 +1286,12 @@ The inside of `MqttWireClient`.
 
 - **Connect:** open the link, send CONNECT (protocol 5, clean start, client id, user name,
   password, keep-alive, receive maximum 1,024, maximum packet size; no Will), wait for
-  CONNACK within the connect timeout (10 seconds for the link and the CONNACK together). The Maximum Packet Size comes from
+  CONNACK within the connect timeout (10 seconds for the link and the CONNACK together). With a
+  method in the options the CONNECT carries Authentication Method and Authentication Data, and
+  until the CONNACK an AUTH `0x18` that names the same method is answered with one
+  ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.5); an AUTH
+  with another reason code or method, an accepting CONNACK that does not name the method, and
+  any AUTH for a client that named none or after the CONNACK, are protocol errors. The Maximum Packet Size comes from
   `MaxIncomingPacketBytes` (default 1 MiB, 4,096 to 268,435,460). A packet over it is refused as
   soon as its header is read, before it is buffered, with DISCONNECT `0x95`.
 - **Packet identifiers.** PUBLISH, SUBSCRIBE and UNSUBSCRIBE draw from one space (1 to 65535).
@@ -1417,6 +1467,11 @@ its lock and sends after releasing it.
   default ([their design](2026-12-12-subscription-identifiers-design.md)). Still open: more than one identifier on one delivery, for a host
   that wants to send one copy of a message that matched several subscriptions of one client;
   today it sends one copy for each, each with its identifier.
+- **Enhanced authentication.** Built since, at the connect, behind an option of the server that
+  is off by default ([its design](2026-12-13-enhanced-authentication-design.md)). Still open:
+  re-authentication on a live connection (AUTH `0x19`), for which the server would keep the
+  method of every connection that used one and call the host while messages flow; and an
+  asynchronous challenge callback in the client.
 - **Own WebSocket framing**, behind the link of 6.5, if the floor of 6.14 turns out to be most
   of the cost.
 - **.NET Standard 2.1 / Unity** for the client. The client uses nothing that could not be
@@ -1457,6 +1512,7 @@ an admitted connection can end with, two of which the server does not decide:
 | 22 | a host call had not returned when the server stopped; the stop does not wait for it (6.6, "When the host stops"). Not an end: the connection's end is logged with event 16 or 4 | error; the method's name |
 | 23 | connection limit reached: the server held `MaxConnections` connections, and the CONNECT was refused with CONNACK `0x97`; never reported to `OnClosed` ([the limits across connections](2026-12-07-limits-across-connections-design.md), 7) | debug |
 | 24 | server outgoing limit passed: the connection had the most waiting when the bytes for all connections reached `MaxTotalOutgoingBytes`, and was evicted; reported to `OnClosed` as `OutgoingLimitPassed` | debug |
+| 29 | authentication exchange timed out: the client did not answer a challenge of an enhanced authentication, or did not take one, within the authentication deadline; refused with CONNACK `0x82`, or aborted; never reported to `OnClosed` ([the enhanced authentication's design](2026-12-13-enhanced-authentication-design.md), 5.7) | debug |
 
 A connection whose CONNECT has not passed MqttWire's own checks has no client id yet: its line
 names the remote end point instead. A client id that reaches a line holds no control character
@@ -1469,12 +1525,13 @@ that is not a CONNECT, a CONNECT the codec refuses with a code other than `0x81`
 CONNECT over 16 KB) and `0x85` (client id not valid). The specific reason code is in the line
 and, where a packet can carry it, on the wire.
 
-**No log line contains a password, a user name, a payload, a topic, user properties or the
-host's reason string.** The same reason is what `OnClosed` receives, with one exception: a
+**No log line contains a password, a user name, an Authentication Method, Authentication Data,
+a payload, a topic, user properties or the host's reason string.** The same reason is what `OnClosed` receives, with one exception: a
 fault that ends a connection is logged as event 20 and reported to `OnClosed` as a lost
 connection (a link that throws when it is aborted ends nothing: the connection keeps the reason
-it was closing with). The three
-ends before admission (refused by the host, authentication timed out, connect timed out) are
+it was closing with). The
+ends before admission (refused by the host, authentication timed out, an authentication
+exchange timed out, connect timed out) are
 logged but never reach `OnClosed`. And an end can show two lines: events 15, 20 and 21 are
 written by the code that caught the exception, even when its own close lost the race to another
 (for example "closed by the host" followed by "handler threw", or "the connection was lost"
@@ -1585,6 +1642,13 @@ followed by event 21, which `OnClosed` receives as a lost connection).
    that changes its identifier during publishes; the client's subscribe, receive and reconnect;
    the sizes of the three structs and the allocation budgets; and all of it against MQTTnet and
    MQTT.js. They are in [their design](2026-12-12-subscription-identifiers-design.md), section 9.
+   **Enhanced authentication:** the codec's bytes of an AUTH and of a CONNECT and a CONNACK with
+   a method; the server's option, an exchange of one step and of several, every packet an
+   exchange does not allow, the deadline in each wait, the limits and the stop; the client's
+   CONNECT, its callback, the faults of a server and the connect deadline; the reconnecting
+   client; the buffers cleared on both sides; and an exchange against MQTTnet in both directions
+   and against MQTT.js. They are in
+   [their design](2026-12-13-enhanced-authentication-design.md), section 9.
    **The properties of a PUBLISH:** the five properties and the lifetime reach the host and the
    client's handler; `TrySend`, the router and the client write them; they count against the
    limits; and all of it against MQTTnet and MQTT.js. They are in

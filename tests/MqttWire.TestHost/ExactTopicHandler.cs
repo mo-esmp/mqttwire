@@ -10,7 +10,9 @@ namespace MqttWire.TestHost;
 /// its subscription asked for No Local. A shared subscription, <c>$share/{ShareName}/{topic}</c> of an exact topic,
 /// makes the connection a member of a group, and each message to the topic goes to one member of each group, in
 /// turn. A message published with the retain flag is kept as its topic's retained message and sent to a connection
-/// that subscribes afterwards, as the subscription's options say; a member of a group is not sent it.
+/// that subscribes afterwards, as the subscription's options say; a member of a group is not sent it. When the
+/// server's option for enhanced authentication is on, a CONNECT that names the method
+/// <see cref="ChallengeMethod"/> is taken through one challenge and response, and any other method is refused.
 /// </summary>
 /// <remarks>
 /// The table of subscriptions, the retained messages and the fan-out are an <see cref="MqttTopicRouter"/>'s, so the
@@ -27,13 +29,22 @@ public sealed class ExactTopicHandler : IMqttWireHandler
     public const string RefusedUserName = "refuse-me";
 
     /// <summary>
+    /// The Authentication Method the host knows: the challenge is <c>c:</c> followed by the CONNECT's
+    /// Authentication Data, the answer it accepts is <c>r:</c> followed by the challenge, and its last word, with
+    /// the CONNACK, is <c>ok</c>. A made-up method for the tests, with nothing secret about it.
+    /// </summary>
+    public const string ChallengeMethod = "MQTTWIRE-TEST";
+
+    /// <summary>
     /// Who is subscribed to which topic.
     /// </summary>
     private readonly MqttTopicRouter _router = new(new MqttTopicRouterOptions { SharedSubscriptions = true });
 
     /// <summary>
     /// Accepts every client except one with the user name <see cref="RefusedUserName"/>, which is refused with
-    /// <see cref="MqttReasonCode.BadUserNameOrPassword"/>. An accepted connection has no state.
+    /// <see cref="MqttReasonCode.BadUserNameOrPassword"/>. An accepted connection has no state. A client that names
+    /// an Authentication Method is taken through the exchange of <see cref="ChallengeMethod"/>
+    /// (<see cref="Authenticate"/>).
     /// </summary>
     /// <param name="request">
     /// The CONNECT.
@@ -44,10 +55,49 @@ public sealed class ExactTopicHandler : IMqttWireHandler
     /// <returns>
     /// The answer, completed.
     /// </returns>
-    public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken) =>
-        ValueTask.FromResult(string.Equals(request.UserName, RefusedUserName, StringComparison.Ordinal)
-            ? MqttConnectResult.Refuse(MqttReasonCode.BadUserNameOrPassword)
-            : MqttConnectResult.Accept());
+    public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.Equals(request.UserName, RefusedUserName, StringComparison.Ordinal))
+        {
+            return ValueTask.FromResult(MqttConnectResult.Refuse(MqttReasonCode.BadUserNameOrPassword));
+        }
+
+        return ValueTask.FromResult(request.AuthenticationMethod is null
+            ? MqttConnectResult.Accept()
+            : Authenticate(request));
+    }
+
+    /// <summary>
+    /// One step of the exchange of <see cref="ChallengeMethod"/>. The first call sends the challenge and hands it
+    /// over as the state of the exchange; the second, which the request's state tells apart, compares the client's
+    /// answer with what the challenge calls for.
+    /// </summary>
+    /// <param name="request">
+    /// The CONNECT, with the client's Authentication Data of this step.
+    /// </param>
+    /// <returns>
+    /// A challenge, an acceptance with the data <c>ok</c>, or a refusal: bad authentication method for another
+    /// method, not authorized for a wrong answer.
+    /// </returns>
+    private static MqttConnectResult Authenticate(MqttConnectRequest request)
+    {
+        if (!string.Equals(request.AuthenticationMethod, ChallengeMethod, StringComparison.Ordinal))
+        {
+            return MqttConnectResult.Refuse(MqttReasonCode.BadAuthenticationMethod);
+        }
+
+        if (request.AuthenticationState is not byte[] challenge)
+        {
+            challenge = [.. "c:"u8, .. request.AuthenticationData.Span];
+            return MqttConnectResult.Continue(challenge, state: challenge);
+        }
+
+        ReadOnlySpan<byte> answer = request.AuthenticationData.Span;
+        return answer.StartsWith("r:"u8) && answer[2..].SequenceEqual(challenge)
+            ? MqttConnectResult.Accept(state: null, userProperties: null, authenticationData: "ok"u8.ToArray())
+            : MqttConnectResult.Refuse(MqttReasonCode.NotAuthorized, "The answer to the challenge is wrong.");
+    }
 
     /// <summary>
     /// Lets every connection in; one that replaces another takes over its client id.

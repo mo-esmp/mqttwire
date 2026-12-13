@@ -129,7 +129,8 @@ public sealed partial class MqttWireConnection
     /// (design 6.6, "Admission and takeover"): whether it is still Active is decided in a hold of the send path's
     /// lock, under which every move to Closing is made, immediately before the write is started, so a close either
     /// came first, and nothing is written, or comes after the CONNACK was decided on, finds a write in progress and
-    /// aborts. It never throws; the caller then finds the connection Closing.
+    /// aborts. It never throws; the caller then finds the connection Closing. The packet is encoded into a buffer
+    /// rented from the server's pool, except when it names an Authentication Method: then into an array of its own.
     /// </summary>
     /// <param name="fields">
     /// The fields to encode.
@@ -148,17 +149,22 @@ public sealed partial class MqttWireConnection
             return;
         }
 
+        // A CONNACK that ends an authentication exchange may hold the host's authentication data: it lies in an
+        // array of its own, never in a pooled one, which would go back with the data in it (design 6.8, rule 7).
+        bool pooled = fields.AuthenticationMethod.IsEmpty;
         byte[]? unsent = null;
+        byte[]? rented = null;
         int length;
         try
         {
-            unsent = _server.Pool.Rent(size);
+            unsent = pooled ? _server.Pool.Rent(size) : new byte[size];
+            rented = pooled ? unsent : null;
             length = ConnAckCodec.Write(unsent, fields);
         }
         catch (Exception exception)
         {
             // The send path is reserved for this CONNACK: the fault gives it up, with the buffer if one was rented.
-            FaultSendPath(exception, unsent);
+            FaultSendPath(exception, rented);
             return;
         }
 
@@ -171,18 +177,18 @@ public sealed partial class MqttWireConnection
         if (!active)
         {
             // Closed while the CONNACK was encoded: that close found the path reserved and aborted the link. The
-            // buffer was never handed to the link, so it goes back here, and the path is given up.
-            ContinueSending(returned: unsent, failed: false, InlineWrites);
+            // buffer was never handed to the link, so a rented one goes back here, and the path is given up.
+            ContinueSending(returned: rented, failed: false, InlineWrites);
             return;
         }
 
-        StartSending(unsent.AsMemory(start: 0, length), unsent, InlineWrites);
+        StartSending(unsent.AsMemory(start: 0, length), rented, InlineWrites);
     }
 
     /// <summary>
     /// Ends an admitted connection whose success CONNACK cannot be encoded because a user property the host returned
-    /// from <see cref="IMqttWireHandler.OnConnectAsync"/> cannot be carried. <see cref="MqttConnectResult.Accept"/>
-    /// refuses such a value, so this happens only when the host changed the array after it was accepted, which its
+    /// from <see cref="IMqttWireHandler.OnConnectAsync"/> cannot be carried.
+    /// <see cref="MqttConnectResult.Accept(object?, MqttWireUserProperty[])"/> refuses such a value, so this happens only when the host changed the array after it was accepted, which its
     /// documentation forbids: it is the host's bug, not a lost link. This caller holds the send path, reserved for the
     /// CONNACK, so nothing has been written: in one hold of the lock the connection moves to Closing with
     /// <see cref="CloseCause.HandlerThrew"/>, which <see cref="IMqttWireHandler.OnClosed"/> then reports; event 15

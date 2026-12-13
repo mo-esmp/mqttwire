@@ -80,6 +80,13 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     private readonly byte[]? _password;
 
     /// <summary>
+    /// The Authentication Method as UTF-8, which the CONNECT and every AUTH of the client's name and the server's
+    /// AUTHs and its accepting CONNACK must name too; <see langword="null"/> for a client without enhanced
+    /// authentication, which takes any AUTH for a protocol error.
+    /// </summary>
+    private readonly byte[]? _authenticationMethod;
+
+    /// <summary>
     /// Where the connection is; changed under <see cref="_gate"/>.
     /// </summary>
     private volatile Phase _phase;
@@ -219,9 +226,10 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// The options, or a required option, are <see langword="null"/>.
     /// </exception>
     /// <exception cref="ArgumentException">
-    /// The URI is not an absolute <c>ws</c> or <c>wss</c> URI, or the client identifier, user name or password is
-    /// something MQTT cannot carry: an empty client identifier, more than 65,535 UTF-8 bytes, U+0000 or an
-    /// unpaired surrogate.
+    /// The URI is not an absolute <c>ws</c> or <c>wss</c> URI, or the client identifier, user name, password or
+    /// authentication method is something MQTT cannot carry: an empty client identifier or method, more than 65,535
+    /// UTF-8 bytes, U+0000 or an unpaired surrogate; or the authentication data is over 65,535 bytes; or there is
+    /// authentication data or an <see cref="MqttWireClientOptions.OnAuthenticate"/> callback without a method.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// The keep-alive or the maximum incoming packet size is outside its range.
@@ -302,15 +310,8 @@ public sealed partial class MqttWireClient : IAsyncDisposable
         }
 
         CheckText(options.ClientId, "client identifier", nameof(options));
-        if (options.UserName is not null)
-        {
-            CheckText(options.UserName, "user name", nameof(options));
-        }
-
-        if (options.Password is not null)
-        {
-            CheckText(options.Password, "password", nameof(options));
-        }
+        CheckText(options.UserName, "user name", nameof(options));
+        CheckText(options.Password, "password", nameof(options));
 
         if (options.KeepAlive < TimeSpan.FromSeconds(1) || options.KeepAlive > TimeSpan.FromSeconds(ushort.MaxValue))
         {
@@ -337,6 +338,48 @@ public sealed partial class MqttWireClient : IAsyncDisposable
         // Holds no answer and no buffer: a struct inline in the client, so this allocates nothing.
         _answers = new PendingAnswers();
         _password = options.Password is null ? null : Encoding.UTF8.GetBytes(options.Password);
+        _authenticationMethod = CheckAuthentication(options);
+    }
+
+    /// <summary>
+    /// Checks the options of enhanced authentication, and encodes the method.
+    /// </summary>
+    /// <param name="options">
+    /// The client's options.
+    /// </param>
+    /// <returns>
+    /// The Authentication Method as UTF-8, or <see langword="null"/> when the options name none.
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// The method is empty or cannot be carried by MQTT, the data is over 65,535 bytes, or there is data or a
+    /// callback without a method.
+    /// </exception>
+    private static byte[]? CheckAuthentication(MqttWireClientOptions options)
+    {
+        if (options.AuthenticationMethod is not { } method)
+        {
+            if (!options.AuthenticationData.IsEmpty || options.OnAuthenticate is not null)
+            {
+                throw new ArgumentException(
+                    "Authentication data and an OnAuthenticate callback need an authentication method.",
+                    nameof(options));
+            }
+
+            return null;
+        }
+
+        if (method.Length == 0)
+        {
+            throw new ArgumentException("The authentication method must not be empty.", nameof(options));
+        }
+
+        CheckText(method, "authentication method", nameof(options));
+        if (options.AuthenticationData.Length > ushort.MaxValue)
+        {
+            throw new ArgumentException("The authentication data must be at most 65,535 bytes.", nameof(options));
+        }
+
+        return Encoding.UTF8.GetBytes(method);
     }
 
     /// <summary>
@@ -615,7 +658,7 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// Checks that text can be carried by MQTT as a UTF-8 string.
     /// </summary>
     /// <param name="value">
-    /// The text.
+    /// The text, or <see langword="null"/> for an option that is not set, which passes.
     /// </param>
     /// <param name="what">
     /// What the text is, for the message.
@@ -626,8 +669,13 @@ public sealed partial class MqttWireClient : IAsyncDisposable
     /// <exception cref="ArgumentException">
     /// The text is over 65,535 UTF-8 bytes, contains U+0000 or has an unpaired surrogate.
     /// </exception>
-    private static void CheckText(string value, string what, string paramName)
+    private static void CheckText(string? value, string what, string paramName)
     {
+        if (value is null)
+        {
+            return;
+        }
+
         try
         {
             FieldSize.Utf8String(value);

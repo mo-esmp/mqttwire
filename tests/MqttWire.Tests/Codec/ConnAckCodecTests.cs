@@ -190,6 +190,96 @@ public sealed class ConnAckCodecTests
     }
 
     /// <summary>
+    /// Proves an Authentication Method and its data are written behind the properties the known CONNACK has, as the
+    /// known bytes, and decode to the same values.
+    /// </summary>
+    [Fact]
+    public void Write_AuthenticationMethodAndData_WritesTheKnownConnAck()
+    {
+        // Arrange
+        ConnAckFields fields = new()
+        {
+            ReasonCode = MqttReasonCode.Success,
+            ReceiveMaximum = 256,
+            SubscriptionIdentifiersAvailable = false,
+            AuthenticationMethod = "m"u8,
+            AuthenticationData = [1, 2],
+        };
+        byte[] destination = new byte[32];
+
+        // Act
+        int size = ConnAckCodec.GetSize(fields);
+        int written = ConnAckCodec.Write(destination, fields);
+        MqttReasonCode result = ConnAckCodec.TryDecode(destination.AsSpan(0, written), out ConnAckPacket connAck);
+
+        // Assert
+        size.ShouldBe(KnownPackets.ConnAckWithAuthentication.Length);
+        destination.AsSpan(0, written).ToArray().ShouldBe(KnownPackets.ConnAckWithAuthentication);
+        result.ShouldBe(MqttReasonCode.Success);
+        connAck.Properties.GetBytes(PropertyId.AuthenticationMethod).ToArray().ShouldBe("m"u8.ToArray());
+        connAck.Properties.GetBytes(PropertyId.AuthenticationData).ToArray().ShouldBe(new byte[] { 1, 2 });
+    }
+
+    /// <summary>
+    /// Proves the method and the data are written between the Server Keep Alive and the Reason String, and that
+    /// MQTTnet decodes them to the same values.
+    /// </summary>
+    [Fact]
+    public void Write_AuthenticationMethodAndData_MqttNetDecodesTheSameValues()
+    {
+        // Arrange
+        ConnAckFields fields = new()
+        {
+            ReasonCode = MqttReasonCode.Success,
+            ServerKeepAlive = 60,
+            AuthenticationMethod = "SCRAM-SHA-1"u8,
+            AuthenticationData = [1, 2, 3],
+            ReasonString = "r",
+        };
+        byte[] destination = new byte[ConnAckCodec.GetSize(fields)];
+        ConnAckCodec.Write(destination, fields);
+
+        // Act
+        MqttConnAckPacket decoded = (MqttConnAckPacket)MqttNetFormatter.Decode(destination);
+
+        // Assert
+        destination.AsSpan(5, 3).ToArray().ShouldBe(Hex.Parse("13 00 3C"));
+        destination[8].ShouldBe((byte)PropertyId.AuthenticationMethod);
+        decoded.ServerKeepAlive.ShouldBe((ushort)60);
+        decoded.AuthenticationMethod.ShouldBe("SCRAM-SHA-1");
+        decoded.AuthenticationData.ShouldBe(new byte[] { 1, 2, 3 });
+        decoded.ReasonString.ShouldBe("r");
+    }
+
+    /// <summary>
+    /// Proves data with no method, a method that is not well-formed UTF-8 and data past 65,535 bytes throw from
+    /// GetSize and from Write before anything is written.
+    /// </summary>
+    /// <param name="methodHex">
+    /// The method's bytes.
+    /// </param>
+    /// <param name="dataLength">
+    /// The number of data bytes.
+    /// </param>
+    [Theory]
+    [InlineData("", 1)]
+    [InlineData("C3", 0)]
+    [InlineData("6D 00", 0)]
+    [InlineData("6D", 65536)]
+    public void Write_AuthenticationMqttCannotCarry_ThrowsWithoutWriting(string methodHex, int dataLength)
+    {
+        // Arrange
+        byte[] method = Hex.Parse(methodHex);
+        byte[] data = new byte[dataLength];
+        byte[] destination = new byte[dataLength + 64];
+
+        // Act & Assert
+        Should.Throw<ArgumentException>(() => ConnAckCodec.GetSize(new ConnAckFields { AuthenticationMethod = method, AuthenticationData = data }));
+        Should.Throw<ArgumentException>(() => ConnAckCodec.Write(destination, new ConnAckFields { AuthenticationMethod = method, AuthenticationData = data }));
+        destination.ShouldAllBe(b => b == 0);
+    }
+
+    /// <summary>
     /// Proves a CONNACK that MQTTnet encodes decodes here to the same values.
     /// </summary>
     [Fact]

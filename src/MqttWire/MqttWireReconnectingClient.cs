@@ -1037,6 +1037,31 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Judges a connect that did not connect: a refusal the same CONNECT would meet again stops the cycle, and
+    /// anything else is a failed attempt, which is tried again. An enhanced authentication exchange the client
+    /// could not answer (<see cref="MqttClientCloseReason.AuthenticationFailed"/>) is tried again too, with its
+    /// exception, the one the application's <c>OnAuthenticate</c> threw among them, reported to
+    /// <c>OnCallbackError</c>.
+    /// </summary>
+    /// <param name="ack">
+    /// What the connect reported; not connected.
+    /// </param>
+    /// <returns>
+    /// How the attempt ended, with the refusal when it is <see cref="AttemptEnd.Stopped"/>.
+    /// </returns>
+    private (AttemptEnd End, MqttConnectAck? Refusal) EndFailedConnect(MqttConnectAck ack)
+    {
+        if (ack is { Failure: MqttClientCloseReason.AuthenticationFailed, Exception: { } unanswered })
+        {
+            ReportError(unanswered);
+        }
+
+        return ack.Failure == MqttClientCloseReason.ConnectRefused && IsPermanentRefusal(ack.ReasonCode)
+            ? (AttemptEnd.Stopped, ack)
+            : (AttemptEnd.Failed, null);
+    }
+
+    /// <summary>
     /// Tells whether a CONNACK refusal is one the same CONNECT would meet again, so that retrying cannot help.
     /// </summary>
     /// <param name="reasonCode">
@@ -1044,14 +1069,15 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
     /// </param>
     /// <returns>
     /// <see langword="true"/> for unsupported protocol version, client identifier not valid, bad user name or
-    /// password, not authorized and banned.
+    /// password, not authorized, banned and bad authentication method.
     /// </returns>
     private static bool IsPermanentRefusal(MqttReasonCode reasonCode) => reasonCode
         is MqttReasonCode.UnsupportedProtocolVersion
         or MqttReasonCode.ClientIdentifierNotValid
         or MqttReasonCode.BadUserNameOrPassword
         or MqttReasonCode.NotAuthorized
-        or MqttReasonCode.Banned;
+        or MqttReasonCode.Banned
+        or MqttReasonCode.BadAuthenticationMethod;
 
     /// <summary>
     /// Creates the session of a reconnecting client.
@@ -1479,9 +1505,7 @@ public sealed class MqttWireReconnectingClient : IAsyncDisposable
 
             if (!ack.IsConnected)
             {
-                return ack.Failure == MqttClientCloseReason.ConnectRefused && IsPermanentRefusal(ack.ReasonCode)
-                    ? (AttemptEnd.Stopped, ack)
-                    : (AttemptEnd.Failed, null);
+                return EndFailedConnect(ack);
             }
 
             // With Session Present 1 the server kept the subscriptions: none is made again but those a SUBSCRIBE

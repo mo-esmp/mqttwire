@@ -28,6 +28,35 @@ public sealed class MqttWireClientOptions
     public string? Password { get; init; }
 
     /// <summary>
+    /// Gets the Authentication Method the CONNECT names, which asks the server for enhanced authentication (MQTT 5,
+    /// 4.12), or <see langword="null"/>, the default, for none: not empty, at most 65,535 bytes in UTF-8, and free
+    /// of U+0000. With a method, the server may send challenges before its CONNACK, each answered by
+    /// <see cref="OnAuthenticate"/>, and the CONNACK that accepts the connection must name the same method.
+    /// </summary>
+    public string? AuthenticationMethod { get; init; }
+
+    /// <summary>
+    /// Gets the Authentication Data the CONNECT carries, at most 65,535 bytes; empty, the default, for none. It
+    /// needs an <see cref="AuthenticationMethod"/>. The client reads it when it connects, so the bytes must stay
+    /// unchanged until then.
+    /// </summary>
+    public ReadOnlyMemory<byte> AuthenticationData { get; init; }
+
+    /// <summary>
+    /// Gets the callback that answers each challenge of the server's during enhanced authentication, or
+    /// <see langword="null"/>, the default, for a method whose server sends none. It needs an
+    /// <see cref="AuthenticationMethod"/>. A challenge that comes when there is no callback ends the connect with
+    /// <see cref="MqttClientCloseReason.AuthenticationFailed"/>.
+    /// </summary>
+    /// <remarks>
+    /// It runs on the read loop, within the connect's deadline of 10 seconds, which covers the link, every
+    /// challenge and the CONNACK together. What the server sends last, with its CONNACK, is in
+    /// <see cref="MqttConnectAck.AuthenticationData"/>: an application that must check it does so when
+    /// <see cref="MqttWireClient.ConnectAsync"/> has returned, and disposes the client when it does not hold.
+    /// </remarks>
+    public MqttAuthenticationHandler? OnAuthenticate { get; init; }
+
+    /// <summary>
     /// Gets the keep-alive interval, from 1 to 65,535 seconds. A fraction is rounded up to whole seconds.
     /// </summary>
     public TimeSpan KeepAlive { get; init; } = TimeSpan.FromSeconds(15);

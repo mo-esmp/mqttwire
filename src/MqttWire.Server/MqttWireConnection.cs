@@ -791,9 +791,11 @@ public sealed partial class MqttWireConnection
     }
 
     /// <summary>
-    /// Waits until the send path is given up, for the tests that assert what is true only once the holder of the
-    /// path has finished (a close that then finds the path idle and writes its DISCONNECT, counts that are idle). It
-    /// uses the completion the end of the run waits on, so it adds no field and costs an idle connection nothing.
+    /// Waits until the send path is given up: for the connect phase, which waits for the write of an authentication
+    /// challenge to end before it reads the client's answer (<see cref="TryStartChallenge"/>), and for the tests that
+    /// assert what is true only once the holder of the path has finished (a close that then finds the path idle and
+    /// writes its DISCONNECT, counts that are idle). It uses the completion the end of the run waits on, so it adds
+    /// no field and costs an idle connection nothing.
     /// </summary>
     /// <returns>
     /// A task that completes, never inline, in the hold that gives the send path up; at once when the path is not

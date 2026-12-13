@@ -107,4 +107,26 @@ public sealed class MqttWireServerOptions
     /// </para>
     /// </remarks>
     public bool SubscriptionIdentifiers { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a client may authenticate with an Authentication Method, the
+    /// challenge and response exchange of MQTT 5 (4.12). The default is <see langword="false"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// While it is <see langword="false"/>, a CONNECT that names an Authentication Method is refused with CONNACK
+    /// 0x8C (bad authentication method) before the host is asked.
+    /// </para>
+    /// <para>
+    /// When it is <see langword="true"/>, such a CONNECT reaches <see cref="IMqttWireHandler.OnConnectAsync"/> with
+    /// <see cref="MqttConnectRequest.AuthenticationMethod"/> and <see cref="MqttConnectRequest.AuthenticationData"/>
+    /// set, and the host answers each step with <see cref="MqttConnectResult.Continue"/>, an acceptance or a
+    /// refusal. Turning it on is the host's promise to look at the method in every call: a CONNECT that names a
+    /// method the host does not know must be refused with 0x8C, never accepted on its user name and password alone,
+    /// because the client then takes itself to be authenticated by the method it named. A method that is empty or
+    /// longer than 256 bytes of UTF-8 is refused with 0x8C before the host is asked. Re-authentication is not
+    /// supported: an AUTH packet on a connection that has its CONNACK ends it with 0x82, whatever this says.
+    /// </para>
+    /// </remarks>
+    public bool EnhancedAuthentication { get; set; }
 }

@@ -70,6 +70,36 @@ internal sealed class TestConnection(
     }
 
     /// <summary>
+    /// Delivers bytes as <see cref="Deliver"/> does, with the server carrying on from them on this thread, before
+    /// this returns, also where it awaits the link through a task, as an authentication exchange does to bound its
+    /// wait for the client. The test runner's synchronization context is taken off the thread meanwhile: with it,
+    /// .NET would queue what follows a completed task to the thread pool, and a test could not tell when it has run.
+    /// </summary>
+    /// <param name="bytes">
+    /// The bytes the server will read.
+    /// </param>
+    /// <param name="chunkSize">
+    /// The size of each chunk the bytes are delivered in; the last one may be smaller. By default they are one
+    /// chunk.
+    /// </param>
+    public void DeliverInline(ReadOnlySpan<byte> bytes, int chunkSize = int.MaxValue)
+    {
+        harness.NoteConnect(HttpContext, bytes);
+        SynchronizationContext? context = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(syncContext: null);
+        try
+        {
+            Link.DeliverInChunks(bytes, chunkSize);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(context);
+        }
+
+        harness.AssertBounds();
+    }
+
+    /// <summary>
     /// Completes every write the link holds, oldest first, and stops holding later ones, with the server carrying on
     /// from each completion on this thread, before this returns, as it does on the thread on which a socket completes
     /// a write. The test runner's synchronization context is taken off the thread meanwhile: with it, .NET would

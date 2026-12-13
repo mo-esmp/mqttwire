@@ -14,8 +14,8 @@ public sealed class CloseCauseTests
     /// </summary>
     private static readonly CloseCause[] s_beforeAdmission =
         [
-            CloseCause.RefusedByHost, CloseCause.AuthenticationTimedOut, CloseCause.ConnectTimedOut,
-            CloseCause.ConnectionLimitReached,
+            CloseCause.RefusedByHost, CloseCause.AuthenticationTimedOut, CloseCause.AuthenticationExchangeTimedOut,
+            CloseCause.ConnectTimedOut, CloseCause.ConnectionLimitReached,
         ];
 
     /// <summary>
@@ -62,7 +62,7 @@ public sealed class CloseCauseTests
     /// Proves that narrowing gives each cause the public reason the design says: itself for those the public enum
     /// names, <see cref="MqttCloseReason.ConnectionLost"/> for a fault of the send path,
     /// <see cref="MqttCloseReason.OutgoingLimitPassed"/> for an eviction for the server's total, and nothing for the
-    /// four ends before an admission.
+    /// five ends before an admission.
     /// </summary>
     [Fact]
     public void TryNarrow_EveryCause_GivesThePublicReasonOrNone()

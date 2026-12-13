@@ -2,7 +2,8 @@
 
 /// <summary>
 /// What the client writes into a CONNECT: protocol 5, Clean Start 1 unless a session is resumed, no Will, a Session
-/// Expiry Interval when given, a Receive Maximum and, when given, a Maximum Packet Size.
+/// Expiry Interval when given, a Receive Maximum, when given a Maximum Packet Size and, when given, an
+/// Authentication Method with its Authentication Data.
 /// </summary>
 internal readonly ref struct ConnectFields
 {
@@ -49,4 +50,16 @@ internal readonly ref struct ConnectFields
     /// to leave the property out (MQTT 5, 3.1.2.11.4). The standard forbids 0, so the encoder refuses it.
     /// </summary>
     public uint? MaximumPacketSize { get; init; }
+
+    /// <summary>
+    /// The Authentication Method property as UTF-8 bytes, which starts enhanced authentication (MQTT 5, 4.12), or
+    /// empty, the default, to leave the property out. The encoder refuses bytes that are not well-formed UTF-8.
+    /// </summary>
+    public ReadOnlySpan<byte> AuthenticationMethod { get; init; }
+
+    /// <summary>
+    /// The Authentication Data property, or empty, the default, to leave the property out. The standard forbids it
+    /// without an Authentication Method, so the encoder refuses that.
+    /// </summary>
+    public ReadOnlySpan<byte> AuthenticationData { get; init; }
 }

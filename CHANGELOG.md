@@ -104,6 +104,32 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
   or has subscribed again on it, now ends with `ConnectionLost` and is not remembered, since
   that connection has settled the filter: before, the client could remember a subscription the
   resumed connection had just unsubscribed.
+- **Enhanced authentication** (#46), a challenge and response exchange at the connect (MQTT 5,
+  4.12): with the new `MqttWireClientOptions.AuthenticationMethod` the CONNECT names the method
+  and carries `AuthenticationData`, and each challenge of the server (AUTH `0x18`) is answered
+  by the new `OnAuthenticate` callback (`MqttAuthenticationHandler`), which runs on the read
+  loop, gets the challenge as a view valid during the call and returns the answer.
+  `MqttConnectAck.AuthenticationMethod` and `AuthenticationData` hold the server's last word,
+  for an acceptance and for a refusal. The exchange shares the 10 seconds of the connect. An
+  AUTH with another reason code or method, and an accepting CONNACK that does not name the
+  method, end the connect with `ProtocolError`. A challenge the application cannot answer (the
+  callback throws, returns more than 65,535 bytes, or there is none) ends it with the new
+  failure `AuthenticationFailed`, the exception in `MqttConnectAck.Exception`, and DISCONNECT
+  `0x83`; `ConnectAsync` does not throw for it. Data or a callback without a method throws
+  `ArgumentException` when the client is created. What held Authentication Data is cleared
+  before it goes back to a pool. The reconnecting client runs the exchange on every connection,
+  with the options of that attempt, reports an `AuthenticationFailed` to `OnCallbackError` and
+  tries again. MqttWire implements no mechanism: SCRAM, Kerberos or another is the
+  application's code. Re-authentication on a live connection is not supported. A client that
+  names no method sends the same bytes and accepts the same packets as before
+  ([the design](docs/specs/2026-12-13-enhanced-authentication-design.md),
+  [the measurement](docs/bench/2026-12-enhanced-authentication.md)).
+- **Breaking: `MqttClientCloseReason` has a new member** (#46), `AuthenticationFailed`. Only a
+  client whose options name an authentication method meets it; a `switch` over the reasons that
+  has no default needs a case for it.
+- **Changed: the reconnecting client stops on CONNACK `0x8C`** (#46), bad authentication
+  method, as it does on the other refusals that the same CONNECT would meet again; it retried
+  before.
 
 ### MqttWire.Server
 
@@ -291,6 +317,38 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
 - **Changed: a second Subscription Identifier in one SUBSCRIBE is a protocol error** (#45):
   DISCONNECT `0x82`, as MQTT 3.8.2.1.2 names it, where it was malformed (`0x81`) like any other
   property sent twice. It holds with `SubscriptionIdentifiers` on and off.
+- **Enhanced authentication** (#46), off by default: with the new
+  `MqttWireServerOptions.EnhancedAuthentication` on, a CONNECT that names an Authentication
+  Method reaches `OnConnectAsync`, which runs the challenge and response exchange (MQTT 5,
+  4.12). `IMqttWireHandler` does not change.
+  - **`MqttConnectRequest.AuthenticationMethod`, `AuthenticationData` and
+    `AuthenticationState`:** the method of the CONNECT, the data of the CONNECT and then of
+    each AUTH of the client's, and what the host's last challenge kept. One request is handed
+    to every call of an exchange.
+  - **`MqttConnectResult.Continue(authenticationData, state)`** sends a challenge, AUTH `0x18`
+    with the method, and has `OnConnectAsync` called again with the client's answer; the new
+    overload **`Accept(state, userProperties, authenticationData)`** puts the host's last data
+    into the CONNACK, which names the method. The data is at most 2,048 bytes, beyond which
+    both throw `ArgumentException`, and a connection gets at most 8 challenges. A `Continue`,
+    or an `Accept` with data, for a CONNECT that named no method, and a ninth `Continue`, are
+    treated as a handler that threw: CONNACK `0x83`.
+  - **Bounded as every connect is:** the authentication deadline, 10 seconds, covers the whole
+    exchange, from the CONNECT to the host's last answer. A client that does not answer a
+    challenge in time, answers with another reason code or method, or sends another packet, is
+    refused with CONNACK `0x82` (`0x81` for a malformed packet, `0x95` for one over 16,384
+    bytes); a DISCONNECT ends the exchange without a CONNACK. A method that is empty or longer
+    than 256 bytes is refused with `0x8C` before the host is asked. The connection is admitted,
+    and `OnAdmit` called, only after the host accepts.
+  - **Nothing of it stays:** `MqttWireConnection` has no new field and an idle connection costs
+    what it cost. What the server reads of an exchange is cleared in its buffer, what it writes
+    is not pooled, and neither the method nor the data is logged. The new log event 29, at
+    debug, says that a client let an exchange time out.
+  - Off, the default, a CONNECT with an Authentication Method is refused with CONNACK `0x8C`
+    before the host is asked, and a host compiles and behaves as before. With it on, the host
+    must look at `AuthenticationMethod` in every call and refuse a method it does not know. An
+    AUTH after the CONNACK, re-authentication included, stays a protocol error
+    ([the design](docs/specs/2026-12-13-enhanced-authentication-design.md),
+    [the measurement](docs/bench/2026-12-enhanced-authentication.md)).
 
 ## 0.1.0-preview.5 (2026-12-01)
 

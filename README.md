@@ -62,7 +62,12 @@ What it does not do:
   it supports none. With `SubscriptionIdentifiers` on, it passes the identifier of a SUBSCRIBE
   to your handler, which attaches it to the subscription's messages itself or with
   `MqttTopicRouter` ([below](#subscription-identifiers)).
-- No Will messages, topic aliases, enhanced authentication or WebSocket compression.
+- **Enhanced authentication only when you turn it on.** By default a client that asks for a
+  challenge and response exchange (MQTT 5, 4.12) is refused. With `EnhancedAuthentication` on,
+  your `OnConnectAsync` runs the exchange; MqttWire carries the method's name and the data, and
+  the mechanism (SCRAM, Kerberos, your own) is your code ([below](#enhanced-authentication)).
+  Re-authentication on a live connection is not supported.
+- No Will messages, topic aliases or WebSocket compression.
 - No raw TCP endpoint and no MQTT 3.x: MQTT 5 over WebSockets only.
 - No metrics. The log says why each connection ended.
 
@@ -483,6 +488,69 @@ builder.Services.AddMqttWireServer<ChatHandler>(options =>
 asked for. [The design](https://github.com/mo-esmp/mqttwire/blob/main/docs/specs/2026-12-09-sessions-design.md)
 has the details.
 
+### Enhanced authentication
+
+A client can ask to authenticate with an exchange of several steps instead of a password: its
+CONNECT names an Authentication Method, the server answers with a challenge, the client answers
+that, and so on until the server accepts or refuses (MQTT 5, 4.12). SCRAM and Kerberos work
+this way. It is off until you turn it on:
+
+```csharp
+builder.Services.AddMqttWireServer<ChatHandler>(options => options.EnhancedAuthentication = true);
+```
+
+Your `OnConnectAsync` then runs the exchange. It is called once for the CONNECT and once more
+for every answer of the client's, each time with the same request:
+
+```csharp
+public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken)
+{
+    if (request.AuthenticationMethod is null)
+    {
+        return ValueTask.FromResult(CheckPassword(request));             // no method: as before
+    }
+
+    if (request.AuthenticationMethod != "SCRAM-SHA-256")
+    {
+        return ValueTask.FromResult(MqttConnectResult.Refuse(MqttReasonCode.BadAuthenticationMethod));
+    }
+
+    if (request.AuthenticationState is not ScramExchange exchange)
+    {
+        // The first call: AuthenticationData is the CONNECT's. Send a challenge, and keep the exchange.
+        exchange = new ScramExchange();
+        byte[] challenge = exchange.Begin(request.AuthenticationData.Span);
+        return ValueTask.FromResult(MqttConnectResult.Continue(challenge, state: exchange));
+    }
+
+    // A later call: AuthenticationData is the client's answer to the challenge.
+    return ValueTask.FromResult(exchange.TryFinish(request.AuthenticationData.Span, out byte[] lastWord)
+        ? MqttConnectResult.Accept(state: exchange.UserName, userProperties: null, authenticationData: lastWord)
+        : MqttConnectResult.Refuse(MqttReasonCode.NotAuthorized));
+}
+```
+
+`ScramExchange` and `CheckPassword` stand for your code: MqttWire implements no mechanism.
+
+- **Look at the method in every call.** With the option on, every CONNECT that names a method
+  reaches your handler, and accepting one without running its exchange lets the client in.
+  Refuse a method you do not know with `BadAuthenticationMethod`.
+- **`Continue` sends a challenge** (an AUTH packet with your data) and hands your `state` back
+  in `request.AuthenticationState` on the next call, with the client's answer in
+  `request.AuthenticationData`. Up to 8 challenges for one connection, each with at most 2,048
+  bytes of data; the data of `Accept` goes into the CONNACK.
+- **The whole exchange has the 10 seconds `OnConnectAsync` always had,** from the CONNECT to
+  your last answer. A client that does not answer a challenge in time, or sends anything but
+  its answer, is refused, and your handler is not called again. The connection is admitted
+  (`OnAdmit`) only after you accept.
+- **Nothing of it stays.** An idle connection costs what it cost, whether it authenticated this
+  way or not, and neither the method nor the data is ever logged.
+- Off, the default, a CONNECT that names a method is refused with `0x8C` before your handler is
+  asked, as before.
+
+[The design](https://github.com/mo-esmp/mqttwire/blob/main/docs/specs/2026-12-13-enhanced-authentication-design.md)
+has the details.
+
 ### Sample: a group chat
 
 [`samples/GroupChat`](https://github.com/mo-esmp/mqttwire/tree/main/samples/GroupChat) is a chat with a topic per group and every member
@@ -638,13 +706,48 @@ server's subscriptions are still in force. With Session Present 0 the session st
 publish sent again completed with `ConnectionLost` when its connection was lost: its second
 acknowledgement is not reported.
 
+### Authenticating with a challenge
+
+To authenticate with an exchange of several steps (MQTT 5, 4.12; the server must support the
+method), name the method, give the data of the first step, and answer the server's challenges in
+`OnAuthenticate`:
+
+```csharp
+ScramClient scram = new("user", "password");                         // your code: MqttWire implements no mechanism
+
+await using MqttWireClient client = new(new MqttWireClientOptions
+{
+    Uri = new Uri("wss://example.com/mqtt"),
+    ClientId = "my-client",
+    AuthenticationMethod = "SCRAM-SHA-256",
+    AuthenticationData = scram.FirstMessage(),
+    OnAuthenticate = challenge => scram.Answer(challenge),           // the challenge is valid only during the call
+});
+MqttConnectAck ack = await client.ConnectAsync(cancellationToken);
+bool trusted = ack.IsConnected && scram.Verify(ack.AuthenticationData.Span);   // the server's last word
+```
+
+- `OnAuthenticate` runs on the client's read loop, once for each challenge: compute the answer
+  and return it, as in `OnMessage`. What it needs between two challenges it keeps itself.
+- The exchange is part of the connect and shares its 10 seconds. A refusal is in the result as
+  any other (`ack.Failure`, `ack.ReasonCode`), with the data the server sent with it.
+- If the callback throws, or the server sends a challenge and there is no callback,
+  `ack.Failure` is `AuthenticationFailed` and `ack.Exception` says why; `ConnectAsync` does not
+  throw for it.
+- A mechanism in which the server proves itself too puts its proof in
+  `ack.AuthenticationData`: check it, and dispose the client when it does not hold.
+- Without `AuthenticationMethod` the client connects as before.
+
 ### Reconnecting client
 
 `MqttWireReconnectingClient` is opt-in. It makes a new `MqttWireClient` for every attempt, calls
 your `ClientOptions` callback before each one (so an expired token can be replaced), backs off
 between attempts, and subscribes again to what you subscribed to through it, with the QoS and
 the Subscription Identifier you gave. It stops when
-retrying cannot help, such as a bad password.
+retrying cannot help, such as a bad password. A client that authenticates with a challenge does
+so again on every connection, with the method, the data and the `OnAuthenticate` of the options
+your callback returns for that attempt; an exchange your callback could not answer is reported
+to `OnCallbackError` and tried again.
 
 By default it does not bring back messages missed while disconnected, does not queue publishes
 while disconnected, and does not send anything a second time. `OnConnected` with `IsReconnect`

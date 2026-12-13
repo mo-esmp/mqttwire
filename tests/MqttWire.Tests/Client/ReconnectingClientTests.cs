@@ -699,7 +699,7 @@ public sealed class ReconnectingClientTests
     /// </summary>
     /// <param name="reasonCode">
     /// The refusal: unsupported protocol version, client identifier not valid, bad user name or password, not
-    /// authorized, or banned.
+    /// authorized, banned, or bad authentication method.
     /// </param>
     /// <returns>
     /// A task that completes when the test has run.
@@ -710,6 +710,7 @@ public sealed class ReconnectingClientTests
     [InlineData(0x86)]
     [InlineData(0x87)]
     [InlineData(0x8A)]
+    [InlineData(0x8C)]
     public async Task ConnAckRefusal_ThatRetryingCannotFix_Stops(byte reasonCode)
     {
         // Arrange

@@ -1,7 +1,8 @@
 // MQTT.js against MqttWire's server (design 6.13 item 7): an independent MQTT 5 client checks the
 // server at QoS 0, 1 and 2 in both directions, retained messages with the subscription options that
 // govern them, the properties of a publish and a request with its answer, No Local, a resumed
-// session, a group of shared subscribers with MQTT.js and MQTTnet members, and the ends a client
+// session, a group of shared subscribers with MQTT.js and MQTTnet members, enhanced authentication
+// with a challenge and its answer, and the ends a client
 // sees: a refusal, a takeover, a publish over the limit and the host stopping. The server is
 // tests/MqttWire.TestHost, started as a process of its own by host.mjs, which also starts the
 // MQTTnet client, tests/MqttWire.MqttNetWorker.
@@ -515,6 +516,85 @@ test("a subscription with a Subscription Identifier gets it with the retained me
   assert.equal(second.packet.properties?.subscriptionIdentifier, 268435455);
   assert.equal(third.topic, "t/js/si-3");
   assert.equal(third.packet.properties?.subscriptionIdentifier, undefined);
+});
+
+/**
+ * Opens a client that names the host's Authentication Method and answers its challenge.
+ *
+ * @param {string} url The WebSocket URL of the MQTT endpoint.
+ * @param {(challenge: Buffer) => Buffer} answer What to answer a challenge with.
+ * @param {string} [method] The Authentication Method of the CONNECT.
+ * @returns {{ client: import("mqtt").MqttClient, challenges: string[] }}
+ *   The client, connecting, and the challenges it has received so far, as text.
+ */
+function openWithAuthentication(url, answer, method = "MQTTWIRE-TEST") {
+  const client = open(url, {
+    properties: { authenticationMethod: method, authenticationData: Buffer.from("hello") },
+  });
+  const challenges = [];
+
+  // MQTT.js calls this for every AUTH packet the server sends; the packet handed back is sent.
+  client.handleAuth = (packet, callback) => {
+    const challenge = packet.properties.authenticationData;
+    challenges.push(challenge.toString());
+    callback(null, {
+      cmd: "auth",
+      reasonCode: 0x18,
+      properties: { authenticationMethod: method, authenticationData: answer(challenge) },
+    });
+  };
+
+  return { client, challenges };
+}
+
+test("enhanced authentication: a challenge answered rightly is accepted with the host's last word", { timeout }, async (t) => {
+  // Arrange: a host of its own that takes part in enhanced authentication, stopped whatever happens next.
+  const authenticationHost = await startHost(["--enhanced-authentication", "true"]);
+  t.after(() => authenticationHost.stop());
+  const { client, challenges } = openWithAuthentication(
+    authenticationHost.url,
+    (challenge) => Buffer.concat([Buffer.from("r:"), challenge]),
+  );
+  const received = messages(client, 1);
+
+  // Act
+  const [connack] = await once(client, "connect");
+  await client.subscribeAsync("t/js/auth", { qos: 1 });
+  await client.publishAsync("t/js/auth", "after the exchange", { qos: 1 });
+
+  // Assert
+  assert.equal(connack.reasonCode, 0);
+  assert.equal(connack.properties.authenticationMethod, "MQTTWIRE-TEST");
+  assert.equal(connack.properties.authenticationData.toString(), "ok");
+  assert.deepEqual(challenges, ["c:hello"]);
+  const [message] = await received;
+  assert.equal(message.payload.toString(), "after the exchange");
+});
+
+test("enhanced authentication: a wrong answer is refused with 0x87, another method with 0x8C", { timeout }, async (t) => {
+  // Arrange
+  const authenticationHost = await startHost(["--enhanced-authentication", "true"]);
+  t.after(() => authenticationHost.stop());
+
+  // Act: each refusal is awaited before the next client opens, so that neither rejects unobserved.
+  const wrong = openWithAuthentication(authenticationHost.url, () => Buffer.from("wrong"));
+  await assert.rejects(once(wrong.client, "connect"), (error) => error.code === 0x87);
+  const other = openWithAuthentication(authenticationHost.url, (challenge) => challenge, "SOMETHING-ELSE");
+  await assert.rejects(once(other.client, "connect"), (error) => error.code === 0x8c);
+
+  // Assert
+  assert.deepEqual(wrong.challenges, ["c:hello"]);
+  assert.deepEqual(other.challenges, []);
+});
+
+test("enhanced authentication: a host that takes no part refuses a method with 0x8C", { timeout }, async () => {
+  // Arrange, Act
+  const { client, challenges } = openWithAuthentication(host.url, (challenge) => challenge);
+  const refused = once(client, "connect");
+
+  // Assert
+  await assert.rejects(refused, (error) => error.code === 0x8c);
+  assert.deepEqual(challenges, []);
 });
 
 test("the client is told 0x8B when the host stops", { timeout }, async (t) => {

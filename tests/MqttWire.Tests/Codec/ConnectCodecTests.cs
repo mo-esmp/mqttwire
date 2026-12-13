@@ -398,6 +398,142 @@ public sealed class ConnectCodecTests
     }
 
     /// <summary>
+    /// Proves an Authentication Method and its data are written behind the Receive Maximum, as the known bytes, and
+    /// decode to the same values.
+    /// </summary>
+    [Fact]
+    public void Write_AuthenticationMethodAndData_WritesTheKnownConnect()
+    {
+        // Arrange
+        ConnectFields fields = new()
+        {
+            ClientId = "c1",
+            UserName = "u",
+            Password = [0x70],
+            KeepAliveSeconds = 15,
+            ReceiveMaximum = 1024,
+            AuthenticationMethod = "m"u8,
+            AuthenticationData = [1, 2],
+        };
+        byte[] destination = new byte[64];
+
+        // Act
+        int size = ConnectCodec.GetSize(fields);
+        int written = ConnectCodec.Write(destination, fields);
+        MqttReasonCode result = ConnectCodec.TryDecode(destination.AsSpan(0, written), out ConnectPacket connect);
+
+        // Assert
+        size.ShouldBe(KnownPackets.ConnectWithAuthentication.Length);
+        destination.AsSpan(0, written).ToArray().ShouldBe(KnownPackets.ConnectWithAuthentication);
+        result.ShouldBe(MqttReasonCode.Success);
+        connect.Properties.GetBytes(PropertyId.AuthenticationMethod).ToArray().ShouldBe("m"u8.ToArray());
+        connect.Properties.GetBytes(PropertyId.AuthenticationData).ToArray().ShouldBe(new byte[] { 1, 2 });
+    }
+
+    /// <summary>
+    /// Proves a method with no data writes the method alone.
+    /// </summary>
+    [Fact]
+    public void Write_AuthenticationMethodWithoutData_WritesNoDataProperty()
+    {
+        // Arrange
+        ConnectFields fields = new() { ClientId = "c", KeepAliveSeconds = 0, ReceiveMaximum = 1024, AuthenticationMethod = "m"u8 };
+        byte[] destination = new byte[ConnectCodec.GetSize(fields)];
+
+        // Act
+        ConnectCodec.Write(destination, fields);
+        MqttReasonCode result = ConnectCodec.TryDecode(destination, out ConnectPacket connect);
+
+        // Assert
+        destination.ShouldBe(Hex.Parse("10 15 00 04 4D 51 54 54 05 02 00 00 07 21 04 00 15 00 01 6D 00 01 63"));
+        result.ShouldBe(MqttReasonCode.Success);
+        connect.Properties.Contains(PropertyId.AuthenticationMethod).ShouldBeTrue();
+        connect.Properties.Contains(PropertyId.AuthenticationData).ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Proves data that makes the property length take three bytes, the largest a property carries, is sized and
+    /// written so the packet decodes again.
+    /// </summary>
+    [Fact]
+    public void Write_LargestAuthenticationData_RoundTrips()
+    {
+        // Arrange
+        byte[] data = new byte[ushort.MaxValue];
+        Random.Shared.NextBytes(data);
+        ConnectFields fields = new() { ClientId = "c1", KeepAliveSeconds = 15, ReceiveMaximum = 1024, AuthenticationMethod = "m"u8, AuthenticationData = data };
+        byte[] destination = new byte[ConnectCodec.GetSize(fields)];
+
+        // Act
+        int written = ConnectCodec.Write(destination, fields);
+        MqttReasonCode result = ConnectCodec.TryDecode(destination, out ConnectPacket connect);
+
+        // Assert
+        written.ShouldBe(destination.Length);
+        result.ShouldBe(MqttReasonCode.Success);
+        connect.Properties.GetBytes(PropertyId.AuthenticationData).ToArray().ShouldBe(data);
+        Encoding.UTF8.GetString(connect.ClientId).ShouldBe("c1");
+    }
+
+    /// <summary>
+    /// Proves data with no method, a method that is not well-formed UTF-8 and data past 65,535 bytes throw from
+    /// GetSize and from Write before anything is written.
+    /// </summary>
+    /// <param name="methodHex">
+    /// The method's bytes.
+    /// </param>
+    /// <param name="dataLength">
+    /// The number of data bytes.
+    /// </param>
+    [Theory]
+    [InlineData("", 1)]
+    [InlineData("C3", 0)]
+    [InlineData("6D 00", 0)]
+    [InlineData("6D", 65536)]
+    public void Write_AuthenticationMqttCannotCarry_ThrowsWithoutWriting(string methodHex, int dataLength)
+    {
+        // Arrange
+        byte[] method = Hex.Parse(methodHex);
+        byte[] data = new byte[dataLength];
+        byte[] destination = new byte[dataLength + 64];
+
+        // Act & Assert
+        Should.Throw<ArgumentException>(() => ConnectCodec.GetSize(
+            new ConnectFields { ClientId = "c1", ReceiveMaximum = 1024, AuthenticationMethod = method, AuthenticationData = data }));
+        Should.Throw<ArgumentException>(() => ConnectCodec.Write(
+            destination,
+            new ConnectFields { ClientId = "c1", ReceiveMaximum = 1024, AuthenticationMethod = method, AuthenticationData = data }));
+        destination.ShouldAllBe(b => b == 0);
+    }
+
+    /// <summary>
+    /// Proves a CONNECT with a method and data this codec encodes decodes in MQTTnet to the same values.
+    /// </summary>
+    [Fact]
+    public void Write_AuthenticationMethodAndData_MqttNetDecodesTheSameValues()
+    {
+        // Arrange
+        ConnectFields fields = new()
+        {
+            ClientId = "c1",
+            KeepAliveSeconds = 15,
+            ReceiveMaximum = 1024,
+            AuthenticationMethod = "SCRAM-SHA-1"u8,
+            AuthenticationData = [1, 2, 3],
+        };
+        byte[] destination = new byte[ConnectCodec.GetSize(fields)];
+        ConnectCodec.Write(destination, fields);
+
+        // Act
+        MqttConnectPacket decoded = (MqttConnectPacket)MqttNetFormatter.Decode(destination);
+
+        // Assert
+        decoded.ClientId.ShouldBe("c1");
+        decoded.AuthenticationMethod.ShouldBe("SCRAM-SHA-1");
+        decoded.AuthenticationData.ShouldBe(new byte[] { 1, 2, 3 });
+    }
+
+    /// <summary>
     /// Proves a CONNECT that MQTTnet encodes decodes here to the same values.
     /// </summary>
     [Fact]

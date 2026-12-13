@@ -9,8 +9,20 @@ namespace MqttWire.Server;
 /// It owns copies of what the CONNECT held, so it may be used across awaits inside
 /// <see cref="IMqttWireHandler.OnConnectAsync"/>; the HTTP context is the request's own.
 /// </summary>
+/// <remarks>
+/// A client that authenticates with a method (<see cref="MqttWireServerOptions.EnhancedAuthentication"/>) is one
+/// request for its whole exchange: the same object comes to every call of
+/// <see cref="IMqttWireHandler.OnConnectAsync"/>, with <see cref="AuthenticationData"/> and
+/// <see cref="AuthenticationState"/> replaced before each call after the first, once the call before it has
+/// returned.
+/// </remarks>
 public sealed class MqttConnectRequest
 {
+    /// <summary>
+    /// The Authentication Data of the current step, an array of the request's own; empty for none.
+    /// </summary>
+    private byte[] _authenticationData = [];
+
     /// <summary>
     /// Creates a request.
     /// </summary>
@@ -96,6 +108,48 @@ public sealed class MqttConnectRequest
     /// none, and 4,294,967,295 seconds for a session that never expires.
     /// </summary>
     public TimeSpan SessionExpiryInterval { get; internal init; }
+
+    /// <summary>
+    /// Gets the Authentication Method the CONNECT named, from 1 to 256 bytes of UTF-8, or <see langword="null"/>
+    /// when it named none: the client then authenticates with its user name and password, or with what the HTTP
+    /// request carries. It is never set unless <see cref="MqttWireServerOptions.EnhancedAuthentication"/> is on. A
+    /// host that does not know the method refuses it with
+    /// <see cref="MqttReasonCode.BadAuthenticationMethod"/>.
+    /// </summary>
+    public string? AuthenticationMethod { get; internal init; }
+
+    /// <summary>
+    /// Gets the Authentication Data of the step the host is asked about: the CONNECT's in the first call of
+    /// <see cref="IMqttWireHandler.OnConnectAsync"/>, then that of the client's answer to the last challenge
+    /// (<see cref="MqttConnectResult.Continue"/>). It is empty when that packet carried none. The request owns the
+    /// bytes, so they stay valid across awaits; the next step has an array of its own, so a host that needs one
+    /// step's data in a later one keeps it, in <see cref="AuthenticationState"/> for example.
+    /// </summary>
+    public ReadOnlyMemory<byte> AuthenticationData => _authenticationData;
+
+    /// <summary>
+    /// Gets what the host handed to <see cref="MqttConnectResult.Continue"/> in its answer to the step before this
+    /// one: <see langword="null"/> in the first call of <see cref="IMqttWireHandler.OnConnectAsync"/>, and when the
+    /// host handed nothing. The server never looks at it.
+    /// </summary>
+    public object? AuthenticationState { get; private set; }
+
+    /// <summary>
+    /// Sets the Authentication Data of the step the host is asked about next, and the state the host handed over in
+    /// its answer to the step before. Called by the connection between two calls of
+    /// <see cref="IMqttWireHandler.OnConnectAsync"/>, never during one.
+    /// </summary>
+    /// <param name="authenticationData">
+    /// The data of the CONNECT or of the client's AUTH, a copy the request keeps; empty for none.
+    /// </param>
+    /// <param name="state">
+    /// What the host gave <see cref="MqttConnectResult.Continue"/>, or <see langword="null"/>.
+    /// </param>
+    internal void SetAuthenticationStep(ReadOnlySpan<byte> authenticationData, object? state)
+    {
+        _authenticationData = authenticationData.IsEmpty ? [] : authenticationData.ToArray();
+        AuthenticationState = state;
+    }
 
     /// <summary>
     /// Gets a value indicating whether the WebSocket request came over HTTPS, as the request itself says
