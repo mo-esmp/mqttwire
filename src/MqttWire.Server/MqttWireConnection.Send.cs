@@ -160,36 +160,110 @@ public sealed partial class MqttWireConnection
         MqttSendResult result;
         bool write;
         ushort packetIdentifier;
-        while (true)
+        bool full;
+        try
         {
-            bool full;
-            try
-            {
-                result = DecideDelivery(delivery, tooLarge, now, out write, out packetIdentifier, out full);
-            }
-            catch (Exception exception)
-            {
-                // An object pool threw in the hold (the queue's or the records'). What the hold had counted is taken
-                // back before it throws, so the send path was not taken and nothing changed: the fault ends the
-                // connection without touching it.
-                EndFaulted(exception);
-                return MqttSendResult.NotOpen;
-            }
+            result = DecideDelivery(delivery, tooLarge, now, out write, out packetIdentifier, out full);
+        }
+        catch (Exception exception)
+        {
+            // An object pool threw in the hold (the queue's or the records'). What the hold had counted is taken
+            // back before it throws, so the send path was not taken and nothing changed: the fault ends the
+            // connection without touching it.
+            EndFaulted(exception);
+            return MqttSendResult.NotOpen;
+        }
 
-            if (!full)
-            {
-                break;
-            }
-
-            // Outside the lock: the relief takes the lock of the connection it evicts, which may be this one. When it
-            // evicted this one, the message was not taken and the close has begun, as for this connection's own limits.
-            if (!_server.TryMakeRoom(this, GetCharge(delivery), delivery.QoS))
-            {
-                return MqttSendResult.Evicted;
-            }
+        // Only past the server's total, and out of line, so that the path of every other message is the one it was.
+        if (full && !TryDecideWithRoomMade(delivery, tooLarge, now, out result, out write, out packetIdentifier))
+        {
+            return result;
         }
 
         return ActOnDecision(result, write, delivery, packetIdentifier);
+    }
+
+    /// <summary>
+    /// Decides on a message the server's total had no room for (<see cref="DecideDelivery"/> said so), outside the
+    /// lock: asks the server to make room (<see cref="MqttWireServer.TryMakeRoom"/>), decides again in a new hold, as
+    /// if the message had just come, and only then finishes the evictions that made the room
+    /// (<see cref="PendingEvictions.Finish"/>): their log lines, their buffers, and the aborts of their links or their
+    /// DISCONNECTs. In that order the room is taken by the message it was made for, or found unneeded, before this
+    /// thread spends time on other connections' links, during which the senders that waited for the relief would
+    /// take it. Should the total be short again by the time of the decision, it asks again. The evictions are
+    /// finished whatever is thrown in between: each evicted connection waits for it to end.
+    /// </summary>
+    /// <param name="delivery">
+    /// The message.
+    /// </param>
+    /// <param name="tooLarge">
+    /// Whether the message is too large to send, as the caller found.
+    /// </param>
+    /// <param name="now">
+    /// The caller's timestamp of the server's clock; 0 at QoS 0.
+    /// </param>
+    /// <param name="result">
+    /// The decision, when the result is <see langword="true"/>. Otherwise what <c>TrySend</c> answers:
+    /// <see cref="MqttSendResult.Evicted"/> when the relief evicted this connection, whose close has begun, as for
+    /// this connection's own limits, or <see cref="MqttSendResult.NotOpen"/> when an object pool threw in the hold of
+    /// the decision, which ended the connection as a fault.
+    /// </param>
+    /// <param name="write">
+    /// Whether the caller holds the send path for the message.
+    /// </param>
+    /// <param name="packetIdentifier">
+    /// The packet identifier the message's record took, at QoS 1 and 2; otherwise 0.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the message was decided on and the caller is to act on the decision;
+    /// <see langword="false"/> when it was not taken and nothing is left to do.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The relief threw (the clock, as a connection was moved to Closing, or the shared pool): the message was not
+    /// taken, and the evictions begun before that are finished.
+    /// </exception>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryDecideWithRoomMade(in PendingDelivery delivery, bool tooLarge, long now,
+        out MqttSendResult result, out bool write, out ushort packetIdentifier)
+    {
+        PendingEvictions evictions = default;
+        bool full;
+        do
+        {
+            bool deciding = false;
+            try
+            {
+                // Outside the lock: the relief takes the lock of the connection it evicts, which may be this one.
+                if (!_server.TryMakeRoom(this, GetCharge(delivery), delivery.QoS, ref evictions))
+                {
+                    result = MqttSendResult.Evicted;
+                    write = false;
+                    packetIdentifier = 0;
+                    return false;
+                }
+
+                deciding = true;
+                result = DecideDelivery(delivery, tooLarge, now, out write, out packetIdentifier, out full);
+            }
+            catch (Exception exception) when (deciding)
+            {
+                // An object pool threw in the hold, as in the first decision: nothing changed, and the fault ends
+                // the connection. What the relief threw is not caught here: it is the caller's, as it was.
+                EndFaulted(exception);
+                result = MqttSendResult.NotOpen;
+                write = false;
+                packetIdentifier = 0;
+                return false;
+            }
+            finally
+            {
+                // Outside every lock, the message decided on, and whatever was thrown.
+                evictions.Finish();
+            }
+        }
+        while (full);
+
+        return true;
     }
 
     /// <summary>
@@ -220,8 +294,7 @@ public sealed partial class MqttWireConnection
             // Outside the lock: a close writes or aborts, and a write may take as long as the link does.
             case MqttSendResult.TooLarge:
                 _ = BeginCloseWithStatus(CloseCause.MessageTooLargeToSend, MqttReasonCode.PacketTooLarge,
-                    reasonString: null, WebSocketCloseStatus.NormalClosure, delivery.Payload.Length,
-                    onlyWithQueuedBytes: false);
+                    reasonString: null, WebSocketCloseStatus.NormalClosure, delivery.Payload.Length);
                 return result;
             case MqttSendResult.Evicted:
                 BeginClose(CloseCause.OutgoingLimitPassed, MqttReasonCode.QuotaExceeded, reasonString: null);
@@ -714,13 +787,12 @@ public sealed partial class MqttWireConnection
         {
             buffer = pool.Rent(size);
             answer.Write(buffer.AsSpan(start: 0, size));
-            // The relief runs outside the lock, and when it evicted this connection the answer goes with it.
-            bool full;
-            do
+            write = TryTakeOrAddAnswer(buffer, size, isPingResp, answer.EndsIncomingPublish, out evict,
+                out bool full);
+            if (full)
             {
-                write = TryTakeOrAddAnswer(buffer, size, isPingResp, answer.EndsIncomingPublish, out evict, out full);
+                write = TakeOrAddAnswerWithRoomMade(buffer, size, isPingResp, answer.EndsIncomingPublish, out evict);
             }
-            while (full && _server.TryMakeRoom(this, size, deliveryQoS: null));
         }
         catch (Exception exception)
         {
@@ -752,6 +824,69 @@ public sealed partial class MqttWireConnection
         {
             BeginClose(CloseCause.OutgoingLimitPassed, MqttReasonCode.QuotaExceeded, reasonString: null);
         }
+    }
+
+    /// <summary>
+    /// Takes the send path for an answer the server's total had no room for (<see cref="TryTakeOrAddAnswer"/> said
+    /// so), or adds it behind the control packets that wait, outside the lock: asks the server to make room
+    /// (<see cref="MqttWireServer.TryMakeRoom"/>), decides again in a new hold, and only then finishes the evictions
+    /// that made the room (<see cref="PendingEvictions.Finish"/>), as <see cref="TryDecideWithRoomMade"/> does for a
+    /// message and for the same reason; it asks again for as long as the total is short at the decision. When the
+    /// relief evicted this connection the answer goes with it.
+    /// </summary>
+    /// <param name="buffer">
+    /// The rented buffer that holds the encoded answer.
+    /// </param>
+    /// <param name="size">
+    /// The answer's size in bytes.
+    /// </param>
+    /// <param name="isPingResp">
+    /// Whether the answer is a PINGRESP.
+    /// </param>
+    /// <param name="endsIncomingPublish">
+    /// Whether the answer is the last one to a QoS 1 or 2 publish of the client.
+    /// </param>
+    /// <param name="evict">
+    /// Whether the answer would pass a limit of the connection's own, and the caller is to evict the connection.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the caller holds the send path and is to write the buffer;
+    /// <see langword="false"/> when the answer was copied behind those that wait or dropped, this connection's
+    /// eviction by the relief included, and the caller returns the buffer.
+    /// </returns>
+    /// <exception cref="Exception">
+    /// The relief threw, or the pool when the control buffer rents; nothing of the send path changed, and the
+    /// evictions begun before that are finished.
+    /// </exception>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TakeOrAddAnswerWithRoomMade(byte[] buffer, int size, bool isPingResp, bool endsIncomingPublish,
+        out bool evict)
+    {
+        PendingEvictions evictions = default;
+        bool write;
+        bool full;
+        do
+        {
+            try
+            {
+                // Outside the lock: the relief takes the lock of the connection it evicts, which may be this one.
+                if (!_server.TryMakeRoom(this, size, deliveryQoS: null, ref evictions))
+                {
+                    evict = false;
+                    return false;
+                }
+
+                write = TryTakeOrAddAnswer(buffer, size, isPingResp, endsIncomingPublish, out evict, out full);
+            }
+            finally
+            {
+                // Outside every lock, the answer decided on, and whatever was thrown.
+                evictions.Finish();
+            }
+        }
+        while (full);
+
+        return write;
     }
 
     /// <summary>

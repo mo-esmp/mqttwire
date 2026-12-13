@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Threading.Tasks.Sources;
 using Microsoft.AspNetCore.Http;
@@ -253,6 +254,12 @@ internal sealed class ServerConnections
         private bool _holdsNext;
 
         /// <summary>
+        /// 1 once an abort has spent <see cref="AbortTicks"/>: a socket is aborted once, and the calls that follow
+        /// find it so.
+        /// </summary>
+        private int _abortSpent;
+
+        /// <summary>
         /// The CONNECT, until the server has read it.
         /// </summary>
         private byte[]? _connect = connect;
@@ -261,6 +268,13 @@ internal sealed class ServerConnections
         /// Gets the number of bytes the server has written, the CONNACK included.
         /// </summary>
         public long BytesWritten { get; private set; }
+
+        /// <summary>
+        /// Gets or sets how long the first <see cref="Abort"/> keeps its caller, spinning, in ticks of
+        /// <see cref="Stopwatch"/>, as the system call that aborts a socket would; 0, the default, for an abort
+        /// that costs nothing.
+        /// </summary>
+        public long AbortTicks { get; set; }
 
         /// <summary>
         /// Holds the next write until <see cref="Release"/>, as a network that is slow to take it would: what the
@@ -388,9 +402,23 @@ internal sealed class ServerConnections
         public ValueTask CloseAsync(WebSocketCloseStatus status, CancellationToken cancellationToken) => default;
 
         /// <summary>
-        /// Ends the read that waits, so the server's run of the connection ends.
+        /// Ends the read that waits, so the server's run of the connection ends; the first call spends
+        /// <see cref="AbortTicks"/> on the caller's thread before it does.
         /// </summary>
-        public void Abort() => _aborted.TrySetCanceled();
+        public void Abort()
+        {
+            long ticks = AbortTicks;
+            if (ticks != 0 && Interlocked.Exchange(ref _abortSpent, 1) == 0)
+            {
+                long until = Stopwatch.GetTimestamp() + ticks;
+                while (Stopwatch.GetTimestamp() < until)
+                {
+                    Thread.SpinWait(1);
+                }
+            }
+
+            _aborted.TrySetCanceled();
+        }
     }
 
     /// <summary>
