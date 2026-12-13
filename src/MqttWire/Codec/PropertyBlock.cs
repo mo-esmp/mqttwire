@@ -1,4 +1,5 @@
-﻿using System.Runtime.InteropServices;
+﻿using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace MqttWire.Codec;
 
@@ -318,11 +319,7 @@ internal readonly ref struct PropertyBlock
             ulong bit = 1UL << id;
             if ((entry.Repeatable & context) == PropertyContext.None && (present & bit) != 0)
             {
-                // The one repeat the standard's own section names a protocol error and a host can tell apart: a
-                // second Subscription Identifier, which only a SUBSCRIBE takes once (MQTT 5, 3.8.2.1.2).
-                return id == (byte)PropertyId.SubscriptionIdentifier
-                    ? MqttReasonCode.ProtocolError
-                    : MqttReasonCode.MalformedPacket;
+                return GetRepeatFault(id);
             }
 
             present |= bit;
@@ -338,6 +335,24 @@ internal readonly ref struct PropertyBlock
         block = new PropertyBlock(span, present);
         return MqttReasonCode.Success;
     }
+
+    /// <summary>
+    /// The fault of a property that came a second time where it may come once. One repeat is a protocol error, as
+    /// the standard's own section names it and so that a host can tell it apart: a second Subscription Identifier,
+    /// which only a SUBSCRIBE takes once (MQTT 5, 3.8.2.1.2). It is a method of its own and never compiled into
+    /// <see cref="TryRead"/>: with the choice inside the loop, a PUBLISH with properties took about 5 ns more to
+    /// decode on .NET 10 (<c>docs/bench/2026-12-subscription-identifiers.md</c>, section 7).
+    /// </summary>
+    /// <param name="id">
+    /// The property that came twice.
+    /// </param>
+    /// <returns>
+    /// <see cref="MqttReasonCode.ProtocolError"/> for a Subscription Identifier, and
+    /// <see cref="MqttReasonCode.MalformedPacket"/> for any other property.
+    /// </returns>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static MqttReasonCode GetRepeatFault(byte id) =>
+        id == (byte)PropertyId.SubscriptionIdentifier ? MqttReasonCode.ProtocolError : MqttReasonCode.MalformedPacket;
 
     /// <summary>
     /// Tells whether the block holds the property, repeatable ones included. It is a bit test on the mask built
