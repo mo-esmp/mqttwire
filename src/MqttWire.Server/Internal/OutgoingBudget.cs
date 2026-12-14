@@ -45,9 +45,9 @@ internal sealed class OutgoingBudget
     private readonly long _reserve;
 
     /// <summary>
-    /// Whether the last change of the total left less room than <see cref="_reserve"/>. Written only when it
-    /// changes, by the thread that changed the total; two threads that change the total at one moment may leave it
-    /// a change behind, which the next change puts right.
+    /// Whether the total leaves less room than <see cref="_reserve"/>. Written only when it changes, by a thread
+    /// that changed the total, which then reads the total again (<see cref="NoteRoom"/>): while changes are being
+    /// made on other threads it may be a change behind, and once they have ended it is right.
     /// </summary>
     [FieldOffset(16)]
     private volatile bool _scarce;
@@ -82,8 +82,9 @@ internal sealed class OutgoingBudget
     public long Limit => _limit;
 
     /// <summary>
-    /// Gets a value indicating whether the total is within an eighth of the limit, as its last change left it: no
-    /// chunk is counted then, and a connection keeps no credit for what has left its queue
+    /// Gets a value indicating whether the total is within an eighth of the limit; a change behind at most while
+    /// the total is being changed on other threads, and right once those changes have ended. No chunk is counted
+    /// then, and a connection keeps no credit for what has left its queue
     /// (<see cref="GetCreditToReturn"/>), so that the total is what waits and no more, as it has to be where the
     /// limit decides. Read by every connection that takes a message off its queue, from a line that is written only
     /// when the value changes.
@@ -153,9 +154,11 @@ internal sealed class OutgoingBudget
     /// Takes counted bytes away; 0 costs nothing.
     /// </summary>
     /// <param name="bytes">
-    /// The bytes, at least 0, which an earlier <see cref="TryCharge"/> or <see cref="ChargeOver"/> counted.
+    /// The bytes, at least 0, which earlier calls of <see cref="TryCharge"/> or <see cref="ChargeOver"/> counted:
+    /// a 64-bit figure, since what waits for a connection and the credit it holds can together be more than an
+    /// <see cref="int"/> holds when <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> is near its most.
     /// </param>
-    public void Release(int bytes)
+    public void Release(long bytes)
     {
         if (bytes != 0)
         {
@@ -170,15 +173,17 @@ internal sealed class OutgoingBudget
     /// chunk and not once for each message.
     /// </summary>
     /// <param name="credit">
-    /// The connection's unused credit, with the bytes that just left its queue.
+    /// The connection's unused credit, with the bytes that just left its queue: a 64-bit figure, since the two can
+    /// together be more than an <see cref="int"/> holds.
     /// </param>
     /// <param name="nothingWaits">
     /// Whether nothing waits for the connection any more.
     /// </param>
     /// <returns>
-    /// The bytes to give back (<see cref="Release"/>), at most <paramref name="credit"/>.
+    /// The bytes to give back (<see cref="Release"/>), at most <paramref name="credit"/>; what the connection keeps
+    /// is then less than two chunks.
     /// </returns>
-    public int GetCreditToReturn(int credit, bool nothingWaits)
+    public long GetCreditToReturn(long credit, bool nothingWaits)
     {
         if (nothingWaits || _scarce)
         {
@@ -215,7 +220,12 @@ internal sealed class OutgoingBudget
 
     /// <summary>
     /// Records whether a change of the total left it scarce, writing only when that differs from what is recorded,
-    /// so that the line every connection reads stays unwritten while the total keeps away from the limit.
+    /// so that the line every connection reads stays unwritten while the total keeps away from the limit. A thread
+    /// that writes reads the total again afterwards, behind a full barrier, and writes again should the total have
+    /// crossed back meanwhile: another thread that changed the total in between either saw this write, and records
+    /// its own change, or made its change before the second read here, which then records it. So a write that comes
+    /// late never stays: once the changes have ended, what is recorded is what the total is. The usual call, which
+    /// finds nothing to write, costs the one comparison.
     /// </summary>
     /// <param name="room">
     /// The room the change left: the limit less the total it made.
@@ -223,11 +233,11 @@ internal sealed class OutgoingBudget
     private void NoteRoom(long room)
     {
         bool scarce = room < _reserve;
-#pragma warning disable S3440 // The check is the point: an unconditional write would take the line from its readers.
-        if (_scarce != scarce)
+        while (_scarce != scarce)
         {
             _scarce = scarce;
+            Interlocked.MemoryBarrier();
+            scarce = _limit - Volatile.Read(ref _total) < _reserve;
         }
-#pragma warning restore S3440
     }
 }

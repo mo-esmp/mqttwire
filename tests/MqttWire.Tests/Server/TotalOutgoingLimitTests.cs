@@ -1315,6 +1315,54 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
+    /// Proves that a connection that begins to close takes what waits for it and the credit it holds unused out of
+    /// the server's total as one 64-bit figure: with <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> at its most
+    /// the two can together be more than an <see cref="int"/> holds, and a sum that wrapped round to a negative
+    /// number would add to the total what it should take out. The bytes are put into the connection's count and
+    /// into the total by hand, since no test queues two gibibytes, and taken out of the count again before the
+    /// write ends.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Close_WaitingBytesAndCreditAreTogetherMoreThanAnInt_LeavesTheTotalEmpty()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options =>
+        {
+            options.MaxOutgoingBytes = int.MaxValue;
+            options.MaxTotalOutgoingBytes = long.MaxValue;
+        });
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect("c1");
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        Plug(connection);
+        Send(connection, 10_000).ShouldBe(MqttSendResult.Taken);
+        FieldInfo outgoing = PrivateField("_outgoingBytes");
+        int added = int.MaxValue - (int)server.GetCounts().OutgoingBytes;
+        outgoing.SetValue(server, int.MaxValue);
+        budget.ChargeOver(added);
+        int credit = server.CreditBytesNow;
+        long before = budget.Total;
+
+        // Act
+        server.Close(MqttReasonCode.AdministrativeAction);
+        long closing = budget.Total;
+        outgoing.SetValue(server, (int)server.GetCounts().OutgoingBytes - added);
+        connection.CompleteHeldWrites(new IOException("The socket was aborted."));
+        await connection.RunEnded();
+
+        // Assert
+        credit.ShouldBe(OutgoingBudget.ChunkBytes - 10_000 - TopicBytes);
+        before.ShouldBeGreaterThan(int.MaxValue);
+        closing.ShouldBe(0);
+        budget.Total.ShouldBe(0);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that many small messages behind one held write change the server's total once: the first takes a chunk
     /// of credit, the rest are counted out of it under the connection's own lock, and the credit goes back with the
     /// queue when the writes have ended.

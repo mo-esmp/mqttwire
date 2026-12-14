@@ -444,7 +444,9 @@ public sealed partial class MqttWireConnection
     /// no longer needs goes back to the server's total (<see cref="OutgoingBudget.GetCreditToReturn"/>): all of it
     /// when nothing waits any more or the total is near its limit, otherwise only what is beyond two chunks. Called
     /// in the hold of the send path's lock of a connection that is not Closing, on a server that has the total, once
-    /// the connection's own counts have changed.
+    /// the connection's own counts have changed. The credit leaves the total before the field is lowered, so the
+    /// server's relief, which reads the field without this lock, never reads as none credit that the total still
+    /// counts: it reads the higher figure, takes this lock, and finds what is left.
     /// </summary>
     /// <param name="budget">
     /// The server's total.
@@ -455,10 +457,12 @@ public sealed partial class MqttWireConnection
     private void ReturnCredit(OutgoingBudget budget, int bytes)
     {
         Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
-        int credit = _creditBytes + bytes;
-        int returned = budget.GetCreditToReturn(credit, nothingWaits: _outgoingBytes == _writingBytes);
-        _creditBytes = credit - returned;
+        long credit = (long)_creditBytes + bytes;
+        long returned = budget.GetCreditToReturn(credit, nothingWaits: _outgoingBytes == _writingBytes);
         budget.Release(returned);
+
+        // What is kept is less than two chunks, whatever the two were together.
+        _creditBytes = (int)(credit - returned);
     }
 
     /// <summary>

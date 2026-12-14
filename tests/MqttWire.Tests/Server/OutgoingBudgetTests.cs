@@ -118,7 +118,8 @@ public sealed class OutgoingBudgetTests
     /// <summary>
     /// Proves what a connection gives back of its unused credit when bytes have left its queue: everything when
     /// nothing waits for it any more or the total is scarce; otherwise nothing below two chunks, and from two chunks
-    /// on all but one.
+    /// on all but one, also when the credit and the bytes that left the queue are together more than an
+    /// <see cref="int"/> holds.
     /// </summary>
     [Fact]
     public void GetCreditToReturn_BytesLeftTheQueue_KeepsACreditOnlyWhileSomethingWaitsFarFromTheLimit()
@@ -130,18 +131,143 @@ public sealed class OutgoingBudgetTests
         scarce.TryCharge(701).ShouldBe(701);
 
         // Act
-        int nothingWaits = plenty.GetCreditToReturn(500, nothingWaits: true);
-        int belowTwoChunks = plenty.GetCreditToReturn((2 * Chunk) - 1, nothingWaits: false);
-        int twoChunks = plenty.GetCreditToReturn(2 * Chunk, nothingWaits: false);
-        int more = plenty.GetCreditToReturn((3 * Chunk) + 7, nothingWaits: false);
-        int nearTheLimit = scarce.GetCreditToReturn(500, nothingWaits: false);
+        long nothingWaits = plenty.GetCreditToReturn(500, nothingWaits: true);
+        long belowTwoChunks = plenty.GetCreditToReturn((2 * Chunk) - 1, nothingWaits: false);
+        long twoChunks = plenty.GetCreditToReturn(2 * Chunk, nothingWaits: false);
+        long more = plenty.GetCreditToReturn((3 * Chunk) + 7, nothingWaits: false);
+        long moreThanAnInt = plenty.GetCreditToReturn(int.MaxValue + 100L, nothingWaits: false);
+        long nearTheLimit = scarce.GetCreditToReturn(500, nothingWaits: false);
 
         // Assert
         nothingWaits.ShouldBe(500);
         belowTwoChunks.ShouldBe(0);
         twoChunks.ShouldBe(Chunk);
         more.ShouldBe((2 * Chunk) + 7);
+        moreThanAnInt.ShouldBe(int.MaxValue + 100L - Chunk);
         nearTheLimit.ShouldBe(500);
+    }
+
+    /// <summary>
+    /// Proves that a release of more bytes than an <see cref="int"/> holds takes them away: what waits for a
+    /// connection and the credit it holds can together be that much, and a figure that wrapped round to a negative
+    /// number would add to the total what it should take out.
+    /// </summary>
+    [Fact]
+    public void Release_MoreBytesThanAnIntHolds_TakesThemAway()
+    {
+        // Arrange
+        const long Counted = int.MaxValue + 20_000L;
+        OutgoingBudget budget = new(limit: long.MaxValue);
+        budget.ChargeOver(int.MaxValue);
+        budget.ChargeOver(20_000);
+
+        // Act
+        long before = budget.Total;
+        budget.Release(Counted);
+
+        // Assert
+        before.ShouldBe(Counted);
+        budget.Total.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the scarce flag says what the total is once two changes that met at its boundary have ended,
+    /// whichever thread came to record its change last: round after round one thread takes the total across the
+    /// boundary while another brings it back. A flag that each thread set from its own change alone is left wrong
+    /// by the thread that changed the total first and recorded that last, and stays wrong until the total changes
+    /// again, which near the limit can be a long time for connections that queue out of the credit they kept.
+    /// </summary>
+    /// <param name="endsScarce">
+    /// Whether the total is scarce between the rounds: <see langword="true"/> for a release that leaves the last
+    /// eighth of the limit while a charge enters it again, <see langword="false"/> for a charge that enters it
+    /// while a release leaves it again.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IsScarce_TwoChangesMeetAtTheBoundary_IsRightOnceBothHaveEnded(bool endsScarce)
+    {
+        // Arrange
+        const int Rounds = 200_000;
+        const int Bytes = OutgoingBudget.ChunkBytes;
+        const long Limit = 1L << 20;
+        const int NotScarce = (int)(Limit - (Limit >> 3));
+        OutgoingBudget budget = new(Limit);
+        budget.ChargeOver(endsScarce ? NotScarce + Bytes : NotScarce);
+        bool startsRight = budget.IsScarce == endsScarce;
+        int go = 0;
+        int done = 0;
+        int wrong = 0;
+        using CancellationTokenSource stop = new();
+        Task other = Task.Run(() =>
+        {
+            for (int round = 1; round <= Rounds; round++)
+            {
+                SpinWait wait = default;
+                while (Volatile.Read(ref go) != round)
+                {
+                    if (stop.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    wait.SpinOnce(sleep1Threshold: -1);
+                }
+
+                if (endsScarce)
+                {
+                    budget.TryCharge(Bytes).ShouldBe(Bytes);
+                }
+                else
+                {
+                    budget.Release(Bytes);
+                }
+
+                Volatile.Write(ref done, round);
+            }
+        });
+
+        // Act
+        try
+        {
+            for (int round = 1; round <= Rounds && !other.IsCompleted; round++)
+            {
+                Volatile.Write(ref go, round);
+
+                // A few spins, different from round to round, so that the two changes meet in every order.
+                Thread.SpinWait(round & 15);
+                if (endsScarce)
+                {
+                    budget.Release(Bytes);
+                }
+                else
+                {
+                    budget.TryCharge(Bytes).ShouldBe(Bytes);
+                }
+
+                SpinWait wait = default;
+                while (Volatile.Read(ref done) != round && !other.IsCompleted)
+                {
+                    wait.SpinOnce(sleep1Threshold: -1);
+                }
+
+                wrong += budget.IsScarce == endsScarce ? 0 : 1;
+            }
+        }
+        finally
+        {
+            await stop.CancelAsync();
+        }
+
+        await other.Within("The other thread");
+
+        // Assert
+        startsRight.ShouldBeTrue();
+        wrong.ShouldBe(0);
+        budget.Total.ShouldBe(endsScarce ? NotScarce + Bytes : NotScarce);
     }
 
     /// <summary>

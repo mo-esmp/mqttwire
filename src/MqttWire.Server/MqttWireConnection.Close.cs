@@ -1030,10 +1030,11 @@ public sealed partial class MqttWireConnection
 
         // A closing connection counts no more across connections: nothing is added to its count from here and nothing
         // taken away until its send path drops what it holds, so what waits leaves the server's total whole, now, and
-        // the credit the connection held unused with it. The delivery being written was never in it.
+        // the credit the connection held unused with it. The delivery being written was never in it. The two are
+        // added as 64-bit figures: with MaxOutgoingBytes near its most they can together pass what an int holds.
         if (_server.OutgoingBudget is { } budget)
         {
-            budget.Release(_outgoingBytes - _writingBytes + _creditBytes);
+            budget.Release((long)(_outgoingBytes - _writingBytes) + _creditBytes);
             _creditBytes = 0;
         }
 
