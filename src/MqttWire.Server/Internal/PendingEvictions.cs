@@ -15,8 +15,8 @@ namespace MqttWire.Server.Internal;
 /// <remarks>
 /// A mutable struct on the stack of the thread that asks for room, handed on by reference and never copied: the
 /// usual relief, which evicts one connection, keeps that one in the struct itself and rents nothing; only when more
-/// are evicted is an array rented from the shared pool for the others (<see cref="Reserve"/>), which
-/// <see cref="Finish"/> returns. Not thread-safe, and it needs no lock: one thread fills and finishes it. Whoever
+/// are evicted is an array rented from the shared pool for the others, as long as the relief expects to need
+/// (<see cref="Reserve"/>) and longer if it turns out to need more, which <see cref="Finish"/> returns. Not thread-safe, and it needs no lock: one thread fills and finishes it. Whoever
 /// holds one that is not empty owes its connections <see cref="Finish"/>, whatever is thrown in between.
 /// </remarks>
 [StructLayout(LayoutKind.Auto)]
@@ -39,11 +39,12 @@ internal struct PendingEvictions
     private int _moreCount;
 
     /// <summary>
-    /// Makes room for the evictions a relief may begin behind those kept, in one rent, before it evicts more than
-    /// one connection.
+    /// Makes room for the evictions a relief expects to begin behind those kept, in one rent, before it evicts more
+    /// than one connection. A relief that then begins more does not fail: <see cref="TryBegin"/> rents a longer
+    /// array.
     /// </summary>
     /// <param name="count">
-    /// The most evictions that may follow, at least 1.
+    /// How many evictions the relief expects to follow, at least 1.
     /// </param>
     /// <exception cref="Exception">
     /// The shared pool had no array; nothing changed.
@@ -77,8 +78,9 @@ internal struct PendingEvictions
             return connection.TryBeginEvictionForServerTotal(onlyWithQueuedBytes, out _first);
         }
 
-        // A relief that evicts many has reserved for them all; this rents only for the one connection a relief
-        // begins with when the relief before it, for the same message, left its own here.
+        // A relief that evicts many has reserved for those it expected. This rents for the one connection a relief
+        // begins with when the relief before it, for the same message, left its own here, and for a relief that
+        // has to evict more than it expected, because a queue was written out or emptied since its walk.
         PendingClose[] more = EnsureRoom(1);
         if (!connection.TryBeginEvictionForServerTotal(onlyWithQueuedBytes, out more[_moreCount]))
         {
@@ -90,39 +92,49 @@ internal struct PendingEvictions
     }
 
     /// <summary>
-    /// Finishes every eviction kept, in the order they were begun
-    /// (<see cref="MqttWireConnection.FinishEvictionForServerTotal"/>), returns the array to the shared pool with
-    /// only the entries written cleared, and leaves this empty. Called outside every lock. With nothing kept it does
-    /// nothing. It never throws, since no eviction's second half does.
+    /// Finishes every eviction kept, in two passes, returns the array to the shared pool and leaves this empty.
+    /// The first pass gives back what every evicted connection had detached, its queue and its control packets
+    /// (<see cref="MqttWireConnection.ReleaseDetachedForServerTotal"/>): none of it is needed any more, its bytes
+    /// are out of the server's total, and it is not to stay alive for as long as the links take. The second pass
+    /// logs each end and aborts each link or writes its DISCONNECT, in the order the connections were evicted
+    /// (<see cref="MqttWireConnection.FinishEvictionForServerTotal"/>), and clears each entry as it is done. Called
+    /// outside every lock. With nothing kept it does nothing. It never throws, since no eviction's second half does.
     /// </summary>
     public void Finish()
     {
-        if (_first.Connection is { } first)
+        MqttWireConnection? first = _first.Connection;
+        PendingClose[]? more = _more;
+        Span<PendingClose> rest = more.AsSpan(start: 0, _moreCount);
+        _more = null;
+        _moreCount = 0;
+        if (first is not null)
+        {
+            _first = first.ReleaseDetachedForServerTotal(in _first);
+        }
+
+        foreach (ref PendingClose eviction in rest)
+        {
+            // Not null: an entry is written only for a connection that moved to Closing.
+            eviction = eviction.Connection!.ReleaseDetachedForServerTotal(in eviction);
+        }
+
+        if (first is not null)
         {
             first.FinishEvictionForServerTotal(in _first);
             _first = default;
         }
 
-        PendingClose[]? more = _more;
-        if (more is null)
+        foreach (ref PendingClose eviction in rest)
         {
-            return;
-        }
-
-        int count = _moreCount;
-        _more = null;
-        _moreCount = 0;
-        for (int i = 0; i < count; i++)
-        {
-            ref readonly PendingClose eviction = ref more[i];
-
-            // Not null: an entry is written only for a connection that moved to Closing.
+            // Not null, as above. Cleared at once: the array holds no connection or link through the links after it.
             eviction.Connection!.FinishEvictionForServerTotal(in eviction);
+            eviction = default;
         }
 
-        // Only what was written: the pool may have handed out an array far longer than was asked for.
-        Array.Clear(more, index: 0, count);
-        ArrayPool<PendingClose>.Shared.Return(more);
+        if (more is not null)
+        {
+            ArrayPool<PendingClose>.Shared.Return(more);
+        }
     }
 
     /// <summary>

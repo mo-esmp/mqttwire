@@ -66,13 +66,39 @@ public sealed partial class MqttWireConnection
             out eviction);
 
     /// <summary>
-    /// The second half of an eviction for the server's total: logs the end (event 24), gives back what the first
-    /// half detached, and aborts the link or hands it DISCONNECT 0x97 and the WebSocket close
-    /// (<see cref="FinishClose"/>). Called outside the server's relief lock and outside every connection's lock, on
-    /// the thread that asked for room, through <see cref="PendingEvictions.Finish"/>. It never throws.
+    /// Gives back what the first half of an eviction for the server's total detached from this connection, the
+    /// queue of waiting deliveries to the server's pool and the control packets' array to the buffer pool
+    /// (<see cref="ReleaseDetached"/>), ahead of the rest of the second half. Called outside every lock, through
+    /// <see cref="PendingEvictions.Finish"/>, for every connection of a relief before the link of any of them is
+    /// touched: the bytes are out of the server's total already, and other senders may count as many again, so no
+    /// queue or payload is kept alive for as long as the links of the connections evicted before it take. It never
+    /// throws.
     /// </summary>
     /// <param name="eviction">
     /// What <see cref="TryBeginEvictionForServerTotal"/> gave for this connection.
+    /// </param>
+    /// <returns>
+    /// The eviction with nothing left to give back, which <see cref="FinishEvictionForServerTotal"/> is to be
+    /// called with in place of <paramref name="eviction"/>, so that nothing goes back to a pool twice.
+    /// </returns>
+    internal PendingClose ReleaseDetachedForServerTotal(in PendingClose eviction)
+    {
+        Debug.Assert(ReferenceEquals(eviction.Connection, this), "A close is finished by the connection that began it.");
+        ReleaseDetached(eviction.Waiting, eviction.Control);
+        return new PendingClose(this, eviction.Left, eviction.WasWriting, eviction.Aborted, waiting: null,
+            control: default);
+    }
+
+    /// <summary>
+    /// The second half of an eviction for the server's total: logs the end (event 24), gives back what the first
+    /// half detached, unless <see cref="ReleaseDetachedForServerTotal"/> has done so, and aborts the link or hands it
+    /// DISCONNECT 0x97 and the WebSocket close (<see cref="FinishClose"/>). Called outside the server's relief lock
+    /// and outside every connection's lock, on the thread that asked for room, through
+    /// <see cref="PendingEvictions.Finish"/>. It never throws.
+    /// </summary>
+    /// <param name="eviction">
+    /// What <see cref="TryBeginEvictionForServerTotal"/> gave for this connection, or what
+    /// <see cref="ReleaseDetachedForServerTotal"/> made of it.
     /// </param>
     internal void FinishEvictionForServerTotal(in PendingClose eviction) =>
         FinishClose(in eviction, CloseCause.ServerOutgoingLimitPassed, MqttReasonCode.QuotaExceeded,

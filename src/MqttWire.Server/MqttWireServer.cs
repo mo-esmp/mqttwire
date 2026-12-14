@@ -741,8 +741,9 @@ public sealed class MqttWireServer
     /// connections have bytes waiting by now than the arrays hold, the walk stops when they are full, and the
     /// connections it did not reach are left for the next relief: the requester asks again if it is still short. An
     /// eviction here is its first half only, as in <see cref="TryMakeRoom"/>; for those it begins,
-    /// <paramref name="evictions"/> rents a third array, with room for the connections this walk found, which
-    /// outlives the lock.
+    /// <paramref name="evictions"/> rents a third array, which outlives the lock, with room for as many of the
+    /// largest queues as cover what is still missing once they are sorted (<see cref="CountToCover"/>), not for
+    /// every connection the walk found.
     /// </summary>
     /// <param name="budget">
     /// The server's total.
@@ -790,7 +791,17 @@ public sealed class MqttWireServer
 
             // Ascending, so the largest is last; the sort allocates nothing for arrays of value keys.
             Array.Sort(queued, candidates, index: 0, count);
-            evictions.Reserve(count);
+
+            // Room for as many of the largest as cover what is missing now, not for every candidate: a relief that
+            // evicts two of thousands is not to rent, or to allocate under this lock, an array for them all. The
+            // figures are those of the walk; should a queue have emptied since, the next is begun all the same.
+            long shortfall = budget.GetShortfall(bytes);
+            if (shortfall <= 0)
+            {
+                return true;
+            }
+
+            evictions.Reserve(CountToCover(queued.AsSpan(start: 0, count), shortfall));
             for (int i = count - 1; i >= 0; i--)
             {
                 if (budget.HasRoom(bytes) || !requester.StillNeedsRoom(deliveryQoS))
@@ -816,6 +827,33 @@ public sealed class MqttWireServer
             ArrayPool<MqttWireConnection>.Shared.Return(candidates);
             ArrayPool<int>.Shared.Return(queued);
         }
+    }
+
+    /// <summary>
+    /// Counts how many of the largest queues a relief has to evict for the bytes that are missing, by the figures
+    /// of its walk: what its array of unfinished evictions is rented for.
+    /// </summary>
+    /// <param name="ascending">
+    /// The bytes waiting for each candidate, in ascending order.
+    /// </param>
+    /// <param name="shortfall">
+    /// The bytes that are missing.
+    /// </param>
+    /// <returns>
+    /// How many values, taken from the largest down, add up to <paramref name="shortfall"/> at least; all of them
+    /// when together they do not; 0 when nothing is missing.
+    /// </returns>
+    internal static int CountToCover(ReadOnlySpan<int> ascending, long shortfall)
+    {
+        long covered = 0;
+        int count = 0;
+        for (int i = ascending.Length - 1; i >= 0 && covered < shortfall; i--)
+        {
+            covered += ascending[i];
+            count++;
+        }
+
+        return count;
     }
 
     /// <summary>

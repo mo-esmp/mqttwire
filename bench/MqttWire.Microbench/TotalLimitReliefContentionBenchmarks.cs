@@ -71,6 +71,12 @@ public class TotalLimitReliefContentionBenchmarks
     private const int Iterations = 40;
 
     /// <summary>
+    /// How many invocations BenchmarkDotNet makes of the benchmark with this job: one to compile it, the warm-up,
+    /// those it measures, and one more to measure the allocations.
+    /// </summary>
+    private const int Invocations = 1 + Warmups + Iterations + 1;
+
+    /// <summary>
     /// How long the abort of an evicted connection's link takes, in microseconds.
     /// </summary>
     private const int AbortMicroseconds = 10;
@@ -315,7 +321,8 @@ public class TotalLimitReliefContentionBenchmarks
 
     /// <summary>
     /// Ends the threads and leaves the medians of the measured invocations where the program that started the run
-    /// reads them (<see cref="ReliefTimes"/>).
+    /// reads them (<see cref="ReliefTimes"/>), unless BenchmarkDotNet made another number of invocations than this
+    /// job's (<see cref="Invocations"/>): the medians are then of no known window, and none is left.
     /// </summary>
     [GlobalCleanup]
     public void Cleanup()
@@ -328,6 +335,14 @@ public class TotalLimitReliefContentionBenchmarks
         }
 
         _round.Dispose();
+        if (_evictingSends.Count != Invocations)
+        {
+            // The medians would not be of the invocations the report says they are of: the columns then show "?".
+            Console.WriteLine(
+                $"// The relief times are not kept: {_evictingSends.Count} invocations ran, not {Invocations}.");
+            return;
+        }
+
         double[] nanoseconds = new double[ReliefTimes.Count];
         nanoseconds[ReliefTimes.EvictingSend] = MedianNanoseconds(_evictingSends);
         nanoseconds[ReliefTimes.WaitersDone] = MedianNanoseconds(_waitersDone);
@@ -400,27 +415,20 @@ public class TotalLimitReliefContentionBenchmarks
     }
 
     /// <summary>
-    /// Gets the median of the invocations that follow the warm-up, in nanoseconds. BenchmarkDotNet runs one
-    /// invocation to compile the benchmark and <see cref="Warmups"/> to warm it up before those it measures, and
-    /// tells the benchmark nothing of which is which; so as many are left out from the start, when there are more,
-    /// and the median is taken of the rest, which the one more invocation that measures the allocations does not
-    /// move.
+    /// Gets the median of the measured invocations, in nanoseconds: of exactly <see cref="Iterations"/> of them,
+    /// those that follow the one invocation BenchmarkDotNet runs to compile the benchmark and the
+    /// <see cref="Warmups"/> it warms up with. The invocation it runs afterwards to measure the allocations is left
+    /// out, as the others are.
     /// </summary>
     /// <param name="ticks">
-    /// The times of every invocation, in the order they ran.
+    /// The times of every invocation, in the order they ran: <see cref="Invocations"/> of them.
     /// </param>
     /// <returns>
-    /// The median; 0 when no invocation ran.
+    /// The median: the mean of the two in the middle, there being an even number.
     /// </returns>
     private static double MedianNanoseconds(List<long> ticks)
     {
-        int skipped = ticks.Count > Warmups + 1 ? Warmups + 1 : 0;
-        long[] measured = [.. ticks.Skip(skipped)];
-        if (measured.Length == 0)
-        {
-            return 0;
-        }
-
+        long[] measured = [.. ticks.GetRange(1 + Warmups, Iterations)];
         Array.Sort(measured);
         int middle = measured.Length / 2;
         double median = measured.Length % 2 == 1 ? measured[middle] : (measured[middle - 1] + measured[middle]) / 2.0;

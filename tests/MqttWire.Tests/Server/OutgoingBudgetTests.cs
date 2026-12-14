@@ -62,6 +62,36 @@ public sealed class OutgoingBudgetTests
     }
 
     /// <summary>
+    /// Proves that the shortfall is by how much a charge would pass the limit, zero when it fits exactly and
+    /// negative when room would be left, counts nothing, and does not wrap with the limit at
+    /// <see cref="long.MaxValue"/>.
+    /// </summary>
+    [Fact]
+    public void GetShortfall_ChargeWouldPassTheLimit_TellsTheBytesMissing()
+    {
+        // Arrange
+        OutgoingBudget budget = new(100);
+        budget.TryCharge(60).ShouldBeTrue();
+        OutgoingBudget unbounded = new(long.MaxValue);
+        SetTotal(unbounded, long.MaxValue - 10);
+
+        // Act
+        long passes = budget.GetShortfall(50);
+        long fitsExactly = budget.GetShortfall(40);
+        long fits = budget.GetShortfall(30);
+        long nearTheEnd = unbounded.GetShortfall(100);
+        long farFromTheEnd = new OutgoingBudget(long.MaxValue).GetShortfall(int.MaxValue);
+
+        // Assert
+        passes.ShouldBe(10);
+        fitsExactly.ShouldBe(0);
+        fits.ShouldBe(-10);
+        nearTheEnd.ShouldBe(90);
+        farFromTheEnd.ShouldBe(int.MaxValue - long.MaxValue);
+        budget.Total.ShouldBe(60);
+    }
+
+    /// <summary>
     /// Proves, with four threads that charge and release at the limit while a fifth reads the total, that the total is
     /// never seen past the limit, though only one of the charges fits at a time and the others are refused: a refused charge is never counted, so another thread never looks for room that is
     /// there. Ends with the total at 0.

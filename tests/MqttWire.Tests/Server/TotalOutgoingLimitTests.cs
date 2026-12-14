@@ -27,6 +27,11 @@ public sealed class TotalOutgoingLimitTests
     private const int TopicBytes = 3;
 
     /// <summary>
+    /// The event id of <c>SendPathFaulted</c>, which a pool that throws is logged with.
+    /// </summary>
+    private const int SendPathFaultedEvent = 20;
+
+    /// <summary>
     /// Proves that with no limit set the server keeps no total at all.
     /// </summary>
     [Fact]
@@ -1098,6 +1103,159 @@ public sealed class TotalOutgoingLimitTests
         abortedByTheFinish.ShouldBe(clientIds);
         harness.ClosedCalls().Count.ShouldBe(Connections);
         harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a relief that evicts many connections gives every evicted queue back to the pool before it aborts
+    /// the first link: at each of the five aborts the pool has all five back, so no queue, and no payload in it,
+    /// stays alive for as long as the links evicted before it take, and none is given back twice.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_ManySmallQueuesToEvict_ReturnsEveryQueueBeforeItAbortsAnyLink()
+    {
+        // Arrange
+        const int Queues = 12;
+        const int Evicted = 5;
+        ServerPools defaults = new();
+        CountingObjectPool<WaitingDeliveries> waiting = new(defaults.Waiting);
+        ServerHarness harness = ServerHarness.Create(
+            static options =>
+            {
+                options.MaxOutgoingBytes = Limit;
+                options.MaxTotalOutgoingBytes = Limit;
+            },
+            pools: new ServerPools(waiting, defaults.Records));
+        TestConnection[] queues = new TestConnection[Queues];
+        List<int> heldAtEachAbort = [];
+        for (int i = 0; i < Queues; i++)
+        {
+            TestConnection queue = harness.Connect($"q{i:D2}");
+            queues[i] = queue;
+            Plug(queue);
+            Send(queue, 5_000 + (10 * i)).ShouldBe(MqttSendResult.Taken);
+
+            // The eviction's abort is the first; the link is aborted again when its held write fails.
+            queue.Link.Aborting = () =>
+            {
+                queue.Link.Aborting = null;
+                heldAtEachAbort.Add(waiting.Outstanding);
+            };
+        }
+
+        TestConnection sender = harness.Connect("snd");
+        Plug(sender);
+        int heldBefore = waiting.Outstanding;
+
+        // Act
+        // 60,696 bytes wait; 30,003 more fit once the five largest have gone.
+        MqttSendResult result = Send(sender, 30_000);
+        foreach (TestConnection connection in queues[^Evicted..])
+        {
+            connection.CompleteHeldWrites(new IOException("The socket was aborted."));
+        }
+
+        await Task.WhenAll(queues[^Evicted..].Select(static connection => connection.Run)).Within("The evicted runs");
+
+        // Assert
+        // The seven queues that stay, and the sender's own, which it took at its decision, before the finish.
+        const int Kept = Queues - Evicted + 1;
+        result.ShouldBe(MqttSendResult.Taken);
+        heldBefore.ShouldBe(Queues);
+        heldAtEachAbort.ShouldBe([Kept, Kept, Kept, Kept, Kept]);
+        waiting.Outstanding.ShouldBe(Kept);
+        harness.Log.EntriesNow().ShouldNotContain(static entry => entry.Id.Id == SendPathFaultedEvent);
+    }
+
+    /// <summary>
+    /// Proves that a relief that has to evict three of forty queues rents room for the two that follow the first,
+    /// not for every queue its walk found: the array of unfinished evictions is shorter than the thirty-nine
+    /// candidates, where one sized for them all would be allocated, under the relief's lock, on a pool miss.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TryMakeRoom_ThreeOfManyQueuesToEvict_RentsForThoseItEvictsNotForEveryQueue()
+    {
+        // Arrange
+        const int Queues = 40;
+        const int Evicted = 3;
+        ServerHarness harness = CreateAtTheLimit();
+        TestConnection[] queues = new TestConnection[Queues];
+        for (int i = 0; i < Queues; i++)
+        {
+            queues[i] = harness.Connect($"q{i:D2}");
+            Plug(queues[i]);
+            Send(queues[i], 1_500).ShouldBe(MqttSendResult.Taken);
+        }
+
+        TestConnection sender = harness.Connect("snd");
+        Plug(sender);
+        PendingEvictions evictions = default;
+
+        // Act
+        // 60,120 bytes wait, so 5,416 fit: 9,500 need 4,084 more, which three queues of 1,503 cover and two do not.
+        bool roomMade = harness.Server.TryMakeRoom(sender.Connection.ShouldNotBeNull(), 9_500, MqttQoS.AtMostOnce,
+            ref evictions);
+        PendingClose[] rented = (PendingClose[])typeof(PendingEvictions)
+            .GetField("_more", BindingFlags.Instance | BindingFlags.NonPublic).ShouldNotBeNull()
+            .GetValue(evictions).ShouldNotBeNull();
+        int rentedFor = rented.Length;
+        evictions.Finish();
+        TestConnection[] evicted =
+            [.. queues.Where(static queue => queue.Connection.ShouldNotBeNull().StateNow != ConnectionState.Active)];
+        foreach (TestConnection connection in evicted)
+        {
+            connection.CompleteHeldWrites(new IOException("The socket was aborted."));
+        }
+
+        await Task.WhenAll(evicted.Select(static connection => connection.Run)).Within("The evicted runs");
+
+        // Assert
+        roomMade.ShouldBeTrue();
+        evicted.Length.ShouldBe(Evicted);
+        rentedFor.ShouldBeGreaterThanOrEqualTo(Evicted - 1);
+        rentedFor.ShouldBeLessThan(Queues - 1);
+        harness.ClosedCalls().Count.ShouldBe(Evicted);
+    }
+
+    /// <summary>
+    /// Proves that the relief counts, from the largest queue down, as many as cover the bytes that are missing: one
+    /// when the largest covers them, all when together they do not, none when nothing is missing, and without
+    /// wrapping when the queues add up to more than an <see cref="int"/> holds.
+    /// </summary>
+    /// <param name="ascending">
+    /// The bytes waiting for each candidate, in ascending order.
+    /// </param>
+    /// <param name="shortfall">
+    /// The bytes that are missing.
+    /// </param>
+    /// <param name="expected">
+    /// How many of the largest the relief is to make room for.
+    /// </param>
+    [Theory]
+    [InlineData(new[] { 16, 16, 16, 16 }, 1L, 1)]
+    [InlineData(new[] { 10, 20, 30 }, 30L, 1)]
+    [InlineData(new[] { 10, 20, 30 }, 31L, 2)]
+    [InlineData(new[] { 10, 20, 30 }, 60L, 3)]
+    [InlineData(new[] { 10, 20, 30 }, 61L, 3)]
+    [InlineData(new[] { 10, 20, 30 }, 0L, 0)]
+    [InlineData(new int[0], 5L, 0)]
+    [InlineData(new[] { int.MaxValue, int.MaxValue }, 2_147_483_648L, 2)]
+    public void CountToCover_LargestTakenFirst_CountsThoseThatCoverTheShortfall(int[] ascending, long shortfall,
+        int expected)
+    {
+        // Arrange
+        ReadOnlySpan<int> queued = ascending;
+
+        // Act
+        int count = MqttWireServer.CountToCover(queued, shortfall);
+
+        // Assert
+        count.ShouldBe(expected);
     }
 
     /// <summary>
