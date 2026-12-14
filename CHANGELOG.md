@@ -236,6 +236,17 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
     is the same
     ([the design](docs/specs/2026-12-13-eviction-outside-the-relief-lock-design.md),
     [the measurement](docs/bench/2026-12-eviction-outside-the-relief-lock.md)).
+  - Threads that queue for clients that have fallen behind no longer write the server's one
+    total for every message (#72). A connection counts what waits for it out of credit it takes
+    from the total 16 KiB at a time, and gives the credit back when its queue has drained, when
+    it closes, and when another sender is short of room, before anyone is disconnected.
+    Four threads that broadcast to 64 subscribers each, all of them behind, took 114 to 147 ns
+    for a delivery with the limit set and take 25 to 29, what they take without it. Within an
+    eighth of the limit every message is counted alone, as before, so the limit is met where it
+    was and a connection is still chosen by what waits for it. Without the limit nothing
+    changes, and the connection object keeps its size
+    ([the design](docs/specs/2026-12-14-credit-in-chunks-design.md),
+    [the measurement](docs/bench/2026-12-credit-in-chunks.md)).
   - A limit on how fast clients connect is left to ASP.NET Core's rate limiter, on the endpoint
     `MapMqttWire` returns
   ([the design](docs/specs/2026-12-07-limits-across-connections-design.md),
