@@ -207,7 +207,8 @@ public sealed class MqttWireServer
     internal ServerPools Pools { get; }
 
     /// <summary>
-    /// Gets the bytes waiting to be sent for all open connections together, or <see langword="null"/> when
+    /// Gets the bytes counted for all open connections together, what waits to be sent and the credit the
+    /// connections have taken for what they queue next, or <see langword="null"/> when
     /// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> is not set: then nothing is counted across
     /// connections, and a connection's send path does no more than read this property.
     /// </summary>
@@ -584,7 +585,9 @@ public sealed class MqttWireServer
     /// <summary>
     /// Makes room in <see cref="OutgoingBudget"/> for bytes a connection could not count (the design of the limits
     /// across connections, 5.3). It walks the slots, without the locks, for the open connection that has the most
-    /// bytes waiting, and evicts it with <c>0x97</c>: in the usual case, one connection that holds most of the total,
+    /// bytes waiting, and on that walk takes back the credit the open connections hold in the total and do not use
+    /// (the design of credit in chunks), which is room the server has: when that is enough, nobody is evicted.
+    /// Otherwise it evicts the connection it found with <c>0x97</c>: in the usual case, one connection that holds most of the total,
     /// that is all, and nothing is rented or sorted. Only when the bytes still do not fit, and more connections have
     /// bytes waiting, does it walk again, into arrays from the shared pool as long as the connections the first walk
     /// counted, and evict those largest first (<see cref="EvictLargestFirst"/>), until the bytes fit, or until the
@@ -648,13 +651,15 @@ public sealed class MqttWireServer
                 return true;
             }
 
+            // The walk takes back the credit the connections hold and do not use, the requester's too, before anyone
+            // is evicted: when that is the room, the check that follows finds it, and nobody is.
             MqttWireConnection?[] slots = Registry.Slots;
-            int count = FindLargestQueue(slots, underLock: false, out MqttWireConnection? largest);
-            if (count == 0)
+            int count = FindLargestQueue(budget, slots, underLock: false, out MqttWireConnection? largest);
+            if (count == 0 && !budget.HasRoom(bytes))
             {
-                // The total is short, so something waits somewhere: a walk that saw nothing caught the connections
-                // that hold it in the middle of a change. Under their locks the counts are whole.
-                count = FindLargestQueue(slots, underLock: true, out largest);
+                // The total is short still, so something waits somewhere: a walk that saw nothing caught the
+                // connections that hold it in the middle of a change. Under their locks the counts are whole.
+                count = FindLargestQueue(budget, slots, underLock: true, out largest);
             }
 
             if (budget.HasRoom(bytes) || !requester.StillNeedsRoom(deliveryQoS))
@@ -683,8 +688,16 @@ public sealed class MqttWireServer
 
     /// <summary>
     /// Finds the open connection that has the most bytes waiting now, and counts those that have any, walking the
-    /// slots without the registry's lock, as the sweep does, and renting nothing.
+    /// slots without the registry's lock, as the sweep does, and renting nothing. On its way it takes back the credit
+    /// each open connection holds in the server's total and does not use (the design of credit in chunks): it reads
+    /// the one field without the connection's lock (<see cref="MqttWireConnection.CreditBytesNow"/>) and takes the
+    /// lock only of a connection that holds some (<see cref="MqttWireConnection.ReturnUnusedCredit"/>), so a walk
+    /// past connections that hold none, which is every walk near the limit but the first, costs one read more for
+    /// each. A connection is chosen by the bytes that wait for it, never by its credit.
     /// </summary>
+    /// <param name="budget">
+    /// The server's total, which the credit goes back to.
+    /// </param>
     /// <param name="slots">
     /// The registry's slots.
     /// </param>
@@ -702,7 +715,8 @@ public sealed class MqttWireServer
     /// <returns>
     /// How many open connections have bytes waiting.
     /// </returns>
-    private static int FindLargestQueue(MqttWireConnection?[] slots, bool underLock, out MqttWireConnection? largest)
+    private static int FindLargestQueue(OutgoingBudget budget, MqttWireConnection?[] slots, bool underLock,
+        out MqttWireConnection? largest)
     {
         largest = null;
         int most = 0;
@@ -713,6 +727,11 @@ public sealed class MqttWireServer
             if (connection is null || connection.StateNow != ConnectionState.Active)
             {
                 continue;
+            }
+
+            if (connection.CreditBytesNow != 0)
+            {
+                connection.ReturnUnusedCredit(budget);
             }
 
             int bytes = underLock ? connection.GetQueuedBytes() : connection.QueuedBytesNow;

@@ -5,8 +5,9 @@ namespace MqttWire.Tests.Server;
 
 /// <summary>
 /// Tests of <see cref="OutgoingBudget"/>, the server's count of the bytes waiting for all connections (the design of
-/// the limits across connections, 5.2): a charge that does not fit is never counted, not even for a moment, and no
-/// limit, <see cref="long.MaxValue"/> included, makes its arithmetic overflow.
+/// the limits across connections, 5.2, and the design of credit in chunks): a charge that does not fit is never
+/// counted, not even for a moment, no limit, <see cref="long.MaxValue"/> included, makes its arithmetic overflow, and
+/// credit is handed out by the chunk only while the total is far from the limit.
 /// </summary>
 public sealed class OutgoingBudgetTests
 {
@@ -21,18 +22,125 @@ public sealed class OutgoingBudgetTests
         OutgoingBudget budget = new(limit: 100);
 
         // Act
-        bool fits = budget.TryCharge(60);
-        bool passes = budget.TryCharge(41);
+        int fits = budget.TryCharge(60);
+        int passes = budget.TryCharge(41);
         long afterRefusal = budget.Total;
-        bool fitsExactly = budget.TryCharge(40);
+        int fitsExactly = budget.TryCharge(40);
         budget.Release(30);
 
         // Assert
-        fits.ShouldBeTrue();
-        passes.ShouldBeFalse();
+        fits.ShouldBe(60);
+        passes.ShouldBe(0);
         afterRefusal.ShouldBe(60);
-        fitsExactly.ShouldBeTrue();
+        fitsExactly.ShouldBe(40);
         budget.Total.ShouldBe(70);
+    }
+
+    /// <summary>
+    /// Proves that far from the limit a charge of less than a chunk counts a whole chunk, the credit its connection
+    /// queues against next, and that a charge of a chunk or more counts its own bytes and no more.
+    /// </summary>
+    [Fact]
+    public void TryCharge_FarFromTheLimit_CountsAChunkForLessThanOne()
+    {
+        // Arrange
+        OutgoingBudget budget = new(limit: 1L << 30);
+
+        // Act
+        int small = budget.TryCharge(100);
+        long afterSmall = budget.Total;
+        int large = budget.TryCharge(OutgoingBudget.ChunkBytes + 1);
+
+        // Assert
+        small.ShouldBe(OutgoingBudget.ChunkBytes);
+        afterSmall.ShouldBe(OutgoingBudget.ChunkBytes);
+        large.ShouldBe(OutgoingBudget.ChunkBytes + 1);
+        budget.Total.ShouldBe((2L * OutgoingBudget.ChunkBytes) + 1);
+        budget.IsScarce.ShouldBeFalse();
+    }
+
+    /// <summary>
+    /// Proves that a chunk is counted only while it leaves an eighth of the limit free: the last charge that does
+    /// counts a chunk, and the next counts its own bytes, so that credit never takes the room near the limit.
+    /// </summary>
+    [Fact]
+    public void TryCharge_ChunkWouldLeaveLessThanAnEighthOfTheLimit_CountsTheBytesAlone()
+    {
+        // Arrange: of 80 KiB, 10 KiB stay free of credit, so chunks are counted while 26 KiB of room are left.
+        const long Limit = 81_920;
+        OutgoingBudget budget = new(Limit);
+        budget.TryCharge((int)(Limit - (Limit / 8)) - OutgoingBudget.ChunkBytes).ShouldNotBe(0);
+
+        // Act
+        int lastChunk = budget.TryCharge(100);
+        bool scarceAfterTheChunk = budget.IsScarce;
+        int alone = budget.TryCharge(100);
+
+        // Assert
+        lastChunk.ShouldBe(OutgoingBudget.ChunkBytes);
+        scarceAfterTheChunk.ShouldBeFalse();
+        alone.ShouldBe(100);
+        budget.Total.ShouldBe(Limit - (Limit / 8) + 100);
+        budget.IsScarce.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that the total is scarce exactly while less than an eighth of the limit is free, whichever change of
+    /// the total took it there or back: a charge, a release, or what a resumed session brings.
+    /// </summary>
+    [Fact]
+    public void IsScarce_TotalWithinAnEighthOfTheLimit_FollowsEveryChangeOfTheTotal()
+    {
+        // Arrange
+        OutgoingBudget budget = new(limit: 800);
+
+        // Act
+        budget.TryCharge(700).ShouldBe(700);
+        bool atTheEdge = budget.IsScarce;
+        budget.TryCharge(1).ShouldBe(1);
+        bool pastTheEdge = budget.IsScarce;
+        budget.Release(1);
+        bool backAtTheEdge = budget.IsScarce;
+        budget.ChargeOver(200);
+        bool overTheLimit = budget.IsScarce;
+        budget.Release(900);
+
+        // Assert
+        atTheEdge.ShouldBeFalse();
+        pastTheEdge.ShouldBeTrue();
+        backAtTheEdge.ShouldBeFalse();
+        overTheLimit.ShouldBeTrue();
+        budget.IsScarce.ShouldBeFalse();
+        budget.Total.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves what a connection gives back of its unused credit when bytes have left its queue: everything when
+    /// nothing waits for it any more or the total is scarce; otherwise nothing below two chunks, and from two chunks
+    /// on all but one.
+    /// </summary>
+    [Fact]
+    public void GetCreditToReturn_BytesLeftTheQueue_KeepsACreditOnlyWhileSomethingWaitsFarFromTheLimit()
+    {
+        // Arrange
+        const int Chunk = OutgoingBudget.ChunkBytes;
+        OutgoingBudget plenty = new(limit: 1L << 30);
+        OutgoingBudget scarce = new(limit: 800);
+        scarce.TryCharge(701).ShouldBe(701);
+
+        // Act
+        int nothingWaits = plenty.GetCreditToReturn(500, nothingWaits: true);
+        int belowTwoChunks = plenty.GetCreditToReturn((2 * Chunk) - 1, nothingWaits: false);
+        int twoChunks = plenty.GetCreditToReturn(2 * Chunk, nothingWaits: false);
+        int more = plenty.GetCreditToReturn((3 * Chunk) + 7, nothingWaits: false);
+        int nearTheLimit = scarce.GetCreditToReturn(500, nothingWaits: false);
+
+        // Assert
+        nothingWaits.ShouldBe(500);
+        belowTwoChunks.ShouldBe(0);
+        twoChunks.ShouldBe(Chunk);
+        more.ShouldBe((2 * Chunk) + 7);
+        nearTheLimit.ShouldBe(500);
     }
 
     /// <summary>
@@ -49,15 +157,15 @@ public sealed class OutgoingBudgetTests
 
         // Act
         bool hasRoom = budget.HasRoom(100);
-        bool passes = budget.TryCharge(100);
+        int passes = budget.TryCharge(100);
         long afterRefusal = budget.Total;
-        bool fitsExactly = budget.TryCharge(10);
+        int fitsExactly = budget.TryCharge(10);
 
         // Assert
         hasRoom.ShouldBeFalse();
-        passes.ShouldBeFalse();
+        passes.ShouldBe(0);
         afterRefusal.ShouldBe(long.MaxValue - 10);
-        fitsExactly.ShouldBeTrue();
+        fitsExactly.ShouldBe(10);
         budget.Total.ShouldBe(long.MaxValue);
     }
 
@@ -71,7 +179,7 @@ public sealed class OutgoingBudgetTests
     {
         // Arrange
         OutgoingBudget budget = new(100);
-        budget.TryCharge(60).ShouldBeTrue();
+        budget.TryCharge(60).ShouldBe(60);
         OutgoingBudget unbounded = new(long.MaxValue);
         SetTotal(unbounded, long.MaxValue - 10);
 
@@ -125,7 +233,7 @@ public sealed class OutgoingBudgetTests
             {
                 for (int round = 0; round < Rounds; round++)
                 {
-                    if (budget.TryCharge(600))
+                    if (budget.TryCharge(600) != 0)
                     {
                         budget.Release(600);
                     }

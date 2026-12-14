@@ -34,7 +34,11 @@ namespace MqttWire.Server.Internal;
 /// <param name="HoldsReadBuffer">
 /// Whether the connection holds a rented read buffer.
 /// </param>
+/// <param name="CreditBytes">
+/// The credit the connection has taken from the server's total and not used; 0 on a server without
+/// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/>, and while nothing waits for the connection.
+/// </param>
 [StructLayout(LayoutKind.Auto)]
 internal readonly record struct ConnectionCounts(
     int IncomingRecords, int DeliveryRecords, int IncomingInFlight, bool HoldsRecords, int WaitingDeliveries, int WaitingControlPackets,
-    long OutgoingBytes, bool IsWriting, bool HoldsReadBuffer);
+    long OutgoingBytes, bool IsWriting, bool HoldsReadBuffer, int CreditBytes = 0);

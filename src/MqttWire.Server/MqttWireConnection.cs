@@ -160,8 +160,9 @@ public sealed partial class MqttWireConnection
     /// The bytes counted against <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>: the topic and the payload of
     /// each waiting delivery and of the delivery being written, and the bytes of the waiting control packets. Guarded
     /// by <see cref="_sendLock"/>. While the connection is not closing, the server's
-    /// <see cref="MqttWireServer.OutgoingBudget"/>, when it has one, changes in the same hold with what waits, all of
-    /// it but <see cref="_writingBytes"/>; read without the lock by the server's relief (<see cref="QueuedBytesNow"/>).
+    /// <see cref="MqttWireServer.OutgoingBudget"/>, when it has one, counts what waits, all of it but
+    /// <see cref="_writingBytes"/>, and <see cref="_creditBytes"/> with it; read without the lock by the server's
+    /// relief (<see cref="QueuedBytesNow"/>).
     /// </summary>
     private int _outgoingBytes;
 
@@ -172,6 +173,16 @@ public sealed partial class MqttWireConnection
     /// <see cref="_sendLock"/>; read without it by <see cref="QueuedBytesNow"/>.
     /// </summary>
     private int _writingBytes;
+
+    /// <summary>
+    /// The credit this connection has taken from the server's <see cref="MqttWireServer.OutgoingBudget"/> and not
+    /// used (the design of credit in chunks): bytes the server's total counts for this connection beyond what waits
+    /// for it, so that what it queues next is counted without a write to that total. Always 0 on a server without
+    /// the total, on a connection that is closing, and while nothing waits for the connection; otherwise at least 0
+    /// and less than two chunks (<see cref="OutgoingBudget.ChunkBytes"/>). Guarded by <see cref="_sendLock"/>; read
+    /// without it by the server's relief (<see cref="CreditBytesNow"/>), which takes it back before it evicts anyone.
+    /// </summary>
+    private int _creditBytes;
 
     /// <summary>
     /// The WebSocket status of the close that the call that began the close still has to hand to the link, after
@@ -322,6 +333,33 @@ public sealed partial class MqttWireConnection
         lock (_sendLock)
         {
             return _state == ConnectionState.Active ? _outgoingBytes - _writingBytes : 0;
+        }
+    }
+
+    /// <summary>
+    /// Gets the credit this connection holds and does not use now (<see cref="_creditBytes"/>), read without the
+    /// send path's lock: one field, so the figure is a moment late but never mixes two moments. When it is 0 the
+    /// connection held no credit at the moment it was read. For the server's relief, which takes the lock only of
+    /// the connections that hold some (<see cref="ReturnUnusedCredit"/>).
+    /// </summary>
+    internal int CreditBytesNow => Volatile.Read(ref _creditBytes);
+
+    /// <summary>
+    /// Gives the credit this connection holds and does not use back to the server's total, in a hold of the send
+    /// path's lock: what the total counts for it then is what waits for it, and no more. For the server's relief,
+    /// which takes back unused credit before it evicts anyone (<see cref="MqttWireServer.TryMakeRoom"/>); called
+    /// outside the lock. A connection that is closing has none: it gave it back in the hold that moved it.
+    /// </summary>
+    /// <param name="budget">
+    /// The server's total.
+    /// </param>
+    internal void ReturnUnusedCredit(OutgoingBudget budget)
+    {
+        lock (_sendLock)
+        {
+            int credit = _creditBytes;
+            _creditBytes = 0;
+            budget.Release(credit);
         }
     }
 
@@ -830,7 +868,8 @@ public sealed partial class MqttWireConnection
             return new ConnectionCounts(IncomingRecords: incomingRecords, DeliveryRecords: _records?.DeliveryCount ?? 0,
                 IncomingInFlight: incomingRecords + _control.PublishAnswerCount, HoldsRecords: _records is not null,
                 WaitingDeliveries: _waiting?.Count ?? 0, WaitingControlPackets: _control.PacketCount,
-                OutgoingBytes: _outgoingBytes, IsWriting: _writing, HoldsReadBuffer: _readBuffer.IsHeld);
+                OutgoingBytes: _outgoingBytes, IsWriting: _writing, HoldsReadBuffer: _readBuffer.IsHeld,
+                CreditBytes: _creditBytes);
         }
     }
 }
