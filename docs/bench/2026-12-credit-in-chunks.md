@@ -29,6 +29,11 @@ that separates the two causes (section 4); and `main` beside the change (section
 - **Nothing else moved.** One thread that queues (`Held_TrySend`), a message written at once,
   every benchmark without the option and the relief under overload are where they were, within
   what the runs differ by; the connection object takes 248 bytes, as before.
+- **The second review's fixes** (section 10) cost the paths above nothing that shows. The
+  relief that evicts one large queue was level with `main` in one run of that evening and 14
+  to 45 % above it in three, on a machine that was no longer steady, and the branch before
+  those fixes was above it as well: that is not settled. A relief that only takes credit
+  back, from 3,584 connections, takes 49 to 88 µs.
 
 ## 2. What was measured
 
@@ -44,7 +49,8 @@ size (section 7), eccf641 changes the new benchmark only (section 3), and f867e1
 total 128 bytes behind the counter's other fields, where dc418c2 had left it 112 behind the
 last of them. One commit after it changes code, for the review: b0c1889, which section 9
 measures on its own. The others change documentation. Each side was built in a worktree of its
-own outside the repository, with the command run from inside that worktree.
+own outside the repository, with the command run from inside that worktree. The second review
+is answered by b1b1b51, cf2db36 and bea087f, which section 10 measures with runs of their own.
 
 **The method.** BenchmarkDotNet, with `[MemoryDiagnoser]`, both runtimes in one run:
 
@@ -83,15 +89,24 @@ message show as 15 ns of wall time in a benchmark.
 `TotalLimitBroadcastBenchmarks` is new. Four threads publish through one `MqttTopicRouter`, as
 a host does from `OnPublish`: each publish is looked up, its payload copied once, and sent to 64
 subscribers with 64 bytes of payload. Of every 64 subscribers, 4, 16 or all 64 have fallen
-behind: their write is held, so what they are sent waits and is counted, 31 messages for each
-in a round, until the thread has published its 32 messages and releases the writes, which
-writes out what waited. The others are written at once and never counted.
+behind: their write is held, so what they are sent waits and is counted, until the threads
+have published their 32 messages each and release the writes, which writes out what waited.
+The others are written at once and never counted.
 
 - `OwnTopics_Publish`: each thread has a topic and 64 subscribers of its own. The threads share
-  the router's table and the server's total, and nothing else.
+  the router's table and the server's total, and nothing else. 31 messages wait for each
+  subscriber that is behind.
 - `OneTopic_Publish`: all four publish to one topic and its 64 subscribers, and share their
   locks too. The writes are held before the threads start, and each thread releases a quarter
-  of them when all have published.
+  of them when all have published. Here 127 messages wait for each subscriber that is behind,
+  the four threads' together, and a queue of 128 is past the 64 the server's pool keeps: every
+  round allocates the queues of the subscribers that are behind anew, 7, 21 and 78 bytes for a
+  delivery with 4, 16 and 64 behind, on both sides and with the limit or without (section 10).
+  So this case measures the allocation and the collector with the server. The review of the
+  pull request found it.
+- `OneTopic_PublishPooled`, added for that review: the same, in rounds of 16 messages for each
+  thread, twice as many of them, so that 63 wait and the queues come from the pool and go back
+  to it. Section 10 has it; the tables of this section and of section 6 do not.
 
 The limit, when set, is 1 GiB and never reached. An invocation is 8 rounds, 65,536 deliveries.
 
@@ -306,7 +321,7 @@ The total is charged once for a batch, not once for a message: 128,000 charges a
 of it gave 58.0 to 69.3 ns without the limit and 62.2 to 74.0 with it for 16 of 16. What is
 left with every connection behind is therefore 5 to 20 ns for a message, against the 310 to
 430 of `main` in the same minutes: the two atomic operations that each batch still costs
-(section 10). The last row is a message written at once, which was added to the probe for the
+(section 11). The last row is a message written at once, which was added to the probe for the
 change: no charge at all, and the same time with the limit as without it.
 
 The probe was also built with the total where dc418c2 had it, 112 bytes behind the last of the
@@ -500,13 +515,208 @@ section 5 on that commit, 18:42 to 18:47, `--filter "*TotalLimitBenchmarks.*Held
 Where f867e14 was: 19 to 24 ns with the limit for the four threads, 46.0 to 47.1 for the one.
 The broadcast, the overload and the probes were not run again.
 
-## 10. What is left
+## 10. After the second review
+
+The second review of the pull request found two faults and two gaps in the measurement.
+
+- A connection could take a chunk, or keep credit, behind the relief's walk, and the relief
+  then evicted for room that was there. Now no credit is made while a relief is at work, and a
+  connection that is making credit as one begins shows that to the walk first (the design,
+  5.4).
+- A connection could queue out of the credit it held while what a resumed session brought had
+  the total past its limit. Now it asks the relief for room, as a charge does (the design, 5.6).
+- The shared topic's queues outgrew the pool (section 3). `OneTopic_PublishPooled` is the same
+  case with queues that fit it.
+- No benchmark timed a relief that takes credit back. `TotalLimitReclaimBenchmarks` does:
+  the total is 64 MiB, 3,584 connections hold a held write and 16 bytes each, and so a chunk
+  each on the change, 56 MiB of credit; one message of 8 MiB and a byte then needs the
+  credit. Every connection is still connected afterwards and the total is back at 0, which the
+  benchmark checks after every invocation.
+
+**The commits.** `main` is 70dcbe1 with the two benchmark files of cf2db36 copied in unchanged.
+"Before the review" is 087fd71, the same way. "The change" is bea087f. "A lock for every
+connection" is cf2db36, whose code is b1b1b51: the first answer to the review, in which the
+relief's walk took the lock of every connection that held anything and a connection needed no
+barrier. It is measured here because it was rejected for what it cost the relief under
+overload; bea087f replaced it. The same machine, SDK and runtimes as in section 2, on
+2026-12-14.
+
+| Run | Side | Started | Ended | Filter |
+|---|---|---|---|---|
+| 1 | `main` | 21:15 | 21:36 | `"*TotalLimitReclaim*" "*TotalLimitBroadcast*" "*TotalLimitOverload*" "*TotalLimitBenchmarks.*Held*"` |
+| 1 | a lock for every connection | 21:36 | 21:55 | the same |
+| 1 | the change | 22:05 | 22:21 | the same |
+| 2 | `main` | 22:21 | 22:30 | `"*TotalLimitBenchmarks*" "*TotalLimitOverload*" "*TotalLimitReclaim*"` |
+| 2 | the change | 22:30 | 22:41 | the same |
+| 2 | before the review | 22:41 | 22:55 | the same, without the reclaim |
+| 3 | the change, `main`, before the review | 22:56 | 22:59 | `"*TotalLimitOverload*"`, a minute each |
+| 4 | the change, `main`, before the review | 22:59 | 23:05 | the same; 1.5, 3 and 2 minutes |
+
+No build or test ran during a run. The change's run 1 began ten minutes after the run of the
+variant it replaced, half an hour after that of `main`.
+
+**A relief that only takes credit back** (`TrySend_ReclaimsUnusedCredit`), microseconds for the
+one message:
+
+| Runtime | `main`, run 1 | `main`, run 2 | Change, run 1 | Change, run 2 | A lock for every connection | Allocated |
+|---|---|---|---|---|---|---|
+| .NET 10 | 1.77 (0.89) | 1.59 (0.72) | 56.26 (8.81) | 87.59 (22.31) | 59.84 (13.72) | 696 B |
+| .NET 11 | 1.34 (0.59) | 2.00 (0.99) | 48.64 (9.18) | 74.43 (17.80) | 49.79 (11.77) | 696 B |
+
+On `main` there is no credit, so the message finds room and no relief runs: the figure is that
+of a send. On the change the relief reads 3,584 connections' credit, takes the lock of each
+and gives its chunk back with an atomic add, 14 to 24 ns for a connection, and evicts nobody.
+The message allocates the same on both sides. The design says why such a relief is rare (5.4):
+after it, chunks are handed out again only while an eighth of the limit stays free, so the
+bytes that wait grow by that eighth before the next.
+
+**Under overload** (`TotalLimitOverloadBenchmarks`), microseconds for the one message, runs 1
+and 2:
+
+| Benchmark | Queues | Runtime | `main`, run 1 | `main`, run 2 | Before the review, run 2 | Change, run 1 | Change, run 2 | A lock for every connection |
+|---|---|---|---|---|---|---|---|---|
+| `TrySend_EvictsTheOneLargeQueue` | 1,024 | .NET 10 | 28.33 (3.36) | 27.87 (2.98) | 34.85 (6.53) | 29.29 (2.81) | 39.60 (7.95) | 48.36 (8.22) |
+| `TrySend_EvictsTheOneLargeQueue` | 1,024 | .NET 11 | 25.91 (3.02) | 25.62 (2.78) | 36.71 (7.29) | 27.38 (2.70) | 39.65 (6.04) | 46.62 (7.67) |
+| `TrySend_EvictsTheOneLargeQueue` | 4,096 | .NET 10 | 56.23 (6.97) | 55.67 (6.23) | 69.60 (10.99) | 57.37 (6.69) | 75.91 (13.25) | 85.32 (15.83) |
+| `TrySend_EvictsTheOneLargeQueue` | 4,096 | .NET 11 | 52.20 (3.96) | 53.88 (5.33) | 69.24 (11.53) | 58.52 (5.71) | 112.6 (45.52) | 91.43 (18.51) |
+| `TrySend_EvictsTwoOfTheQueues` | 1,024 | .NET 10 | 73.41 (11.64) | 71.50 (10.12) | 68.16 (6.67) | 70.92 (8.39) | 75.27 (7.92) | 89.12 (14.07) |
+| `TrySend_EvictsTwoOfTheQueues` | 1,024 | .NET 11 | 55.55 (4.37) | 68.83 (10.23) | 71.37 (7.24) | 58.80 (5.01) | 73.22 (7.74) | 88.35 (13.61) |
+| `TrySend_EvictsTwoOfTheQueues` | 4,096 | .NET 10 | 179.2 (42.51) | 177.3 (45.88) | 203.4 (48.58) | 166.2 (31.10) | 215.0 (74.59) | 203.3 (54.00) |
+| `TrySend_EvictsTwoOfTheQueues` | 4,096 | .NET 11 | 172.9 (51.53) | 172.3 (45.05) | 194.9 (49.70) | 183.8 (52.61) | 225.7 (64.65) | 197.5 (52.60) |
+| `TrySend_EvictsHalfTheQueues` | 1,024 | .NET 10 | 230.2 (11.70) | 291.8 (67.05) | 287.0 (38.02) | 319.7 (44.84) | 308.6 (40.97) | 326.3 (58.14) |
+| `TrySend_EvictsHalfTheQueues` | 1,024 | .NET 11 | 353.4 (72.59) | 345.4 (88.19) | 357.3 (58.92) | 248.6 (16.54) | 413.1 (95.61) | 372.3 (80.79) |
+| `TrySend_EvictsHalfTheQueues` | 4,096 | .NET 10 | 639.0 (217.4) | 563.1 (172.2) | 603.4 (229.7) | 608.8 (221.8) | 717.0 (232.7) | 716.9 (249.8) |
+| `TrySend_EvictsHalfTheQueues` | 4,096 | .NET 11 | 737.2 (331.4) | 749.1 (148.8) | 716.9 (267.2) | 697.3 (256.0) | 993.0 (440.0) | 854.3 (301.1) |
+
+Runs 3 and 4, that benchmark alone:
+
+| Benchmark | Queues | Runtime | `main`, 3 | `main`, 4 | Before the review, 3 | Before the review, 4 | Change, 3 | Change, 4 |
+|---|---|---|---|---|---|---|---|---|
+| `TrySend_EvictsTheOneLargeQueue` | 1,024 | .NET 10 | 32.96 (5.28) | 73.14 (37.49) | 47.55 (10.61) | 38.36 (8.51) | 37.68 (7.35) | 36.78 (6.24) |
+| `TrySend_EvictsTheOneLargeQueue` | 1,024 | .NET 11 | 31.10 (4.66) | 79.61 (51.68) | 40.82 (8.83) | 34.59 (3.63) | 44.79 (6.24) | 54.16 (10.60) |
+| `TrySend_EvictsTheOneLargeQueue` | 4,096 | .NET 10 | 66.68 (10.85) | 107.6 (40.93) | 71.68 (11.44) | 71.90 (12.19) | 98.61 (26.95) | 139.3 (76.89) |
+| `TrySend_EvictsTheOneLargeQueue` | 4,096 | .NET 11 | 76.87 (17.06) | 103.2 (37.99) | 70.22 (10.74) | 99.01 (36.83) | 72.56 (11.33) | 118.4 (61.13) |
+| `TrySend_EvictsTwoOfTheQueues` | 1,024 | .NET 10 | 71.79 (10.17) | 142.6 (59.46) | 91.50 (16.10) | 86.54 (15.14) | 82.91 (10.54) | 73.34 (7.49) |
+| `TrySend_EvictsTwoOfTheQueues` | 1,024 | .NET 11 | 65.39 (6.93) | 107.6 (56.24) | 74.14 (6.88) | 71.25 (6.12) | 93.35 (12.79) | 70.37 (7.15) |
+| `TrySend_EvictsTwoOfTheQueues` | 4,096 | .NET 10 | 172.9 (38.30) | 334.9 (168.1) | 204.1 (45.17) | 208.8 (76.79) | 168.6 (33.90) | 332.1 (191.5) |
+| `TrySend_EvictsTwoOfTheQueues` | 4,096 | .NET 11 | 197.3 (50.02) | 284.1 (123.6) | 188.8 (45.85) | 268.8 (65.43) | 177.2 (43.31) | 288.8 (166.7) |
+| `TrySend_EvictsHalfTheQueues` | 1,024 | .NET 10 | 252.9 (17.15) | 467.9 (282.3) | 307.7 (38.26) | 426.2 (174.1) | 308.6 (45.38) | 324.4 (87.78) |
+| `TrySend_EvictsHalfTheQueues` | 1,024 | .NET 11 | 257.9 (25.32) | 622.4 (263.2) | 309.0 (48.95) | 323.1 (51.99) | 299.8 (35.14) | 270.9 (21.30) |
+| `TrySend_EvictsHalfTheQueues` | 4,096 | .NET 10 | 702.3 (250.8) | 1,049.0 (573.2) | 741.9 (239.5) | 740.3 (263.2) | 686.1 (263.8) | 1,001.7 (582.4) |
+| `TrySend_EvictsHalfTheQueues` | 4,096 | .NET 11 | 779.9 (343.0) | 878.9 (368.9) | 851.6 (350.7) | 791.6 (386.4) | 817.3 (429.9) | 1,639.7 (1,250.8) |
+
+What these show, and what they do not:
+
+- **A lock for every connection cost the relief 60 to 80 %** where one queue is evicted:
+  48.4 and 46.6 µs against 28.3 and 25.9 with 1,024 queues, 85.3 and 91.4 against 56.2 and
+  52.2 with 4,096, in the pair that ran back to back. Near the limit every connection holds
+  bytes, so that walk took every lock. That is why it was replaced.
+- **The change was level with `main` in run 1:** 29.3 and 27.4 µs against 28.3 and 25.9, and
+  57.4 and 58.5 against 56.2 and 52.2. Its single measurements lie where `main`'s do: the
+  least 20.8 against 22.0, the median 29.1 against 28.0, the most 36.3 against 36.8 (1,024
+  queues, .NET 10, 97 and 98 measurements).
+- **In runs 2 and 3 the change was 14 to 45 % above `main`** for that case with 1,024 queues
+  (39.6 and 39.7 against 27.9 and 25.6; 37.7 and 44.8 against 33.0 and 31.1), and so was the
+  branch before the review (34.9 and 36.7; 47.6 and 40.8), which does not have the fixes. The
+  same build of the change measured a median of 29.1 µs in run 1 and 37.4 in run 2.
+- **The machine was not steady by then.** In run 4 `main` itself measured 73.1 µs
+  (deviation 37.5) and 79.6 (51.7) for that case, with single measurements from 20.5 to 154.9,
+  and the three sides took one and a half, three and two minutes for the same twelve
+  benchmarks.
+- **So this is not settled.** Near the limit the measured relief finds no credit on any
+  connection: what the change adds to it is one read for each connection, of a field beside
+  those it reads already, and one flag written twice. Run 1 and section 8 agree with that;
+  runs 2 and 3 do not, on both the change and the branch before the review. Section 11 names
+  what would settle it.
+
+Where two or half of the queues are evicted, the deviations are as large as in section 8 and
+no side is apart from another by more than them.
+
+**The threads that queue**, nanoseconds for a message; the fan-out rows are in run 2 alone:
+
+| Benchmark | Runtime | Limit | `main`, run 1 | `main`, run 2 | Before the review, run 2 | Change, run 1 | Change, run 2 |
+|---|---|---|---|---|---|---|---|
+| `Held_TrySend` | .NET 10 | without | 46.32 (0.13) | 46.19 (0.14) | 47.91 (0.80) | 46.31 (0.05) | 50.06 (0.15) |
+| `Held_TrySend` | .NET 10 | with | 46.75 (0.10) | 47.31 (0.15) | 48.71 (0.40) | 50.70 (0.19) | 46.79 (0.12) |
+| `Held_TrySend` | .NET 11 | without | 46.13 (0.49) | 45.54 (0.05) | 46.93 (0.13) | 45.38 (0.07) | 45.38 (0.09) |
+| `Held_TrySend` | .NET 11 | with | 46.06 (0.34) | 45.96 (0.12) | 48.58 (0.42) | 46.70 (0.08) | 49.13 (2.23) |
+| `ContendedHeld_TrySend` | .NET 10 | without | 20.54 (1.06) | 20.14 (0.65) | 21.07 (0.82) | 18.18 (0.51) | 18.99 (0.56) |
+| `ContendedHeld_TrySend` | .NET 10 | with | 109.4 (0.40) | 95.38 (1.44) | 26.85 (4.43) | 18.35 (0.13) | 22.92 (5.61) |
+| `ContendedHeld_TrySend` | .NET 11 | without | 15.17 (0.16) | 17.66 (0.33) | 19.97 (0.68) | 22.01 (0.06) | 18.25 (0.22) |
+| `ContendedHeld_TrySend` | .NET 11 | with | 99.15 (3.14) | 93.80 (2.71) | 19.96 (0.76) | 22.46 (0.55) | 22.36 (1.04) |
+| `FanOut_TrySend` | .NET 10 | without | - | 39.70 (0.11) | 41.51 (0.35) | - | 39.89 (0.20) |
+| `FanOut_TrySend` | .NET 10 | with | - | 40.53 (0.23) | 41.65 (0.66) | - | 39.90 (0.27) |
+| `FanOut_TrySend` | .NET 11 | without | - | 53.24 (0.11) | 41.64 (0.34) | - | 40.17 (0.06) |
+| `FanOut_TrySend` | .NET 11 | with | - | 40.08 (0.05) | 42.42 (0.80) | - | 41.58 (0.34) |
+| `ContendedFanOut_TrySend` | .NET 10 | without | - | 18.06 (0.94) | 29.00 (3.92) | - | 15.99 (0.37) |
+| `ContendedFanOut_TrySend` | .NET 10 | with | - | 15.24 (0.06) | 26.02 (3.04) | - | 21.15 (1.61) |
+| `ContendedFanOut_TrySend` | .NET 11 | without | - | 16.10 (0.33) | 28.56 (4.62) | - | 15.41 (0.30) |
+| `ContendedFanOut_TrySend` | .NET 11 | with | - | 17.47 (0.30) | 26.69 (2.50) | - | 23.30 (2.37) |
+
+`ContendedHeld_TrySend` with the limit is where section 5 has it: 18 to 23 ns where `main`
+takes 94 to 109. `Held_TrySend` reads 46.7 to 50.7 with the limit and 45.4 to 50.1 without
+it: the same code measured 46.3 in one run and 50.1 in the other without the limit, where
+nothing of this is on the path, so the 4 ns are the process's, not the change's. One thread
+pays one barrier for the chunk it takes when the write is held, and none for the messages
+behind it. `ContendedFanOut_TrySend` is the case section 7 found to measure the thread pool:
+with the limit it reads 6 ns above `main` on the change, and the branch before the review
+reads 9 to 13 ns above `main` with the limit and without.
+
+**The broadcast**, run 1, nanoseconds of wall time and bytes allocated for a delivery (without
+the limit / with it):
+
+| Benchmark | Behind | Runtime | `main`, without | `main`, with | Change, without | Change, with | Allocated |
+|---|---|---|---|---|---|---|---|
+| `OwnTopics_Publish` | 4 of 64 | .NET 10 | 14.40 (0.97) | 21.23 (0.12) | 16.45 (0.30) | 17.92 (0.10) | 1 B / 1 B |
+| `OwnTopics_Publish` | 4 of 64 | .NET 11 | 17.62 (0.74) | 18.25 (0.23) | 18.70 (0.07) | 16.30 (0.12) | 1 B / 1 B |
+| `OwnTopics_Publish` | 16 of 64 | .NET 10 | 19.24 (0.18) | 28.94 (0.76) | 19.14 (0.84) | 19.36 (0.15) | 1 B / 1 B |
+| `OwnTopics_Publish` | 16 of 64 | .NET 11 | 18.43 (0.52) | 27.64 (0.33) | 17.93 (0.32) | 19.89 (0.34) | 1 B / 1 B |
+| `OwnTopics_Publish` | 64 of 64 | .NET 10 | 24.02 (0.44) | 120.9 (0.82) | 24.28 (0.39) | 25.97 (0.33) | 1 B / 1 B |
+| `OwnTopics_Publish` | 64 of 64 | .NET 11 | 25.95 (1.00) | 121.0 (0.90) | 24.91 (0.21) | 24.89 (0.26) | 1 B / 1 B |
+| `OneTopic_Publish` | 4 of 64 | .NET 10 | 39.57 (2.85) | 40.41 (1.60) | 37.38 (1.00) | 41.25 (2.22) | 7 B / 7 B |
+| `OneTopic_Publish` | 4 of 64 | .NET 11 | 41.47 (0.58) | 39.77 (2.03) | 35.70 (0.63) | 41.50 (0.82) | 7 B / 7 B |
+| `OneTopic_Publish` | 16 of 64 | .NET 10 | 37.39 (1.15) | 48.89 (1.93) | 37.91 (1.04) | 39.89 (0.50) | 21 B / 21 B |
+| `OneTopic_Publish` | 16 of 64 | .NET 11 | 42.32 (1.56) | 45.86 (1.43) | 38.28 (0.82) | 39.38 (0.54) | 21 B / 21 B |
+| `OneTopic_Publish` | 64 of 64 | .NET 10 | 47.61 (0.49) | 133.0 (1.00) | 49.28 (1.07) | 49.79 (0.45) | 78 B / 78 B |
+| `OneTopic_Publish` | 64 of 64 | .NET 11 | 48.81 (1.06) | 145.6 (4.74) | 47.61 (0.93) | 48.25 (0.62) | 78 B / 78 B |
+| `OneTopic_PublishPooled` | 4 of 64 | .NET 10 | 39.41 (0.81) | 41.30 (0.84) | 38.71 (0.83) | 41.25 (1.06) | 2 B / 2 B |
+| `OneTopic_PublishPooled` | 4 of 64 | .NET 11 | 38.11 (0.99) | 44.19 (1.74) | 39.25 (0.73) | 39.70 (0.38) | 2 B / 2 B |
+| `OneTopic_PublishPooled` | 16 of 64 | .NET 10 | 40.64 (0.59) | 50.49 (1.54) | 42.46 (0.47) | 42.60 (0.91) | 2 B / 2 B |
+| `OneTopic_PublishPooled` | 16 of 64 | .NET 11 | 41.31 (1.47) | 50.30 (1.01) | 43.19 (0.83) | 48.13 (0.86) | 2 B / 2 B |
+| `OneTopic_PublishPooled` | 64 of 64 | .NET 10 | 50.64 (1.29) | 130.6 (0.99) | 51.02 (1.28) | 52.25 (1.11) | 2 B / 2 B |
+| `OneTopic_PublishPooled` | 64 of 64 | .NET 11 | 50.44 (0.55) | 141.8 (1.43) | 53.74 (0.80) | 53.50 (2.14) | 2 B / 2 B |
+
+`OneTopic_PublishPooled` allocates 2 bytes for a delivery in every case, where the longer
+rounds allocate 7, 21 and 78, on both sides and with the limit or without: the queues come
+from the pool. With all 64 behind it takes 52.3 and 53.5 ns with the limit on the change
+against 51.0 and 53.7 without it, where `main` takes 130.6 and 141.8 against 50.6 and 50.4.
+With 16 behind, 42.6 and 48.1 against 42.5 and 43.2, where `main` takes 50.5 and 50.3 against
+40.6 and 41.3. The other two cases are where section 6 has them.
+
+**The tests.** Each fix has a test that fails without it (the design, section 7). The one for
+the barriers runs two threads, one that makes a connection take or keep credit 20,000 times
+and one that begins reliefs: it finds credit behind the walk in every run with either barrier
+taken out, three runs of each on .NET 11, and none with them in, twelve runs on both runtimes.
+It is a test of two threads and of this machine's timing; it cannot prove the order, which the
+design argues.
+
+## 11. What is left
+
+- **Whether the relief under overload costs more than on `main`** (section 10). Run 1 and
+  section 8 say no; runs 2 and 3 say 14 to 45 % for one of the three shapes, on a machine that
+  `main` itself then measured unsteadily on, and say the same of the branch before the second
+  review. BenchmarkDotNet runs minutes apart cannot settle that here: the probe, with both
+  builds in one process and the measurements interleaved, can.
+- **A relief that only takes credit back costs a lock and an atomic add for each connection
+  that holds credit,** 49 to 88 µs for 3,584 of them, under the relief's lock, where `main`
+  has no such relief. It is rare by the design's argument (5.4), not by a measurement of a
+  host's traffic.
 
 - **A burst that is shorter than a chunk still costs two atomic operations,** one when the
   first message of the burst waits and one when the queue has drained. With every connection
   behind and a batch of 63 messages waiting for each, that is the 5 to 20 ns for a message the
-  probe of section 5 still shows; in the broadcast, where a subscriber's 31 messages are a
-  smaller part of what a thread does, nothing of it can be told from the noise.
+  probe of section 5 still shows; in the broadcast, where a subscriber's 31 or 127 messages
+  are a smaller part of what a thread does, nothing of it can be told from the noise.
 - **A client that is one message behind** takes credit for each message and gives it back with
   each, as on `main` (the design, section 10).
 - **The broadcast benchmark is noisy on this machine** even with 8 rounds in an invocation:

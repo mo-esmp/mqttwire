@@ -771,11 +771,11 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
-    /// Proves that a relief whose walk reaches a connection in the middle of that connection's own change of its
-    /// counts, where the two read together say that nothing waits for it, does not evict the sender for it: the walk
-    /// reads what waits under the connection's lock, which waits for the change to end, and evicts the connection that
-    /// holds the total. The test holds that connection's lock with its counts as they are between the two statements
-    /// that end a write's count, and lets go once the sender's thread waits for the lock or has ended.
+    /// Proves that a relief whose walk reads a connection's counts in the middle of that connection's own change of
+    /// them, where what waits for it looks like nothing, does not take the walk's word that nothing waits anywhere and
+    /// evict the sender: it looks again under each connection's lock, and evicts the connection that holds the total.
+    /// The test holds that connection's lock with its counts as they are between the two statements that end a
+    /// write's count, and lets go once the sender's thread waits for the lock or has ended.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.

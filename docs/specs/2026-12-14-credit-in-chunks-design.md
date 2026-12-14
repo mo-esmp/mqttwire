@@ -155,9 +155,10 @@ hold of its lock that queues it. Only when the credit does not cover it does the
 to the shared counter, for the bytes that are missing, and the counter decides in its one
 compare-exchange how much it counts:
 
-- **far from the cap, a chunk**, when the missing bytes are less than one and the chunk leaves
-  an eighth of the limit free; what the message does not use stays with the connection as
-  credit, and the messages queued behind it are counted there;
+- **far from the cap, a chunk**, when the missing bytes are less than one, the chunk leaves an
+  eighth of the limit free and no relief is at work (section 5.4); what the message does not
+  use stays with the connection as credit, and the messages queued behind it are counted
+  there;
 - **otherwise the missing bytes alone**, when they fit;
 - **nothing**, when they do not. Bytes that do not fit are never counted, not even for a
   moment, as in 5.2, and the connection asks the server for room (section 5.4).
@@ -165,10 +166,18 @@ compare-exchange how much it counts:
 So credit is never the reason a charge is refused within an eighth of the limit, and never
 takes the last eighth: a chunk is counted only while as much room is left after it.
 
-A pool that throws after the bytes were counted (the queues', or the control buffer's) makes
-them credit again; the fault closes the connection, and the close gives the credit back
-(section 5.3). The undo sits in the two small methods that held it before, called only with the
-option set.
+**A connection that holds no credit shows that it is about to, before it asks for a chunk**
+(section 5.4): its credit field is set to a figure that is not 0, and a full barrier follows,
+before the counter looks whether a relief is at work. The field takes the real figure when the
+counter has answered.
+
+**While the total is past the cap, credit is not spent** (section 5.6).
+
+A pool that throws after the bytes were counted (the queues', or the control buffer's) counts
+them no more, as bytes that leave a queue are (section 5.3): they are credit again, or out of
+the total when nothing else waits for the connection. The fault closes the connection, and the
+close gives back what credit is left. The undo sits in the two small methods that held it
+before, called only with the option set.
 
 ### 5.3 Giving credit back
 
@@ -180,6 +189,7 @@ same hold, and the connection gives back to the total:
   holds no credit while it keeps up.
 - **everything, while the total is scarce:** within an eighth of the limit (section 5.5) the
   connection keeps no credit for what has left its queue.
+- **everything, while a relief is at work** (section 5.4).
 - **otherwise nothing until two chunks are unused, and then all but one.** A long queue that
   is written out so writes the counter once for each chunk, and never holds two chunks unused.
 
@@ -188,33 +198,56 @@ that moves it to Closing (5.1): the whole of what the total counted for it leave
 
 ### 5.4 The relief takes credit back before it evicts
 
-Section 5.3 of the limits' design stands, with one step more. The first walk of a relief, the
-one that looks for the connection with the most bytes waiting, also reads each open
-connection's credit, one field, without its lock. For a connection that holds some, it takes
-that connection's lock and gives the credit back to the total. Then comes the check that was
-there: when the bytes fit now, or the requester no longer needs the room, nobody is evicted.
+Section 5.3 of the limits' design stands, with one step more: before a relief evicts anyone, it
+takes back the credit the open connections hold and do not use, and it sees to it that none
+comes into being behind it. A relief that evicted while a connection held unused credit would
+close a client for room the server has.
 
-- **Unused credit is taken back before anyone is evicted,** the requester's own too. The
-  relief evicts only when the total is short of what actually waits.
-- **Victims are chosen by the bytes that wait** (`QueuedBytesNow`), as before. The credit is
-  not in that figure, and the eviction's own check, under the victim's lock, is still that
-  something waits for it. A connection with nothing waiting holds no credit and is never
-  evicted.
-- **The read is of one field,** so it cannot mix two moments as the two counts of 5.3 can: a
-  credit read as 0 was 0 at that moment. What a connection takes after the walk has passed it
-  is taken from room that was there then.
-- **Credit leaves the total before the field is lowered.** A connection that gives credit back
-  takes it out of the total first, so the walk never reads as none credit the total still
-  counts: it reads the higher figure, takes that connection's lock, and finds what is left.
-  The bytes that are leaving a queue at that moment are another matter, and as they were
-  before credit: the queue shows them gone an instant before the total does (5.3: a figure may
-  be a moment late), and a relief that looks in that instant can evict for room that is on its
-  way. Closing that too needs the connection's counts written in a fixed order that another
-  core is sure to see, on the path of every message that leaves a queue; it is left as it was.
+- **No credit is made while a relief is at work.** The relief sets a flag in the counter before
+  its walk, and clears it when it ends, its evictions included. While the flag is set no chunk
+  is counted (5.2) and a connection keeps no credit for what leaves its queue (5.3): a
+  connection that queues again once the walk has passed it counts its new bytes alone. The flag
+  lies on the line every connection reads anyway (5.5).
+- **The walk reads each open connection's credit, one field, without its lock,** and takes the
+  lock only of a connection that shows some: under it, it gives the credit back and reads what
+  waits for that connection. The flag is written behind a full barrier, so the read is no
+  older than the flag.
+- **A credit read as 0 means that the connection holds none and comes to hold none until the
+  relief ends.** A connection can be in the middle of making credit when the relief begins, in
+  a hold of its lock that read the flag clear. So a connection that holds no credit shows that
+  it is about to before it reads the flag, in both places where credit comes from nothing:
+  - *before it asks for a chunk* (5.2), the field is set to a figure that is not 0;
+  - *before it keeps credit for what leaves its queue* (5.3), the field is set to what it would
+    keep;
+
+  and in both a full barrier follows, and only then is the flag read. Of the two, the
+  connection's write and read and the relief's, one sees the other: either the connection
+  finds the relief at work, and takes or keeps nothing, or the walk finds the field set, takes
+  the connection's lock, which waits for the hold to end, and takes back what it made. A
+  connection that holds credit already shows it, since an earlier hold of its lock left it
+  there.
+- **What leaves a connection's counts has left the total first.** Credit leaves the total
+  before the field is lowered, so the walk never reads as none credit the total still counts.
+  And bytes that leave a queue, to be written or dropped, leave the total, or become credit,
+  before the connection's counts show them gone, so the walk never finds a queue shorter than
+  what the total counts for it: a figure that is a moment late errs towards room that is
+  already there, and the eviction checks the queue again under its lock.
+- **Then comes the check that was there:** when the bytes fit now, or the requester no longer
+  needs the room, nobody is evicted. The unused credit has been taken back by then, the
+  requester's own too, so the relief evicts only when the total is short of what actually
+  waits.
+- **Victims are chosen by the bytes that wait** (`QueuedBytesNow`, or the figure read under the
+  lock for a connection that showed credit), as before. The credit is in neither, and the
+  eviction's own check, under the victim's lock, is still that something waits for it. A
+  connection with nothing waiting holds no credit and is never evicted.
 - **The walk costs one read more for each connection,** and a lock and an atomic add only for
-  those that hold credit. Near the cap that is the first relief alone: the total is scarce
+  those that show credit. Near the cap that is the first relief alone: the total is scarce
   then, no chunk is handed out and no credit kept (5.2, 5.3), so the reliefs that follow find
-  none.
+  none, and cost what they did before credit.
+- **A connection pays a barrier where its credit comes from nothing:** with the chunk it takes
+  when it falls behind, beside the compare-exchange it makes then anyway, and when it keeps
+  credit having used up exactly what it had. Not for a message its credit covers, and not near
+  the cap, where it asks for no chunk.
 - **A relief that only gives credit back is rare.** When the credit was the room, the total
   falls back to what waits, and chunks are handed out again only while an eighth of the limit
   stays free after them. Before the next such relief the bytes that wait have therefore grown
@@ -244,11 +277,12 @@ its unused credit. So:
 - **It is 0 when nothing waits anywhere,** since a connection with nothing waiting holds no
   credit.
 
-**Scarce.** The counter keeps one more thing: whether less than an eighth of the limit is
-free. It is written only when it changes, by a thread that changed the total, and lies with
-the limit on a line of its own: the total is 128 bytes behind the last of them, the longest
-cache line there is, and a test holds it there. So reading it costs a connection nothing while
-the total keeps away from the cap. Two threads that change the total at the same moment can
+**Scarce, and past the cap.** The counter keeps one more thing, in one byte: whether less than
+an eighth of the limit is free, and whether the total is past the limit, which what a resumed
+session brought can make it (5.6). It is written only when it changes, by a thread that changed
+the total, and lies with the limit and the relief's flag (5.4) on a line of its own: the total
+is 128 bytes behind the last of them, the longest cache line there is, and a test holds it
+there. So reading it costs a connection nothing while the total keeps away from the cap. Two threads that change the total at the same moment can
 come to record their changes in the other order, and the one that changed it first would then
 leave the flag wrong; near the cap it could stay wrong for as long as the connections queue
 out of credit they kept, since nothing changes the total then. So a thread that writes the
@@ -277,6 +311,19 @@ What an away session parks is outside the total, as before. What credit a sessio
   hold that moves it to Closing, though it keeps its queue until its run ends.
 - **When it parks, none,** since it has been Closing since.
 
+**While the total is past the cap, credit is not spent.** The other connections keep the credit
+they held when the session came back, and a connection that queued out of it would be refused
+nothing: what waits on all connections together would grow past the cap by more than the
+session brought, which the limits' design does not allow (its 5.2: until the total is back
+under, every charge goes to the relief). So a message or an answer that the connection's credit
+covers is refused as one the total has no room for is, while the total is past the limit, and
+asks the relief for room. The relief takes every connection's credit back (5.4), and evicts
+when what waits is still too much, as it does for a charge. The connection reads the counter's
+level for this (5.5), from the line it reads anyway, and the total itself only when the level
+says that it is past the limit, so that a level that is a change behind sends nobody to the
+relief for nothing. A send that read the level just before the session's bytes arrived came
+before them, and is counted as it would have been.
+
 ### 5.7 Cost
 
 **Without the option:** no atomic, and no instruction that was not there. The connection reads
@@ -289,10 +336,16 @@ on a 64-bit runtime, as it did. A test holds it there.
 **With the option, a message written at once:** nothing, as before. It never reaches the
 counter, and a connection with nothing waiting holds no credit to look at.
 
-**With the option, a message that waits:** a subtraction and a comparison under the lock the
-connection holds anyway, when its credit covers the message; one compare-exchange for each
-chunk otherwise. When it leaves the queue: an addition, a comparison, and a read of the
-counter's scarce flag; one atomic add for each chunk, and one when the queue has drained.
+**With the option, a message that waits:** a subtraction, a comparison and a read of the
+counter's level under the lock the connection holds anyway, when its credit covers the
+message; one compare-exchange for each chunk otherwise, behind a full barrier when the
+connection held no credit (5.4). When it leaves the queue: an addition, a comparison, and a
+read of the counter's level and of the relief's flag, two bytes of one line that is written
+only when one of them changes; one atomic add for each chunk, and one when the queue has
+drained; a barrier when credit is kept where none was held.
+
+**A relief** reads one field more of each connection, and takes the lock of those that show
+credit (5.4).
 
 **Near the cap** every message that waits is counted alone, as before.
 
@@ -300,8 +353,8 @@ counter's scarce flag; one atomic add for each chunk, and one when the queue has
 
 | Condition | Where |
 |---|---|
-| The memory bound holds; a chunk counts against the cap when it is taken | 5.2, 5.5: the total is never less than what waits, and a chunk is counted in the compare-exchange that takes it |
-| Unused credit is taken back before anyone is evicted | 5.4 |
+| The memory bound holds; a chunk counts against the cap when it is taken | 5.2, 5.5: the total is never less than what waits, and a chunk is counted in the compare-exchange that takes it; 5.6: credit is not spent while the total is past the cap |
+| Unused credit is taken back before anyone is evicted | 5.4: no credit is made while a relief is at work, and credit being made as it begins is shown to its walk first |
 | Victims are chosen by the bytes actually queued; a connection with nothing waiting is never evicted, whatever credit it holds | 5.4, and 5.1: it holds none |
 | Sessions: what credit a link holds on attach, on Closing, and when it parks | 5.6: none at each |
 | A closing connection leaves the total at once, with its unused credit | 5.3 |
@@ -341,6 +394,20 @@ The tests of the total's exactness say what the total promises now:
   right, whichever thread records its change last.
 - A release of more than an `int` holds takes that much away, and a connection that closes with
   that much waiting and credit together leaves the total empty.
+- The counter: a charge told to take no credit counts its bytes alone; while a relief is at
+  work no chunk is counted and nothing is kept of what leaves a queue, and both are again once
+  it has ended; the total is known to be past its limit exactly while it is.
+- A connection that queues again behind the relief's walk counts only its new bytes, and nobody
+  is evicted: the walk is held at the next connection's lock while the first queues.
+- While one thread makes a connection take a chunk where it held no credit, or keep credit
+  where it held none, 20,000 times, another begins reliefs, takes back what the connection
+  shows, and finds it without credit under its lock every time. Without either barrier, or
+  without the flag, it finds credit in every run.
+- With the total past its limit by what a resumed session brought, a delivery or an answer that
+  another connection's credit covers asks for room: the credit is taken back, the largest queue
+  is evicted, and what waits stays within the cap.
+
+Each of these fails with its part of the change taken out.
 
 The tests that put a charge into the total by hand, as one being made on another thread looks
 to the relief, now make it before they fill the queues: far from the cap a queue takes a chunk,
@@ -366,7 +433,18 @@ change, each pair in one session:
 - **A message written at once** reaches neither the counter nor the credit, on dedicated
   threads the same with the limit as without it.
 - **Under overload** (`TotalLimitOverloadBenchmarks`, both shapes and the one large queue) every
-  pair lies within its deviations.
+  pair of the first measurement lies within its deviations. Measured again after the second
+  review, on a machine that was less steady, the relief that evicts the one large queue was
+  level with `main` in one run and 14 to 45 % above it in three, as was the branch before
+  that review: not settled (the report, section 10).
+- **A relief that only takes credit back,** from 3,584 connections that hold a chunk each:
+  49 to 88 µs for the message that asks, where `main`, which has no credit and so room for
+  it, takes 1.3 to 2.0; the same 696 bytes allocated. Every connection stays (the report,
+  section 10).
+- **The shared topic with queues that fit the pool** (`OneTopic_PublishPooled`): 2 bytes
+  allocated for a delivery where the longer rounds allocate 7 to 78, on both sides; with all
+  64 behind 52 to 54 ns with the limit against 51 to 54 without it, where `main` takes 131
+  to 142 against 50 to 51.
 - **The broadcast benchmark itself** had to change on the way: with one round in an
   invocation it measured how long the thread pool takes to wake four threads, which differed
   between processes by more than the limit costs. An invocation is 8 rounds now, and the
@@ -394,6 +472,17 @@ change, each pair in one session:
    such a connection no memory: the object keeps its size, because the client's Receive
    Maximum gave up two bytes for it (5.7). The alternative, an object of its own that only a
    server with the option makes, costs every connection a reference, which is more.
+8. The relief's walk stays free of locks but for the connections that show credit, and a
+   connection shows credit before it takes or keeps any where it held none (5.4). The
+   alternative was measured first: a walk that takes the lock of every connection that holds
+   anything needs no barrier on the connection's side, and made a relief under overload cost
+   48 and 47 µs where `main` takes 28 and 26 with 1,024 queues, and 85 and 91 where it takes
+   56 and 52 with 4,096 (the report, section 10). The barrier is paid once for a chunk, beside
+   the compare-exchange that takes it.
+9. While the total is past the cap, a connection does not queue out of its credit (5.6): it
+   reads one byte more where it queues. The alternative, taking all credit back in the attach
+   that takes the total past the cap, costs the path nothing but walks every connection under
+   the registry's and the session's locks.
 
 ## 10. Found, and left as it was
 
@@ -405,3 +494,9 @@ written at once, and is left for a measurement of its own.
 **A clock that throws as a connection is moved to Closing** leaves what waited for it in the
 total, as the eviction's design found (its section 8). It now leaves the connection's credit
 there too. Not changed here.
+
+**A connection that is moving to Closing** changes its state before it takes what it counted
+out of the total, in one hold of its lock, as on `main`. A relief whose walk passes it between
+the two sees a total that is about to fall by what waited for it, and by its credit, and can
+evict for room that is on its way (5.4). The state cannot be changed second: the move can lose
+to another, and then nothing may have left the total. Not changed here.
