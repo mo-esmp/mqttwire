@@ -1,4 +1,5 @@
-﻿using Microsoft.AspNetCore.Http;
+﻿using System.Runtime.CompilerServices;
+using Microsoft.AspNetCore.Http;
 using MqttWire.Server;
 using MqttWire.Server.Internal;
 using MqttWire.Tests.Link;
@@ -38,6 +39,12 @@ public sealed class IdleCostTests
     /// The most an idle, connected connection may cost, in bytes.
     /// </summary>
     private const int MaxBytesPerConnection = 768;
+
+    /// <summary>
+    /// The most the connection object itself may take, in bytes: the 248 it takes on a 64-bit runtime, and took
+    /// before it kept its credit in the server's total (the design of credit in chunks, 5.7).
+    /// </summary>
+    private const int MaxConnectionObjectBytes = 248;
 
     /// <summary>
     /// The most times the measurement is taken; it stops at the first figure within the bound.
@@ -85,6 +92,28 @@ public sealed class IdleCostTests
         smallest.ShouldBeLessThanOrEqualTo(MaxBytesPerConnection,
             $"An idle connection cost {smallest} bytes (the smallest of {figures.Count} measurements: "
             + $"{string.Join(", ", figures)} bytes per connection); the bound is {MaxBytesPerConnection}.");
+    }
+
+    /// <summary>
+    /// Proves that the connection object itself is no larger than it was before it kept its credit in the server's
+    /// total, 248 bytes on a 64-bit runtime: a host that does not set
+    /// <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/> pays no memory for a field it never uses.
+    /// </summary>
+    [Fact]
+    public void Connection_ObjectItself_TakesNoMoreThanItDidBeforeItHeldCredit()
+    {
+        // Arrange: the first object of a type made this way costs the runtime allocations of its own.
+        _ = RuntimeHelpers.GetUninitializedObject(typeof(MqttWireConnection));
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        object connection = RuntimeHelpers.GetUninitializedObject(typeof(MqttWireConnection));
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        GC.KeepAlive(connection);
+
+        // Assert
+        bytes.ShouldBeGreaterThan(0);
+        bytes.ShouldBeLessThanOrEqualTo(MaxConnectionObjectBytes);
     }
 
     /// <summary>

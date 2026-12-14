@@ -217,9 +217,10 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// How many QoS 1 and 2 deliveries may be unacknowledged at once: the client's Receive Maximum, at most 256;
-    /// 256 when it sent none. Set by the connect phase.
+    /// 256 when it sent none. Set by the connect phase. Kept in the two bytes the Receive Maximum has on the wire,
+    /// so that the connection is no larger for <see cref="_creditBytes"/> than it was without it.
     /// </summary>
-    private int _clientWindow;
+    private ushort _clientWindow;
 
     /// <summary>
     /// The client's Maximum Packet Size, in bytes; <see cref="int.MaxValue"/> when it sent none or a larger one, and
