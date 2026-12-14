@@ -1,4 +1,5 @@
 ﻿using System.Reflection;
+using System.Runtime.InteropServices;
 using MqttWire.Server.Internal;
 
 namespace MqttWire.Tests.Server;
@@ -249,6 +250,47 @@ public sealed class OutgoingBudgetTests
         highest.ShouldBeLessThanOrEqualTo(Limit);
         budget.Total.ShouldBe(0);
     }
+
+    /// <summary>
+    /// Proves that the total shares its cache line with nothing, whatever the address of the object and with lines
+    /// of up to 128 bytes: every other field begins at least 128 bytes before it, counted from the 8 bytes the
+    /// field lies in, and the object ends at least 128 bytes after it begins.
+    /// </summary>
+    [Fact]
+    public void Total_AnyOtherField_NeverSharesItsCacheLine()
+    {
+        // Arrange
+        const int Line = 128;
+        const BindingFlags Fields = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        int size = typeof(OutgoingBudget).StructLayoutAttribute.ShouldNotBeNull().Size;
+        int total = OffsetOf(typeof(OutgoingBudget).GetField("_total", Fields).ShouldNotBeNull());
+
+        // Act
+        List<int> others = [];
+        foreach (FieldInfo field in typeof(OutgoingBudget).GetFields(Fields))
+        {
+            if (!string.Equals(field.Name, "_total", StringComparison.Ordinal))
+            {
+                others.Add(OffsetOf(field) & ~7);
+            }
+        }
+
+        // Assert
+        others.ShouldNotBeEmpty();
+        others.ShouldAllBe(offset => total - offset >= Line);
+        (size - total).ShouldBeGreaterThanOrEqualTo(Line);
+    }
+
+    /// <summary>
+    /// Reads where a field of a type with an explicit layout lies.
+    /// </summary>
+    /// <param name="field">
+    /// The field.
+    /// </param>
+    /// <returns>
+    /// The field's offset from the first field, in bytes.
+    /// </returns>
+    private static int OffsetOf(FieldInfo field) => field.GetCustomAttribute<FieldOffsetAttribute>().ShouldNotBeNull().Value;
 
     /// <summary>
     /// Sets a budget's total directly, to a figure no test could reach by charging bytes an int at a time.

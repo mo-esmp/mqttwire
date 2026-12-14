@@ -17,11 +17,12 @@ namespace MqttWire.Server.Internal;
 /// here.
 /// </summary>
 /// <remarks>
-/// The total sits alone on its cache line, 128 bytes from the start of the fields and 128 from their end, so that its
-/// writes never invalidate the line of another object's fields, nor that of this object's other fields, which every
-/// connection that queues reads and which change only when the total comes near the limit or leaves it again.
+/// The total sits alone on its cache line, 128 bytes after the last of the other fields and 128 from the end of the
+/// object, so that its writes never invalidate the line of another object's fields, nor that of this object's other
+/// fields, which every connection that queues reads and which change only when the total comes near the limit or
+/// leaves it again. 128 bytes, because that is the line of the processors that have the longest one.
 /// </remarks>
-[StructLayout(LayoutKind.Explicit, Size = 256)]
+[StructLayout(LayoutKind.Explicit, Size = 272)]
 internal sealed class OutgoingBudget
 {
     /// <summary>
@@ -54,7 +55,7 @@ internal sealed class OutgoingBudget
     /// <summary>
     /// The bytes counted now; changed only with atomic operations.
     /// </summary>
-    [FieldOffset(128)]
+    [FieldOffset(144)]
     private long _total;
 
     /// <summary>
