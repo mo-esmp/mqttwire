@@ -395,7 +395,7 @@ public sealed partial class MqttWireConnection
                 return MqttSendResult.Evicted;
             }
 
-            _waiting ??= budget is null ? _server.Pools.Waiting.Get() : RentWaitingOrRefund(charge);
+            _waiting ??= budget is null ? _server.Pools.Waiting.Get() : RentWaitingOrRefund(budget, charge);
             _waiting.Enqueue(delivery);
             _outgoingBytes += charge;
             return MqttSendResult.Taken;
@@ -410,6 +410,15 @@ public sealed partial class MqttWireConnection
     /// once for many of them; the missing bytes alone near the limit. Called in the hold of the send path's lock of
     /// a connection that is Active, on a server that has the total.
     /// </summary>
+    /// <remarks>
+    /// Two rules keep the server's relief exact (the design of credit in chunks, 5.4 and 5.6). The first bytes this
+    /// connection holds, with nothing of its own being written or waiting yet, are counted alone, without credit:
+    /// the relief's walk passes a connection that holds nothing without taking its lock, and so must be sure that
+    /// such a connection is not taking credit at that moment. And while the total is past its limit, which what a
+    /// resumed session brought can make it, bytes the credit covers are refused as bytes the total has no room for
+    /// are: the relief then takes every connection's credit back and makes the room, so that what waits on all
+    /// connections together grows no further past the limit.
+    /// </remarks>
     /// <param name="budget">
     /// The server's total.
     /// </param>
@@ -418,7 +427,8 @@ public sealed partial class MqttWireConnection
     /// </param>
     /// <returns>
     /// <see langword="true"/> when the bytes are counted; <see langword="false"/> when the total has no room for
-    /// what the credit does not cover, and nothing changed: the caller asks the server for room, outside the lock.
+    /// what the credit does not cover, or is past its limit, and nothing changed: the caller asks the server for
+    /// room, outside the lock.
     /// </returns>
     private bool TryUseCredit(OutgoingBudget budget, int bytes)
     {
@@ -426,13 +436,17 @@ public sealed partial class MqttWireConnection
         int credit = _creditBytes - bytes;
         if (credit < 0)
         {
-            int counted = budget.TryCharge(-credit);
+            int counted = budget.TryCharge(-credit, withCredit: _outgoingBytes != 0);
             if (counted == 0)
             {
                 return false;
             }
 
             credit += counted;
+        }
+        else if (budget.IsOverLimit)
+        {
+            return false;
         }
 
         _creditBytes = credit;
@@ -442,23 +456,27 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// Counts bytes that left the queue no more: they become credit again, and what of the credit this connection
     /// no longer needs goes back to the server's total (<see cref="OutgoingBudget.GetCreditToReturn"/>): all of it
-    /// when nothing waits any more or the total is near its limit, otherwise only what is beyond two chunks. Called
-    /// in the hold of the send path's lock of a connection that is not Closing, on a server that has the total, once
-    /// the connection's own counts have changed. The credit leaves the total before the field is lowered, so the
-    /// server's relief, which reads the field without this lock, never reads as none credit that the total still
-    /// counts: it reads the higher figure, takes this lock, and finds what is left.
+    /// when nothing waits any more, the total is near its limit or the server's relief is at work, otherwise only
+    /// what is beyond two chunks. Called in the hold of the send path's lock of a connection that is not Closing, on
+    /// a server that has the total. The credit leaves the total before the field is lowered, and the caller lowers
+    /// <see cref="_outgoingBytes"/> only after this (<see cref="UncountOutgoing"/>), so the server's relief, which
+    /// reads the two fields without this lock, never reads as nothing bytes that the total still counts: it reads
+    /// a higher figure, takes this lock, and finds what is left.
     /// </summary>
     /// <param name="budget">
     /// The server's total.
     /// </param>
     /// <param name="bytes">
-    /// The bytes that waited and do so no more: taken off the queue to be written, or dropped.
+    /// The bytes that waited and do so no more: taken off the queue to be written, dropped, or never added.
     /// </param>
-    private void ReturnCredit(OutgoingBudget budget, int bytes)
+    /// <param name="nothingWaits">
+    /// Whether nothing waits for the connection once these bytes do not.
+    /// </param>
+    private void ReturnCredit(OutgoingBudget budget, int bytes, bool nothingWaits)
     {
         Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
         long credit = (long)_creditBytes + bytes;
-        long returned = budget.GetCreditToReturn(credit, nothingWaits: _outgoingBytes == _writingBytes);
+        long returned = budget.GetCreditToReturn(credit, nothingWaits);
         budget.Release(returned);
 
         // What is kept is less than two chunks, whatever the two were together.
@@ -467,8 +485,12 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Rents the queue of waiting deliveries for a delivery whose bytes were counted out of this connection's credit,
-    /// and makes them credit again should the pool throw; called in the hold of <see cref="DecideDelivery"/>.
+    /// and counts them no more should the pool throw (<see cref="ReturnCredit"/>); called in the hold of
+    /// <see cref="DecideDelivery"/>, which rents only when no delivery waits.
     /// </summary>
+    /// <param name="budget">
+    /// The server's total.
+    /// </param>
     /// <param name="charge">
     /// The delivery's bytes.
     /// </param>
@@ -476,10 +498,10 @@ public sealed partial class MqttWireConnection
     /// The queue, empty.
     /// </returns>
     /// <exception cref="Exception">
-    /// The pool threw; nothing waits that did not, and the bytes are credit again, which the close that follows the
-    /// fault gives back to the server's total.
+    /// The pool threw; nothing waits that did not, and the bytes are credit again, or out of the server's total when
+    /// nothing else waits.
     /// </exception>
-    private WaitingDeliveries RentWaitingOrRefund(int charge)
+    private WaitingDeliveries RentWaitingOrRefund(OutgoingBudget budget, int charge)
     {
         try
         {
@@ -487,7 +509,7 @@ public sealed partial class MqttWireConnection
         }
         catch
         {
-            _creditBytes += charge;
+            ReturnCredit(budget, charge, nothingWaits: _outgoingBytes == _writingBytes);
             throw;
         }
     }
@@ -648,7 +670,7 @@ public sealed partial class MqttWireConnection
         _writingBytes = GetCharge(delivery);
         if (_server.OutgoingBudget is { } budget)
         {
-            ReturnCredit(budget, _writingBytes);
+            ReturnCredit(budget, _writingBytes, nothingWaits: _outgoingBytes == _writingBytes);
         }
     }
 
@@ -656,7 +678,9 @@ public sealed partial class MqttWireConnection
     /// Takes counted bytes away again, from this connection's count and, when the server has an
     /// <see cref="MqttWireServer.OutgoingBudget"/>, from what waits for it there (<see cref="ReturnCredit"/>). Called
     /// in the hold of the send path's lock of a connection that is not Closing: a Closing one left the server's total
-    /// whole when it began to close.
+    /// whole when it began to close. The bytes leave the server's total before they leave this connection's count:
+    /// the server's relief passes a connection whose count is 0 without taking its lock, and must not find it so
+    /// while the total still counts bytes of it.
     /// </summary>
     /// <param name="bytes">
     /// The bytes, at least 0.
@@ -664,11 +688,13 @@ public sealed partial class MqttWireConnection
     private void UncountOutgoing(int bytes)
     {
         Debug.Assert(_sendLock.IsHeldByCurrentThread, "The caller holds the send path's lock.");
-        _outgoingBytes -= bytes;
+        int outgoing = _outgoingBytes - bytes;
         if (_server.OutgoingBudget is { } budget)
         {
-            ReturnCredit(budget, bytes);
+            ReturnCredit(budget, bytes, nothingWaits: outgoing == _writingBytes);
         }
+
+        _outgoingBytes = outgoing;
     }
 
     /// <summary>
@@ -694,7 +720,9 @@ public sealed partial class MqttWireConnection
     /// </exception>
     private void AddAnswer(byte[] buffer, int size, bool isPingResp, bool endsIncomingPublish)
     {
-        Span<byte> room = _server.OutgoingBudget is null ? _control.Reserve(_server.Pool, size) : ReserveOrRefund(size);
+        Span<byte> room = _server.OutgoingBudget is { } budget
+            ? ReserveOrRefund(budget, size)
+            : _control.Reserve(_server.Pool, size);
         buffer.AsSpan(start: 0, size).CopyTo(room);
         _control.Commit(size, isPingResp, endsIncomingPublish);
         _outgoingBytes += size;
@@ -702,8 +730,12 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Reserves room for an answer in the control buffer, its bytes counted out of this connection's credit, and
-    /// makes them credit again should the pool throw; called in the hold of the send path's lock.
+    /// counts them no more should the pool throw (<see cref="ReturnCredit"/>); called in the hold of the send path's
+    /// lock.
     /// </summary>
+    /// <param name="budget">
+    /// The server's total.
+    /// </param>
     /// <param name="size">
     /// The answer's size in bytes.
     /// </param>
@@ -712,9 +744,9 @@ public sealed partial class MqttWireConnection
     /// </returns>
     /// <exception cref="Exception">
     /// The pool threw when the control buffer was rented or grown; nothing waits that did not, and the bytes are
-    /// credit again, which the close that follows the fault gives back to the server's total.
+    /// credit again, or out of the server's total when nothing else waits.
     /// </exception>
-    private Span<byte> ReserveOrRefund(int size)
+    private Span<byte> ReserveOrRefund(OutgoingBudget budget, int size)
     {
         try
         {
@@ -722,7 +754,7 @@ public sealed partial class MqttWireConnection
         }
         catch
         {
-            _creditBytes += size;
+            ReturnCredit(budget, size, nothingWaits: _outgoingBytes == _writingBytes);
             throw;
         }
     }

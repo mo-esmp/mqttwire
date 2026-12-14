@@ -802,6 +802,66 @@ public sealed class SessionTests
     }
 
     /// <summary>
+    /// Proves that a delivery or an answer that a connection's credit covers still asks for room while what a
+    /// resumed session brought has the total past its limit: the relief takes the credit back and evicts, so that
+    /// what waits on all connections together does not grow past the limit.
+    /// </summary>
+    /// <param name="answer">
+    /// Whether a SUBACK or a delivery asks for the last bytes.
+    /// </param>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resume_OtherLinkHasUnusedCredit_ReclaimsBeforeItQueuesMore(bool answer)
+    {
+        // Arrange
+        const int Limit = 65_536;
+        ServerHarness harness = CreateHarness(static options =>
+        {
+            options.MaxOutgoingBytes = Limit;
+            options.MaxTotalOutgoingBytes = Limit;
+        });
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection other = harness.Connect("other");
+        MqttWireConnection sender = other.Connection.ShouldNotBeNull();
+        other.Link.HoldWrites();
+        sender.TrySend(ServerHarness.Topic, ReadOnlyMemory<byte>.Empty, MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+        sender.TrySend(ServerHarness.Topic, new byte[5_000], MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+        sender.CreditBytesNow.ShouldBe(11_381);
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        first.Link.EndFromPeer();
+        await first.RunEnded();
+        int parked = answer ? Limit - 5_003 : 55_000;
+        handle.TrySend(ServerHarness.Topic, new byte[parked - 3], MqttQoS.AtLeastOnce).ShouldBe(MqttSendResult.Taken);
+        TestConnection resumed = harness.Accept();
+        resumed.Link.HoldWrites();
+        resumed.Deliver(ConnectFor(cleanStart: false));
+        budget.Total.ShouldBe(OutgoingBudget.ChunkBytes + (long)parked);
+        resumed.Connection.ShouldNotBeNull().QueuedBytesNow.ShouldBe(parked);
+
+        // Act
+        if (answer)
+        {
+            other.Deliver(ServerPackets.Subscribe);
+        }
+        else
+        {
+            sender.TrySend(ServerHarness.Topic, new byte[10_000], MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
+        }
+
+        // Assert
+        resumed.Link.IsAborted.ShouldBeTrue();
+        sender.StateNow.ShouldBe(ConnectionState.Active);
+        sender.QueuedBytesNow.ShouldBe(5_003 + (answer ? ServerPackets.SubAckGrantedQoS1.Length : 10_003));
+        budget.Total.ShouldBe((long)sender.QueuedBytesNow + sender.CreditBytesNow);
+        budget.Total.ShouldBeLessThanOrEqualTo((long)Limit);
+    }
+
+    /// <summary>
     /// Proves that the messages a session keeps for its deliveries in flight count in
     /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> when the link ends: a session that would park more ends
     /// with <see cref="MqttCloseReason.OutgoingLimitPassed"/> instead of being kept.

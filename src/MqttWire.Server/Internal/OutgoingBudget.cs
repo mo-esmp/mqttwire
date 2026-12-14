@@ -32,6 +32,22 @@ internal sealed class OutgoingBudget
     public const int ChunkBytes = 16_384;
 
     /// <summary>
+    /// The <see cref="_level"/> of a total that leaves an eighth of the limit free, or more.
+    /// </summary>
+    private const byte Roomy = 0;
+
+    /// <summary>
+    /// The <see cref="_level"/> of a total within an eighth of the limit.
+    /// </summary>
+    private const byte Scarce = 1;
+
+    /// <summary>
+    /// The <see cref="_level"/> of a total past the limit, which only what a resumed session brought makes it
+    /// (<see cref="ChargeOver"/>).
+    /// </summary>
+    private const byte Over = 2;
+
+    /// <summary>
     /// The most bytes the total may reach: <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/>.
     /// </summary>
     [FieldOffset(0)]
@@ -45,12 +61,21 @@ internal sealed class OutgoingBudget
     private readonly long _reserve;
 
     /// <summary>
-    /// Whether the total leaves less room than <see cref="_reserve"/>. Written only when it changes, by a thread
-    /// that changed the total, which then reads the total again (<see cref="NoteRoom"/>): while changes are being
-    /// made on other threads it may be a change behind, and once they have ended it is right.
+    /// How near the total is to the limit: <see cref="Roomy"/>, <see cref="Scarce"/> when it leaves less room than
+    /// <see cref="_reserve"/>, or <see cref="Over"/> when it is past the limit. Written only when it changes, by a
+    /// thread that changed the total, which then reads the total again (<see cref="NoteRoom"/>): while changes are
+    /// being made on other threads it may be a change behind, and once they have ended it is right.
     /// </summary>
     [FieldOffset(16)]
-    private volatile bool _scarce;
+    private volatile byte _level;
+
+    /// <summary>
+    /// Whether the server's relief is at work (<see cref="BeginRelief"/>): no chunk is counted then, and no
+    /// connection keeps credit, so that none comes into being behind the relief's walk. Written by the relief
+    /// alone, in the hold of its lock.
+    /// </summary>
+    [FieldOffset(17)]
+    private volatile bool _relieving;
 
     /// <summary>
     /// The bytes counted now; changed only with atomic operations.
@@ -82,14 +107,25 @@ internal sealed class OutgoingBudget
     public long Limit => _limit;
 
     /// <summary>
-    /// Gets a value indicating whether the total is within an eighth of the limit; a change behind at most while
-    /// the total is being changed on other threads, and right once those changes have ended. No chunk is counted
-    /// then, and a connection keeps no credit for what has left its queue
+    /// Gets a value indicating whether the total is within an eighth of the limit, or past it; a change behind at
+    /// most while the total is being changed on other threads, and right once those changes have ended. No chunk is
+    /// counted then, and a connection keeps no credit for what has left its queue
     /// (<see cref="GetCreditToReturn"/>), so that the total is what waits and no more, as it has to be where the
     /// limit decides. Read by every connection that takes a message off its queue, from a line that is written only
     /// when the value changes.
     /// </summary>
-    public bool IsScarce => _scarce;
+    public bool IsScarce => _level != Roomy;
+
+    /// <summary>
+    /// Gets a value indicating whether the total is past the limit now, which only what a resumed session brought
+    /// makes it (<see cref="ChargeOver"/>). A connection then counts nothing out of the credit it holds: what it
+    /// would queue asks the server's relief for room, as a charge does, so that what waits on all connections
+    /// together grows no further past the limit (the design of credit in chunks, 5.6). Read by every connection
+    /// that queues out of its credit, from the line that is written only when the level changes; only when that
+    /// says the total is past the limit is the total itself read, so that a level that is a change behind never
+    /// sends a connection to the relief for nothing.
+    /// </summary>
+    public bool IsOverLimit => _level == Over && Volatile.Read(ref _total) > _limit;
 
     /// <summary>
     /// Counts bytes, unless they would take the total past the limit, and with them, while the total is far from the
@@ -103,11 +139,18 @@ internal sealed class OutgoingBudget
     /// The bytes the connection is short of, more than 0 and at most
     /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>.
     /// </param>
+    /// <param name="withCredit">
+    /// Whether credit may be counted with the bytes. A connection says <see langword="false"/> for the first bytes
+    /// it holds, when nothing of its own is being written or waits yet: the server's relief passes a connection
+    /// that holds nothing without taking its lock, so such a connection takes no credit a walk could miss
+    /// (<see cref="BeginRelief"/>).
+    /// </param>
     /// <returns>
     /// The bytes counted: <see cref="ChunkBytes"/> or <paramref name="bytes"/>, whichever is more, far from the
-    /// limit; <paramref name="bytes"/> near it; 0 when they would have passed the limit, and nothing is counted.
+    /// limit, with credit allowed and no relief at work; otherwise <paramref name="bytes"/>; 0 when they would have
+    /// passed the limit, and nothing is counted.
     /// </returns>
-    public int TryCharge(int bytes)
+    public int TryCharge(int bytes, bool withCredit)
     {
         long total = Volatile.Read(ref _total);
         while (true)
@@ -121,7 +164,9 @@ internal sealed class OutgoingBudget
                 return 0;
             }
 
-            int counted = bytes < ChunkBytes && room - ChunkBytes >= _reserve ? ChunkBytes : bytes;
+            int counted = withCredit && bytes < ChunkBytes && room - ChunkBytes >= _reserve && !_relieving
+                ? ChunkBytes
+                : bytes;
             long seen = Interlocked.CompareExchange(ref _total, total + counted, total);
             if (seen == total)
             {
@@ -168,9 +213,9 @@ internal sealed class OutgoingBudget
 
     /// <summary>
     /// Tells how much of its unused credit a connection gives back when bytes have left its queue: all of it when
-    /// nothing waits for the connection any more, or when the total is scarce; otherwise nothing until two chunks
-    /// are unused, and then all but one, so that a long queue that is written out writes the total once for each
-    /// chunk and not once for each message.
+    /// nothing waits for the connection any more, when the total is scarce, or while the server's relief is at work
+    /// (<see cref="BeginRelief"/>); otherwise nothing until two chunks are unused, and then all but one, so that a
+    /// long queue that is written out writes the total once for each chunk and not once for each message.
     /// </summary>
     /// <param name="credit">
     /// The connection's unused credit, with the bytes that just left its queue: a 64-bit figure, since the two can
@@ -185,7 +230,7 @@ internal sealed class OutgoingBudget
     /// </returns>
     public long GetCreditToReturn(long credit, bool nothingWaits)
     {
-        if (nothingWaits || _scarce)
+        if (nothingWaits || _level != Roomy || _relieving)
         {
             return credit;
         }
@@ -219,25 +264,64 @@ internal sealed class OutgoingBudget
     public long GetShortfall(int bytes) => bytes - (_limit - Volatile.Read(ref _total));
 
     /// <summary>
-    /// Records whether a change of the total left it scarce, writing only when that differs from what is recorded,
-    /// so that the line every connection reads stays unwritten while the total keeps away from the limit. A thread
-    /// that writes reads the total again afterwards, behind a full barrier, and writes again should the total have
-    /// crossed back meanwhile: another thread that changed the total in between either saw this write, and records
-    /// its own change, or made its change before the second read here, which then records it. So a write that comes
-    /// late never stays: once the changes have ended, what is recorded is what the total is. The usual call, which
-    /// finds nothing to write, costs the one comparison.
+    /// Begins a relief: from here until <see cref="EndRelief"/> no chunk is counted (<see cref="TryCharge"/>) and no
+    /// connection keeps credit for what leaves its queue (<see cref="GetCreditToReturn"/>), so that the credit the
+    /// relief's walk takes back is all there is, and nobody is evicted for room that a connection took as credit
+    /// behind the walk. The write is followed by a full barrier, so what the walk reads of a connection afterwards
+    /// is no older than this: a connection that read the flag clear, and may still be making credit, had bytes of
+    /// its own counted before that read, which the walk then sees, and whose lock it takes and so waits for. Called
+    /// by the relief in the hold of its lock.
+    /// </summary>
+    public void BeginRelief()
+    {
+        _relieving = true;
+        Interlocked.MemoryBarrier();
+    }
+
+    /// <summary>
+    /// Ends the relief that <see cref="BeginRelief"/> began: chunks are counted and credit is kept again.
+    /// </summary>
+    public void EndRelief() => _relieving = false;
+
+    /// <summary>
+    /// Records how near a change of the total left it to the limit, writing only when that differs from what is
+    /// recorded, so that the line every connection reads stays unwritten while the total keeps away from the limit.
+    /// A thread that writes reads the total again afterwards, behind a full barrier, and writes again should the
+    /// total have crossed back meanwhile: another thread that changed the total in between either saw this write,
+    /// and records its own change, or made its change before the second read here, which then records it. So a
+    /// write that comes late never stays: once the changes have ended, what is recorded is what the total is. The
+    /// usual call, which finds nothing to write, costs the comparisons.
     /// </summary>
     /// <param name="room">
     /// The room the change left: the limit less the total it made.
     /// </param>
     private void NoteRoom(long room)
     {
-        bool scarce = room < _reserve;
-        while (_scarce != scarce)
+        byte level = GetLevel(room);
+        while (_level != level)
         {
-            _scarce = scarce;
+            _level = level;
             Interlocked.MemoryBarrier();
-            scarce = _limit - Volatile.Read(ref _total) < _reserve;
+            level = GetLevel(_limit - Volatile.Read(ref _total));
         }
+    }
+
+    /// <summary>
+    /// Tells the level of a total that leaves a given room.
+    /// </summary>
+    /// <param name="room">
+    /// The limit less the total; negative when the total is past the limit.
+    /// </param>
+    /// <returns>
+    /// <see cref="Over"/>, <see cref="Scarce"/> or <see cref="Roomy"/>.
+    /// </returns>
+    private byte GetLevel(long room)
+    {
+        if (room >= _reserve)
+        {
+            return Roomy;
+        }
+
+        return room < 0 ? Over : Scarce;
     }
 }

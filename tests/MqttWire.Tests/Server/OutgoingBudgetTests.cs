@@ -23,10 +23,10 @@ public sealed class OutgoingBudgetTests
         OutgoingBudget budget = new(limit: 100);
 
         // Act
-        int fits = budget.TryCharge(60);
-        int passes = budget.TryCharge(41);
+        int fits = budget.TryCharge(60, withCredit: true);
+        int passes = budget.TryCharge(41, withCredit: true);
         long afterRefusal = budget.Total;
-        int fitsExactly = budget.TryCharge(40);
+        int fitsExactly = budget.TryCharge(40, withCredit: true);
         budget.Release(30);
 
         // Assert
@@ -48,9 +48,9 @@ public sealed class OutgoingBudgetTests
         OutgoingBudget budget = new(limit: 1L << 30);
 
         // Act
-        int small = budget.TryCharge(100);
+        int small = budget.TryCharge(100, withCredit: true);
         long afterSmall = budget.Total;
-        int large = budget.TryCharge(OutgoingBudget.ChunkBytes + 1);
+        int large = budget.TryCharge(OutgoingBudget.ChunkBytes + 1, withCredit: true);
 
         // Assert
         small.ShouldBe(OutgoingBudget.ChunkBytes);
@@ -70,18 +70,104 @@ public sealed class OutgoingBudgetTests
         // Arrange: of 80 KiB, 10 KiB stay free of credit, so chunks are counted while 26 KiB of room are left.
         const long Limit = 81_920;
         OutgoingBudget budget = new(Limit);
-        budget.TryCharge((int)(Limit - (Limit / 8)) - OutgoingBudget.ChunkBytes).ShouldNotBe(0);
+        budget.TryCharge((int)(Limit - (Limit / 8)) - OutgoingBudget.ChunkBytes, withCredit: true).ShouldNotBe(0);
 
         // Act
-        int lastChunk = budget.TryCharge(100);
+        int lastChunk = budget.TryCharge(100, withCredit: true);
         bool scarceAfterTheChunk = budget.IsScarce;
-        int alone = budget.TryCharge(100);
+        int alone = budget.TryCharge(100, withCredit: true);
 
         // Assert
         lastChunk.ShouldBe(OutgoingBudget.ChunkBytes);
         scarceAfterTheChunk.ShouldBeFalse();
         alone.ShouldBe(100);
         budget.Total.ShouldBe(Limit - (Limit / 8) + 100);
+        budget.IsScarce.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a charge that is told to take no credit counts its own bytes and no more, however far the total
+    /// is from the limit: what a connection asks for the first bytes it holds.
+    /// </summary>
+    [Fact]
+    public void TryCharge_WithoutCredit_CountsTheBytesAlone()
+    {
+        // Arrange
+        OutgoingBudget budget = new(limit: 1L << 30);
+
+        // Act
+        int counted = budget.TryCharge(100, withCredit: false);
+
+        // Assert
+        counted.ShouldBe(100);
+        budget.Total.ShouldBe(100);
+    }
+
+    /// <summary>
+    /// Proves that no chunk is counted while the server's relief is at work, so that no credit comes into being
+    /// behind its walk, and that chunks are counted again once it has ended.
+    /// </summary>
+    [Fact]
+    public void TryCharge_ReliefAtWork_CountsNoChunkUntilItHasEnded()
+    {
+        // Arrange
+        OutgoingBudget budget = new(limit: 1L << 30);
+
+        // Act
+        budget.BeginRelief();
+        int during = budget.TryCharge(100, withCredit: true);
+        budget.EndRelief();
+        int after = budget.TryCharge(100, withCredit: true);
+
+        // Assert
+        during.ShouldBe(100);
+        after.ShouldBe(OutgoingBudget.ChunkBytes);
+        budget.Total.ShouldBe(100 + OutgoingBudget.ChunkBytes);
+    }
+
+    /// <summary>
+    /// Proves that a connection keeps no credit for what leaves its queue while the server's relief is at work,
+    /// and keeps it again once the relief has ended.
+    /// </summary>
+    [Fact]
+    public void GetCreditToReturn_ReliefAtWork_GivesEverythingBackUntilItHasEnded()
+    {
+        // Arrange
+        OutgoingBudget budget = new(limit: 1L << 30);
+
+        // Act
+        budget.BeginRelief();
+        long during = budget.GetCreditToReturn(500, nothingWaits: false);
+        budget.EndRelief();
+        long after = budget.GetCreditToReturn(500, nothingWaits: false);
+
+        // Assert
+        during.ShouldBe(500);
+        after.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the total is known to be past its limit exactly while it is: not at the limit itself, from the
+    /// moment a resumed session takes it past, and no more once enough has been released.
+    /// </summary>
+    [Fact]
+    public void IsOverLimit_ResumedSessionTakesTheTotalPastTheLimit_FollowsTheTotalThereAndBack()
+    {
+        // Arrange
+        OutgoingBudget budget = new(limit: 800);
+        budget.TryCharge(800, withCredit: true).ShouldBe(800);
+
+        // Act
+        bool atTheLimit = budget.IsOverLimit;
+        budget.ChargeOver(1);
+        bool pastTheLimit = budget.IsOverLimit;
+        budget.Release(1);
+        bool backAtTheLimit = budget.IsOverLimit;
+
+        // Assert
+        atTheLimit.ShouldBeFalse();
+        pastTheLimit.ShouldBeTrue();
+        backAtTheLimit.ShouldBeFalse();
         budget.IsScarce.ShouldBeTrue();
     }
 
@@ -96,9 +182,9 @@ public sealed class OutgoingBudgetTests
         OutgoingBudget budget = new(limit: 800);
 
         // Act
-        budget.TryCharge(700).ShouldBe(700);
+        budget.TryCharge(700, withCredit: true).ShouldBe(700);
         bool atTheEdge = budget.IsScarce;
-        budget.TryCharge(1).ShouldBe(1);
+        budget.TryCharge(1, withCredit: true).ShouldBe(1);
         bool pastTheEdge = budget.IsScarce;
         budget.Release(1);
         bool backAtTheEdge = budget.IsScarce;
@@ -128,7 +214,7 @@ public sealed class OutgoingBudgetTests
         const int Chunk = OutgoingBudget.ChunkBytes;
         OutgoingBudget plenty = new(limit: 1L << 30);
         OutgoingBudget scarce = new(limit: 800);
-        scarce.TryCharge(701).ShouldBe(701);
+        scarce.TryCharge(701, withCredit: true).ShouldBe(701);
 
         // Act
         long nothingWaits = plenty.GetCreditToReturn(500, nothingWaits: true);
@@ -219,7 +305,7 @@ public sealed class OutgoingBudgetTests
 
                 if (endsScarce)
                 {
-                    budget.TryCharge(Bytes).ShouldBe(Bytes);
+                    budget.TryCharge(Bytes, withCredit: true).ShouldBe(Bytes);
                 }
                 else
                 {
@@ -245,7 +331,7 @@ public sealed class OutgoingBudgetTests
                 }
                 else
                 {
-                    budget.TryCharge(Bytes).ShouldBe(Bytes);
+                    budget.TryCharge(Bytes, withCredit: true).ShouldBe(Bytes);
                 }
 
                 SpinWait wait = default;
@@ -284,9 +370,9 @@ public sealed class OutgoingBudgetTests
 
         // Act
         bool hasRoom = budget.HasRoom(100);
-        int passes = budget.TryCharge(100);
+        int passes = budget.TryCharge(100, withCredit: true);
         long afterRefusal = budget.Total;
-        int fitsExactly = budget.TryCharge(10);
+        int fitsExactly = budget.TryCharge(10, withCredit: true);
 
         // Assert
         hasRoom.ShouldBeFalse();
@@ -306,7 +392,7 @@ public sealed class OutgoingBudgetTests
     {
         // Arrange
         OutgoingBudget budget = new(100);
-        budget.TryCharge(60).ShouldBe(60);
+        budget.TryCharge(60, withCredit: true).ShouldBe(60);
         OutgoingBudget unbounded = new(long.MaxValue);
         SetTotal(unbounded, long.MaxValue - 10);
 
@@ -360,7 +446,7 @@ public sealed class OutgoingBudgetTests
             {
                 for (int round = 0; round < Rounds; round++)
                 {
-                    if (budget.TryCharge(600) != 0)
+                    if (budget.TryCharge(600, withCredit: true) != 0)
                     {
                         budget.Release(600);
                     }

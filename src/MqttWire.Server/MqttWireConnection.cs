@@ -180,7 +180,8 @@ public sealed partial class MqttWireConnection
     /// for it, so that what it queues next is counted without a write to that total. Always 0 on a server without
     /// the total, on a connection that is closing, and while nothing waits for the connection; otherwise at least 0
     /// and less than two chunks (<see cref="OutgoingBudget.ChunkBytes"/>). Guarded by <see cref="_sendLock"/>; read
-    /// without it by the server's relief (<see cref="CreditBytesNow"/>), which takes it back before it evicts anyone.
+    /// without it by the server's relief (<see cref="HoldsNothingNow"/>), which takes it back before it evicts
+    /// anyone.
     /// </summary>
     private int _creditBytes;
 
@@ -287,9 +288,9 @@ public sealed partial class MqttWireConnection
     /// <see cref="MqttWireServer.OutgoingBudget"/> counts: all but the delivery being written. Read without the send
     /// path's lock, from two fields that another thread may be changing, so it is a hint: a moment late, or mixing two
     /// moments, which may count the delivery being written or make it 0 or less. For the server's relief, which looks
-    /// for the connection that has the most waiting (<see cref="MqttWireServer.TryMakeRoom"/>), checks again under
-    /// the lock before it evicts (<see cref="TryBeginEvictionForServerTotal"/>), and reads
-    /// <see cref="GetQueuedBytes"/> when these figures say that nothing waits anywhere.
+    /// for the connections to evict after the largest (<see cref="MqttWireServer.TryMakeRoom"/>) and checks again
+    /// under the lock before it evicts (<see cref="TryBeginEvictionForServerTotal"/>); its first walk reads the
+    /// figure under the lock (<see cref="TakeBackCredit"/>).
     /// </summary>
     internal int QueuedBytesNow => Volatile.Read(ref _outgoingBytes) - Volatile.Read(ref _writingBytes);
 
@@ -321,46 +322,50 @@ public sealed partial class MqttWireConnection
     }
 
     /// <summary>
-    /// Gets the bytes that wait now, as <see cref="QueuedBytesNow"/> does but exactly: read in a hold of the send
-    /// path's lock, which waits for a change of the two counts in progress on another thread to end. For the walk of
-    /// the server's relief that follows one that found nothing waiting anywhere (<see cref="MqttWireServer.TryMakeRoom"/>);
-    /// called outside the lock.
-    /// </summary>
-    /// <returns>
-    /// The bytes waiting; 0 for a connection that is not open, which counts nothing in the server's total.
-    /// </returns>
-    internal int GetQueuedBytes()
-    {
-        lock (_sendLock)
-        {
-            return _state == ConnectionState.Active ? _outgoingBytes - _writingBytes : 0;
-        }
-    }
-
-    /// <summary>
     /// Gets the credit this connection holds and does not use now (<see cref="_creditBytes"/>), read without the
-    /// send path's lock: one field, so the figure is a moment late but never mixes two moments. When it is 0 the
-    /// connection held no credit at the moment it was read. For the server's relief, which takes the lock only of
-    /// the connections that hold some (<see cref="ReturnUnusedCredit"/>).
+    /// send path's lock: one field, so the figure is a moment late but never mixes two moments.
     /// </summary>
     internal int CreditBytesNow => Volatile.Read(ref _creditBytes);
 
     /// <summary>
-    /// Gives the credit this connection holds and does not use back to the server's total, in a hold of the send
-    /// path's lock: what the total counts for it then is what waits for it, and no more. For the server's relief,
+    /// Gets a value indicating whether this connection holds nothing now: no bytes being written or waiting
+    /// (<see cref="_outgoingBytes"/>) and no credit (<see cref="_creditBytes"/>), read in that order and without
+    /// the send path's lock. For the walk of the server's relief (<see cref="MqttWireServer.TryMakeRoom"/>), which
+    /// passes such a connection without taking its lock, once the relief has begun
+    /// (<see cref="OutgoingBudget.BeginRelief"/>): the server's total then counts nothing for it, and nothing it
+    /// does at that moment leaves it with credit. It takes credit only with bytes of its own already counted
+    /// (<see cref="TryUseCredit"/>), in an earlier hold of the lock, which this read then sees; it keeps credit only
+    /// while something waits for it; and what leaves its count has left the total first
+    /// (<see cref="UncountOutgoing"/>).
+    /// </summary>
+    internal bool HoldsNothingNow => Volatile.Read(ref _outgoingBytes) == 0 && Volatile.Read(ref _creditBytes) == 0;
+
+    /// <summary>
+    /// Gives the credit this connection holds and does not use back to the server's total, and tells what waits for
+    /// it, in one hold of the send path's lock, which waits for whatever another thread is doing to the connection's
+    /// counts to end: what the total counts for it then is what waits for it, and no more. For the server's relief,
     /// which takes back unused credit before it evicts anyone (<see cref="MqttWireServer.TryMakeRoom"/>); called
-    /// outside the lock. A connection that is closing has none: it gave it back in the hold that moved it.
+    /// outside the lock. The credit leaves the total before the field is lowered, as in <see cref="ReturnCredit"/>.
     /// </summary>
     /// <param name="budget">
     /// The server's total.
     /// </param>
-    internal void ReturnUnusedCredit(OutgoingBudget budget)
+    /// <returns>
+    /// The bytes waiting; 0 for a connection that is not open, which counts nothing in the server's total and holds
+    /// no credit: it gave both back in the hold that moved it to Closing.
+    /// </returns>
+    internal int TakeBackCredit(OutgoingBudget budget)
     {
         lock (_sendLock)
         {
-            int credit = _creditBytes;
+            if (_state != ConnectionState.Active)
+            {
+                return 0;
+            }
+
+            budget.Release(_creditBytes);
             _creditBytes = 0;
-            budget.Release(credit);
+            return _outgoingBytes - _writingBytes;
         }
     }
 
