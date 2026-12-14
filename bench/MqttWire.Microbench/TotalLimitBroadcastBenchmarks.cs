@@ -14,8 +14,12 @@ namespace MqttWire.Microbench;
 /// is counted in the server's total; the others are written at once and never counted. When a thread has published
 /// its messages it releases the held writes, which writes out what waited. In one shape each thread has a topic and
 /// subscribers of its own, so that the threads share nothing but the router's table and the server's total; in the
-/// other all four publish to one topic, and share its subscribers' locks as well. The limit, when set, is 1 GiB and
-/// never reached. The class is not sealed because BenchmarkDotNet generates a class that derives from it.
+/// other all four publish to one topic, and share its subscribers' locks as well. The one topic is measured twice:
+/// in rounds that leave 127 messages waiting for each subscriber that is behind, more than a queue of the server's
+/// pool holds, so that every round pays for queues that grow and are dropped (<see cref="OneTopic_Publish"/>); and
+/// in rounds of half as many, where 63 wait and the queues come from the pool and go back to it
+/// (<see cref="OneTopic_PublishPooled"/>). The limit, when set, is 1 GiB and never reached. The class is not sealed
+/// because BenchmarkDotNet generates a class that derives from it.
 /// </summary>
 /// <remarks>
 /// An invocation is <see cref="Rounds"/> rounds of that, not one. One round is about a tenth of a millisecond for
@@ -37,10 +41,15 @@ public class TotalLimitBroadcastBenchmarks
     private const int Subscribers = 64;
 
     /// <summary>
-    /// The messages each thread publishes in one round: with four threads on one topic, fewer wait for one
-    /// subscriber than the queue the server's pool keeps holds.
+    /// The messages each thread publishes in one round. The shared topic has 127 waiting per held subscriber,
+    /// so its queue grows past the pool's limit. The pooled case splits that round in two.
     /// </summary>
     private const int Publishes = 32;
+
+    /// <summary>
+    /// The messages each worker sends before a pooled drain. One of the 64 writes is held and 63 wait.
+    /// </summary>
+    private const int PooledPublishes = Publishes / 2;
 
     /// <summary>
     /// The rounds of one invocation: in each, writes are held, every thread publishes its messages, and the held
@@ -74,6 +83,11 @@ public class TotalLimitBroadcastBenchmarks
     private readonly ServerConnections.DiscardingLink[] _sharedLinks = new ServerConnections.DiscardingLink[Subscribers];
 
     /// <summary>
+    /// Subscribers whose concurrent publishes can hand the send path to a thread pool worker.
+    /// </summary>
+    private readonly MqttWireConnection[] _sharedConnections = new MqttWireConnection[Subscribers];
+
+    /// <summary>
     /// The topic all the threads publish to in the second shape, as the bytes of the packet.
     /// </summary>
     private readonly byte[] _sharedTopic = "broadcast/all"u8.ToArray();
@@ -102,6 +116,11 @@ public class TotalLimitBroadcastBenchmarks
     /// What one thread publishes to the one topic; set in [GlobalSetup].
     /// </summary>
     private Action<int> _publishShared = null!;
+
+    /// <summary>
+    /// The shorter batch for the shared topic, bound once in setup.
+    /// </summary>
+    private Action<int> _publishPooled = null!;
 
     /// <summary>
     /// What one thread releases of the one topic's held writes; set in [GlobalSetup].
@@ -148,6 +167,7 @@ public class TotalLimitBroadcastBenchmarks
         for (int i = 0; i < Subscribers; i++)
         {
             MqttWireConnection connection = _server.Connect($"all-{i}", out _sharedLinks[i]);
+            _sharedConnections[i] = connection;
             subscribed &= _router.Subscribe(connection, "broadcast/all", MqttQoS.AtMostOnce);
         }
 
@@ -157,10 +177,12 @@ public class TotalLimitBroadcastBenchmarks
         }
 
         _publishOwn = PublishOwn;
-        _publishShared = PublishShared;
+        _publishShared = _ => PublishShared(Publishes);
+        _publishPooled = _ => PublishShared(PooledPublishes);
         _releaseShared = ReleaseShared;
         Check(OwnTopics_Publish());
         Check(OneTopic_Publish());
+        Check(OneTopic_PublishPooled());
     }
 
     /// <summary>
@@ -194,21 +216,80 @@ public class TotalLimitBroadcastBenchmarks
     /// The number of deliveries taken.
     /// </returns>
     [Benchmark(OperationsPerInvoke = Workers * Rounds * Publishes * Subscribers)]
-    public int OneTopic_Publish()
+    public int OneTopic_Publish() => RunShared(_publishShared, Rounds);
+
+    /// <summary>
+    /// Publishes the same number of deliveries on one topic with 63 waiting for each held subscriber, so the
+    /// queue fits the pool when the writes drain. Each half round includes its own publish and release loops.
+    /// </summary>
+    /// <returns>
+    /// The number of deliveries taken.
+    /// </returns>
+    [Benchmark(OperationsPerInvoke = Workers * Rounds * Publishes * Subscribers)]
+    public int OneTopic_PublishPooled() => RunShared(_publishPooled, Rounds * 2);
+
+    /// <summary>
+    /// Holds writes until all workers have published a batch, then drains them before the next round.
+    /// </summary>
+    /// <param name="publish">
+    /// The batch each worker publishes.
+    /// </param>
+    /// <param name="rounds">
+    /// How many batches each worker publishes.
+    /// </param>
+    /// <returns>
+    /// The number of deliveries taken across all workers.
+    /// </returns>
+    private int RunShared(Action<int> publish, int rounds)
     {
         _taken = 0;
-        for (int round = 0; round < Rounds; round++)
+        for (int round = 0; round < rounds; round++)
         {
             for (int i = 0; i < Behind; i++)
             {
                 _sharedLinks[i].HoldNextWrite();
             }
 
-            Parallel.For(0, Workers, s_parallel, _publishShared);
+            Parallel.For(0, Workers, s_parallel, publish);
             Parallel.For(0, Workers, s_parallel, _releaseShared);
+
+            // Concurrent publishers can queue behind a fast write too. After the inline write limit its
+            // continuation runs on another thread. Never carry that work into the next round.
+            for (int i = Behind; i < Subscribers; i++)
+            {
+                if (_sharedConnections[i].GetCounts().IsWriting)
+                {
+                    WaitForDrain(_sharedConnections[i]);
+                }
+            }
         }
 
+        Check(_taken);
         return _taken;
+    }
+
+    /// <summary>
+    /// Waits for a handover on a subscriber whose link takes every write immediately.
+    /// </summary>
+    /// <param name="connection">
+    /// The subscriber with a write still in progress.
+    /// </param>
+    /// <exception cref="TimeoutException">
+    /// The worker failed to drain its queue.
+    /// </exception>
+    private static void WaitForDrain(MqttWireConnection connection)
+    {
+        long start = Environment.TickCount64;
+        SpinWait wait = default;
+        while (connection.GetCounts().IsWriting)
+        {
+            if (Environment.TickCount64 - start >= 30_000)
+            {
+                throw new TimeoutException("The shared subscriber's writes did not drain.");
+            }
+
+            wait.SpinOnce(sleep1Threshold: -1);
+        }
     }
 
     /// <summary>
@@ -247,13 +328,13 @@ public class TotalLimitBroadcastBenchmarks
     /// <summary>
     /// One thread's publishes of one round of <see cref="OneTopic_Publish"/>.
     /// </summary>
-    /// <param name="worker">
-    /// The thread's number; not used, since every thread publishes to the one topic.
+    /// <param name="messages">
+    /// How many messages this worker sends before the held writes are released.
     /// </param>
-    private void PublishShared(int worker)
+    private void PublishShared(int messages)
     {
         int taken = 0;
-        for (int i = 0; i < Publishes; i++)
+        for (int i = 0; i < messages; i++)
         {
             taken += _router.Publish(new MqttPublish(_sharedTopic, _payload, MqttQoS.AtMostOnce, retain: false));
         }
