@@ -588,7 +588,8 @@ public sealed class MqttWireServer
     /// that walk takes back the credit the open connections hold in the total and do not use (the design of credit
     /// in chunks), which is room the server has: when that is enough, nobody is evicted. From before that walk
     /// until the relief ends no connection takes or keeps credit (<see cref="OutgoingBudget.BeginRelief"/>), and
-    /// the walk takes the lock of every connection that holds anything, so that none is made behind it.
+    /// the walk takes the lock of every connection that shows credit, held or about to be, so that none is made
+    /// behind it.
     /// Otherwise it evicts the connection it found with <c>0x97</c>: in the usual case, one connection that holds most of the total,
     /// that is all, and nothing is rented or sorted. Only when the bytes still do not fit, and more connections have
     /// bytes waiting, does it walk again, into arrays from the shared pool as long as the connections the first walk
@@ -598,10 +599,11 @@ public sealed class MqttWireServer
     /// whether its message or answer would still wait (<see cref="MqttWireConnection.StillNeedsRoom"/>). The requester
     /// is one of the candidates, with what waits for it, not with the bytes it asks room for. A candidate whose queue
     /// has been written out since the walk is left open
-    /// (<see cref="MqttWireConnection.TryBeginEvictionForServerTotal"/>). The walk passes a connection that holds
-    /// nothing without its lock, and so may pass one whose first bytes are being counted at that moment; so a walk
-    /// that finds nothing waiting anywhere is not believed: the slots are walked again with every connection's lock
-    /// taken (<see cref="MqttWireConnection.TakeBackCredit"/>), which waits for such a change to end.
+    /// (<see cref="MqttWireConnection.TryBeginEvictionForServerTotal"/>). A walk reads the two counts of a
+    /// connection that shows no credit without its lock, and so may catch one between its two changes of them, where
+    /// what waits for it looks like nothing; so a walk that finds nothing waiting anywhere is not believed: the slots
+    /// are walked again with every connection's lock taken (<see cref="MqttWireConnection.TakeBackCredit"/>), which
+    /// waits for such a change to end.
     /// Only when that walk finds nothing either, with the total still short and the requester still in need, is the
     /// requester evicted, a connection with nothing waiting: the total is then in charges being made at that moment.
     /// One relief runs at a time, so two threads short of room for the same bytes never evict a connection each: the
@@ -703,8 +705,8 @@ public sealed class MqttWireServer
         int count = FindLargestQueue(budget, slots, everyLock: false, out MqttWireConnection? largest);
         if (count == 0 && !budget.HasRoom(bytes))
         {
-            // The total is short still, so something waits somewhere: a walk that saw nothing passed the connections
-            // that hold it while their first bytes were being counted. Under their locks the counts are whole.
+            // The total is short still, so something waits somewhere: a walk that saw nothing caught the connections
+            // that hold it in the middle of a change. Under their locks the counts are whole.
             count = FindLargestQueue(budget, slots, everyLock: true, out largest);
         }
 
@@ -735,12 +737,14 @@ public sealed class MqttWireServer
     /// Finds the open connection that has the most bytes waiting now, and counts those that have any, walking the
     /// slots without the registry's lock, as the sweep does, and renting nothing. On its way it takes back the credit
     /// each open connection holds in the server's total and does not use (the design of credit in chunks, 5.4): it
-    /// takes the lock of every connection that holds anything, bytes being written, bytes waiting or credit
-    /// (<see cref="MqttWireConnection.TakeBackCredit"/>), which waits for whatever that connection is doing to its
-    /// counts to end, and passes one that holds nothing with two reads (<see cref="MqttWireConnection.HoldsNothingNow"/>).
-    /// So once the walk has passed a connection, the total counts for it what waits for it and no more, until the
-    /// relief ends. A connection is chosen by the bytes that wait for it, never by its credit. Called by the relief
-    /// once it has begun (<see cref="OutgoingBudget.BeginRelief"/>).
+    /// reads the one field without the connection's lock (<see cref="MqttWireConnection.CreditBytesNow"/>) and takes
+    /// the lock only of a connection that shows some (<see cref="MqttWireConnection.TakeBackCredit"/>), which waits
+    /// for a chunk that connection is taking at that moment. A connection that shows none holds none, and comes to
+    /// hold none until the relief ends; so once the walk has passed a connection, the total counts for it what waits
+    /// for it and no more. A walk past connections that hold no credit, which is every walk near the limit but the
+    /// first, costs one read more for each than it did before credit. A connection is chosen by the bytes that wait
+    /// for it, never by its credit. Called by the relief once it has begun
+    /// (<see cref="OutgoingBudget.BeginRelief"/>).
     /// </summary>
     /// <param name="budget">
     /// The server's total, which the credit goes back to.
@@ -749,9 +753,10 @@ public sealed class MqttWireServer
     /// The registry's slots.
     /// </param>
     /// <param name="everyLock">
-    /// <see langword="false"/> to pass a connection that holds nothing without its lock; <see langword="true"/> to
-    /// take every open connection's lock, for the walk that follows one that found nothing waiting: a connection
-    /// whose first bytes were being counted as the first walk passed it then shows them.
+    /// <see langword="false"/> to read the counts of a connection that shows no credit without its lock
+    /// (<see cref="MqttWireConnection.QueuedBytesNow"/>): a figure may then be a moment late, or mix two moments and
+    /// be too low or too high, which the eviction checks again under the lock. <see langword="true"/> to take every
+    /// open connection's lock for its figure, for the walk that follows one that found nothing.
     /// </param>
     /// <param name="largest">
     /// The connection that has the most waiting, the first of them when several have as much; <see langword="null"/>
@@ -769,13 +774,14 @@ public sealed class MqttWireServer
         for (int i = 0; i < slots.Length; i++)
         {
             MqttWireConnection? connection = Volatile.Read(ref slots[i]);
-            if (connection is null || connection.StateNow != ConnectionState.Active
-                || (!everyLock && connection.HoldsNothingNow))
+            if (connection is null || connection.StateNow != ConnectionState.Active)
             {
                 continue;
             }
 
-            int bytes = connection.TakeBackCredit(budget);
+            int bytes = everyLock || connection.CreditBytesNow != 0
+                ? connection.TakeBackCredit(budget)
+                : connection.QueuedBytesNow;
             if (bytes <= 0)
             {
                 continue;

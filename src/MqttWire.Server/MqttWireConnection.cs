@@ -180,8 +180,9 @@ public sealed partial class MqttWireConnection
     /// for it, so that what it queues next is counted without a write to that total. Always 0 on a server without
     /// the total, on a connection that is closing, and while nothing waits for the connection; otherwise at least 0
     /// and less than two chunks (<see cref="OutgoingBudget.ChunkBytes"/>). Guarded by <see cref="_sendLock"/>; read
-    /// without it by the server's relief (<see cref="HoldsNothingNow"/>), which takes it back before it evicts
-    /// anyone.
+    /// without it by the server's relief (<see cref="CreditBytesNow"/>), which takes it back before it evicts
+    /// anyone. For that reader it is never 0 while the connection holds credit or is about to: within a hold of the
+    /// lock it is <see cref="AnnouncedCredit"/> from before a chunk is asked for until it is known what was counted.
     /// </summary>
     private int _creditBytes;
 
@@ -288,9 +289,10 @@ public sealed partial class MqttWireConnection
     /// <see cref="MqttWireServer.OutgoingBudget"/> counts: all but the delivery being written. Read without the send
     /// path's lock, from two fields that another thread may be changing, so it is a hint: a moment late, or mixing two
     /// moments, which may count the delivery being written or make it 0 or less. For the server's relief, which looks
-    /// for the connections to evict after the largest (<see cref="MqttWireServer.TryMakeRoom"/>) and checks again
-    /// under the lock before it evicts (<see cref="TryBeginEvictionForServerTotal"/>); its first walk reads the
-    /// figure under the lock (<see cref="TakeBackCredit"/>).
+    /// for the connection that has the most waiting (<see cref="MqttWireServer.TryMakeRoom"/>), checks again under
+    /// the lock before it evicts (<see cref="TryBeginEvictionForServerTotal"/>), and reads the figure under the lock
+    /// (<see cref="TakeBackCredit"/>) when these figures say that nothing waits anywhere. Bytes that are leaving
+    /// the queue leave the server's total first, so the figure never shows them gone while the total counts them.
     /// </summary>
     internal int QueuedBytesNow => Volatile.Read(ref _outgoingBytes) - Volatile.Read(ref _writingBytes);
 
@@ -323,29 +325,24 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Gets the credit this connection holds and does not use now (<see cref="_creditBytes"/>), read without the
-    /// send path's lock: one field, so the figure is a moment late but never mixes two moments.
+    /// send path's lock: one field, so the figure is a moment late but never mixes two moments. For the walk of the
+    /// server's relief (<see cref="MqttWireServer.TryMakeRoom"/>), which takes the lock only of the connections for
+    /// which this is not 0 (<see cref="TakeBackCredit"/>), once the relief has begun
+    /// (<see cref="OutgoingBudget.BeginRelief"/>). A 0 read then means that the connection holds no credit and
+    /// comes to hold none while the relief is at work: one that is about to hold credit where it held none shows a
+    /// figure here before it looks whether a relief is at work (<see cref="TryUseCredit"/>,
+    /// <see cref="ReturnCredit"/>), and credit leaves the server's total before this figure is lowered. While a
+    /// chunk is being asked for, the figure is <see cref="AnnouncedCredit"/>, not an amount.
     /// </summary>
     internal int CreditBytesNow => Volatile.Read(ref _creditBytes);
 
     /// <summary>
-    /// Gets a value indicating whether this connection holds nothing now: no bytes being written or waiting
-    /// (<see cref="_outgoingBytes"/>) and no credit (<see cref="_creditBytes"/>), read in that order and without
-    /// the send path's lock. For the walk of the server's relief (<see cref="MqttWireServer.TryMakeRoom"/>), which
-    /// passes such a connection without taking its lock, once the relief has begun
-    /// (<see cref="OutgoingBudget.BeginRelief"/>): the server's total then counts nothing for it, and nothing it
-    /// does at that moment leaves it with credit. It takes credit only with bytes of its own already counted
-    /// (<see cref="TryUseCredit"/>), in an earlier hold of the lock, which this read then sees; it keeps credit only
-    /// while something waits for it; and what leaves its count has left the total first
-    /// (<see cref="UncountOutgoing"/>).
-    /// </summary>
-    internal bool HoldsNothingNow => Volatile.Read(ref _outgoingBytes) == 0 && Volatile.Read(ref _creditBytes) == 0;
-
-    /// <summary>
     /// Gives the credit this connection holds and does not use back to the server's total, and tells what waits for
     /// it, in one hold of the send path's lock, which waits for whatever another thread is doing to the connection's
-    /// counts to end: what the total counts for it then is what waits for it, and no more. For the server's relief,
-    /// which takes back unused credit before it evicts anyone (<see cref="MqttWireServer.TryMakeRoom"/>); called
-    /// outside the lock. The credit leaves the total before the field is lowered, as in <see cref="ReturnCredit"/>.
+    /// counts to end, a chunk it is taking included: what the total counts for it then is what waits for it, and no
+    /// more. For the server's relief, which takes back unused credit before it evicts anyone
+    /// (<see cref="MqttWireServer.TryMakeRoom"/>); called outside the lock. The credit leaves the total before the
+    /// field is lowered, as in <see cref="ReturnCredit"/>.
     /// </summary>
     /// <param name="budget">
     /// The server's total.

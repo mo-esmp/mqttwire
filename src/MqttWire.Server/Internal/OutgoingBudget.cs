@@ -70,7 +70,7 @@ internal sealed class OutgoingBudget
     private volatile byte _level;
 
     /// <summary>
-    /// Whether the server's relief is at work (<see cref="BeginRelief"/>): no chunk is counted then, and no
+    /// Whether the server's relief is at work (<see cref="IsRelieving"/>): no chunk is counted then, and no
     /// connection keeps credit, so that none comes into being behind the relief's walk. Written by the relief
     /// alone, in the hold of its lock.
     /// </summary>
@@ -128,6 +128,15 @@ internal sealed class OutgoingBudget
     public bool IsOverLimit => _level == Over && Volatile.Read(ref _total) > _limit;
 
     /// <summary>
+    /// Gets a value indicating whether the server's relief is at work, between <see cref="BeginRelief"/> and
+    /// <see cref="EndRelief"/>. A connection that is about to hold credit where it held none shows that first, in
+    /// the field the relief's walk reads, and then reads this behind a full barrier: either it finds the relief at
+    /// work, and holds none, or the walk, which reads the connection's field behind the barrier of
+    /// <see cref="BeginRelief"/>, finds what it shows and takes it back under the connection's lock.
+    /// </summary>
+    public bool IsRelieving => _relieving;
+
+    /// <summary>
     /// Counts bytes, unless they would take the total past the limit, and with them, while the total is far from the
     /// limit, credit for what the connection queues next: a whole chunk in place of bytes that are less than one,
     /// when the chunk leaves an eighth of the limit free. The check and the add are one compare-exchange: bytes that
@@ -140,10 +149,9 @@ internal sealed class OutgoingBudget
     /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>.
     /// </param>
     /// <param name="withCredit">
-    /// Whether credit may be counted with the bytes. A connection says <see langword="false"/> for the first bytes
-    /// it holds, when nothing of its own is being written or waits yet: the server's relief passes a connection
-    /// that holds nothing without taking its lock, so such a connection takes no credit a walk could miss
-    /// (<see cref="BeginRelief"/>).
+    /// Whether credit may be counted with the bytes. A connection says <see langword="true"/> only when the
+    /// server's relief can see that it may come to hold credit: it holds some already, or has shown, behind a full
+    /// barrier, that it is about to (<see cref="IsRelieving"/>).
     /// </param>
     /// <returns>
     /// The bytes counted: <see cref="ChunkBytes"/> or <paramref name="bytes"/>, whichever is more, far from the
@@ -268,9 +276,9 @@ internal sealed class OutgoingBudget
     /// connection keeps credit for what leaves its queue (<see cref="GetCreditToReturn"/>), so that the credit the
     /// relief's walk takes back is all there is, and nobody is evicted for room that a connection took as credit
     /// behind the walk. The write is followed by a full barrier, so what the walk reads of a connection afterwards
-    /// is no older than this: a connection that read the flag clear, and may still be making credit, had bytes of
-    /// its own counted before that read, which the walk then sees, and whose lock it takes and so waits for. Called
-    /// by the relief in the hold of its lock.
+    /// is no older than this: a connection that read the flag clear, and may still be making credit, showed that
+    /// in its field before that read (<see cref="IsRelieving"/>), and the walk finds it there, takes that
+    /// connection's lock and so waits for it. Called by the relief in the hold of its lock.
     /// </summary>
     public void BeginRelief()
     {

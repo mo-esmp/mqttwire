@@ -771,11 +771,11 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
-    /// Proves that a relief whose walk reads a connection's counts in the middle of that connection's own change of
-    /// them, where what waits for it looks like nothing, does not take the walk's word that nothing waits anywhere and
-    /// evict the sender: it looks again under each connection's lock, and evicts the connection that holds the total.
-    /// The test holds that connection's lock with its counts as they are between the two statements that end a
-    /// write's count, and lets go once the sender's thread waits for the lock or has ended.
+    /// Proves that a relief whose walk reaches a connection in the middle of that connection's own change of its
+    /// counts, where the two read together say that nothing waits for it, does not evict the sender for it: the walk
+    /// reads what waits under the connection's lock, which waits for the change to end, and evicts the connection that
+    /// holds the total. The test holds that connection's lock with its counts as they are between the two statements
+    /// that end a write's count, and lets go once the sender's thread waits for the lock or has ended.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -1602,83 +1602,89 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
-    /// Proves that the relief's walk takes the lock of a connection that holds bytes and shows no credit, and so
-    /// waits for credit that connection is taking at that moment: a chunk that arrives on it while the walk waits
-    /// for its lock is taken back, and nobody is evicted for it.
+    /// Proves that a relief finds no credit on a connection once its walk has passed it, whatever the connection is
+    /// doing at that moment: while one thread makes a connection take a chunk where it held no credit, or keep
+    /// credit for what leaves its queue where it held none, another begins a relief, takes back what the
+    /// connection shows, as the walk does, and then finds the connection without credit under its lock, every time.
     /// </summary>
-    [Fact]
-    public void TrySend_ConnectionTakesCreditAsTheWalkReachesIt_GivesItBackBeforeAnyoneIsEvicted()
+    /// <param name="keepsCredit">
+    /// Whether the connection comes to hold credit by keeping it for a delivery that leaves its queue; otherwise by
+    /// taking a chunk.
+    /// </param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TrySend_ReliefBeginsWhileAConnectionMakesCredit_FindsNoneOnceItsWalkHasPassed(bool keepsCredit)
     {
         // Arrange
-        ServerHarness harness = CreateAtTheLimit();
-        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
-        TestConnection first = harness.Connect("a");
-        TestConnection second = harness.Connect("b");
-        TestConnection sender = harness.Connect("c");
-        Plug(first);
-        Plug(second);
-        Plug(sender);
-        Send(first, 5_000).ShouldBe(MqttSendResult.Taken);
-        MqttWireConnection passed = first.Connection.ShouldNotBeNull();
-        MqttWireConnection taking = second.Connection.ShouldNotBeNull();
-        Lock held = (Lock)PrivateField("_sendLock").GetValue(taking).ShouldNotBeNull();
-        MqttSendResult result = MqttSendResult.NotOpen;
-        Thread thread = new(() => result = Send(sender, 50_000));
-
-        // Act: b holds its plug and no credit when the walk reaches it. In the hold of b's lock the test does what a
-        // send that began before the relief would be doing there: it counts a chunk and makes it b's credit.
-        bool reached;
-        lock (held)
-        {
-            thread.Start();
-            reached = SpinWait.SpinUntil(() => passed.CreditBytesNow == 0, BoundedWaits.Limit);
-            budget.ChargeOver(OutgoingBudget.ChunkBytes);
-            PrivateField("_creditBytes").SetValue(taking, OutgoingBudget.ChunkBytes);
-        }
-
-        thread.JoinWithin("The sender asking for room");
-
-        // Assert: with the chunk left on b, 50,003 bytes more would not have fitted beside a's 5,003.
-        reached.ShouldBeTrue();
-        result.ShouldBe(MqttSendResult.Taken);
-        taking.CreditBytesNow.ShouldBe(0);
-        passed.StateNow.ShouldBe(ConnectionState.Active);
-        taking.StateNow.ShouldBe(ConnectionState.Active);
-        budget.Total.ShouldBe(5_000 + 50_000 + (2 * TopicBytes));
-    }
-
-    /// <summary>
-    /// Proves that the first bytes a connection holds are counted without credit: a message that waits behind an
-    /// answer being written, which is not counted, takes its own bytes from the total, and the next one a chunk. The
-    /// relief passes a connection that holds nothing without its lock, so such a connection must not be taking
-    /// credit.
-    /// </summary>
-    [Fact]
-    public void TrySend_FirstBytesTheConnectionHolds_AreCountedWithoutCredit()
-    {
-        // Arrange
+        const int Rounds = 20_000;
         ServerHarness harness = CreateAtTheLimit();
         OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
         TestConnection connection = harness.Connect("a");
         MqttWireConnection server = connection.Connection.ShouldNotBeNull();
-        connection.Link.HoldWrites();
-        connection.Deliver(ServerPackets.Subscribe);
-        long heldBefore = server.GetCounts().OutgoingBytes;
+        Lock sendLock = (Lock)PrivateField("_sendLock").GetValue(server).ShouldNotBeNull();
+
+        // Half a chunk with its topic: the first takes a chunk, the second uses it up, and the first to leave the
+        // queue is kept as credit where none was held.
+        byte[] half = new byte[(OutgoingBudget.ChunkBytes / 2) - TopicBytes];
+        byte[] small = new byte[100];
+        int missed = 0;
+        long walks = 0;
+        bool stop = false;
+        Thread relief = new(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                budget.BeginRelief();
+                if (server.CreditBytesNow != 0)
+                {
+                    _ = server.TakeBackCredit(budget);
+                }
+
+                lock (sendLock)
+                {
+                    if (server.CreditBytesNow != 0)
+                    {
+                        missed++;
+                    }
+                }
+
+                budget.EndRelief();
+                walks++;
+                Thread.SpinWait((int)(walks & 31));
+            }
+        });
 
         // Act
-        MqttSendResult first = Send(connection, 100);
-        long totalAfterTheFirst = budget.Total;
-        int creditAfterTheFirst = server.CreditBytesNow;
-        MqttSendResult second = Send(connection, 100);
+        relief.Start();
+        bool taken = true;
+        for (int round = 0; round < Rounds; round++)
+        {
+            connection.Link.HoldWrites();
+            taken &= server.TrySend(ServerHarness.Topic, ReadOnlyMemory<byte>.Empty, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+            if (keepsCredit)
+            {
+                taken &= server.TrySend(ServerHarness.Topic, half, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                taken &= server.TrySend(ServerHarness.Topic, half, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+            }
+            else
+            {
+                taken &= server.TrySend(ServerHarness.Topic, small, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+            }
+
+            connection.CompleteHeldWrites();
+            _ = connection.Link.TakeWritten();
+        }
+
+        Volatile.Write(ref stop, value: true);
+        relief.JoinWithin("The thread that begins the reliefs");
 
         // Assert
-        heldBefore.ShouldBe(0);
-        first.ShouldBe(MqttSendResult.Taken);
-        totalAfterTheFirst.ShouldBe(100 + TopicBytes);
-        creditAfterTheFirst.ShouldBe(0);
-        second.ShouldBe(MqttSendResult.Taken);
-        server.CreditBytesNow.ShouldBe(OutgoingBudget.ChunkBytes - 100 - TopicBytes);
-        budget.Total.ShouldBe(100 + TopicBytes + OutgoingBudget.ChunkBytes);
+        taken.ShouldBeTrue();
+        walks.ShouldBeGreaterThan(0);
+        missed.ShouldBe(0);
+        server.StateNow.ShouldBe(ConnectionState.Active);
+        budget.Total.ShouldBe(0);
     }
 
     /// <summary>
