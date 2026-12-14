@@ -9,9 +9,11 @@ namespace MqttWire.Microbench;
 /// fill the server's total to its limit of 64 KiB between them, and one message of 32 KiB to a connection whose write
 /// is also held has to evict half of them, largest first, to fit. In the second shape the small queues fill half the
 /// limit and one more connection the other half, so that evicting that one, the largest, is enough: the usual
-/// overload, one reader that has fallen far behind. Each invocation is that one message, on connections made afresh
-/// before it, since the evictions cannot be undone. The class is not sealed because BenchmarkDotNet generates a
-/// class that derives from it.
+/// overload, one reader that has fallen far behind. In the third the queues fill the limit as in the first and the
+/// message is one byte more than one of them holds, so that two of the many have to go: the relief that needs its
+/// array of unfinished evictions for one entry while its walk finds thousands of candidates. Each invocation is that
+/// one message, on connections made afresh before it, since the evictions cannot be undone. The class is not sealed
+/// because BenchmarkDotNet generates a class that derives from it.
 /// </summary>
 [MemoryDiagnoser]
 [InvocationCount(1)]
@@ -50,6 +52,12 @@ public class TotalLimitOverloadBenchmarks
     private byte[] _large = null!;
 
     /// <summary>
+    /// The payload of the message of the third shape, which counts one byte more than one small queue holds; set in
+    /// [GlobalSetup].
+    /// </summary>
+    private byte[] _twoQueues = null!;
+
+    /// <summary>
     /// The server and its connections of the coming invocation; set in [IterationSetup], before each.
     /// </summary>
     private ServerConnections _server = null!;
@@ -67,14 +75,14 @@ public class TotalLimitOverloadBenchmarks
 
     /// <summary>
     /// Gets or sets how many connections have a message waiting, and so how many small queues fill the limit; half of
-    /// them are evicted.
+    /// them are evicted in the first shape, two in the third.
     /// </summary>
     [Params(1_024, 4_096)]
     public int Queues { get; set; }
 
     /// <summary>
-    /// Makes the payloads and the topic, and checks that the large message is taken once the room is made, since one
-    /// that was not would pass for a fast one.
+    /// Makes the payloads and the topic, and checks that each shape's message is taken once the room is made, since
+    /// one that was not would pass for a fast one.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// A message was not taken.
@@ -86,8 +94,12 @@ public class TotalLimitOverloadBenchmarks
         _small = new byte[(Limit / Queues) - 1];
         _smaller = new byte[(Limit / 2 / Queues) - 1];
         _large = new byte[AskedFor - 1];
+        _twoQueues = new byte[Limit / Queues];
         Fill();
         Check(TrySend_EvictsHalfTheQueues());
+        Drain();
+        Fill();
+        Check(TrySend_EvictsTwoOfTheQueues());
         Drain();
         FillWithOneLargeQueue();
         Check(TrySend_EvictsTheOneLargeQueue());
@@ -101,7 +113,7 @@ public class TotalLimitOverloadBenchmarks
     /// <exception cref="InvalidOperationException">
     /// A message was not taken, or the total is not at its limit.
     /// </exception>
-    [IterationSetup(Target = nameof(TrySend_EvictsHalfTheQueues))]
+    [IterationSetup(Target = nameof(TrySend_EvictsHalfTheQueues) + "," + nameof(TrySend_EvictsTwoOfTheQueues))]
     public void Fill() => Fill(_small, withOneLargeQueue: false);
 
     /// <summary>
@@ -123,6 +135,16 @@ public class TotalLimitOverloadBenchmarks
     /// </returns>
     [Benchmark]
     public MqttSendResult TrySend_EvictsHalfTheQueues() => _sender.TrySend(_topic, _large, MqttQoS.AtMostOnce);
+
+    /// <summary>
+    /// Sends the message that needs the room of two of the many queues: it evicts two connections, then waits behind
+    /// the sender's write.
+    /// </summary>
+    /// <returns>
+    /// What <c>TrySend</c> answered: <see cref="MqttSendResult.Taken"/>.
+    /// </returns>
+    [Benchmark]
+    public MqttSendResult TrySend_EvictsTwoOfTheQueues() => _sender.TrySend(_topic, _twoQueues, MqttQoS.AtMostOnce);
 
     /// <summary>
     /// Sends the message that has to make room where one connection holds half the total: it evicts that one, then

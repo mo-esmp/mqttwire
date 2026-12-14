@@ -28,6 +28,13 @@ internal sealed class CountingTimeProvider(FakeTimeProvider inner) : TimeProvide
     private int _timestampsLeft;
 
     /// <summary>
+    /// Gets or sets what every call of <see cref="GetTimestamp"/> calls first, on the caller's thread and in
+    /// whatever lock the caller holds, or <see langword="null"/>: a test's way into the moment a timestamp is read,
+    /// such as the stamp of a connection's move to Closing. A callback that is to run once clears this itself.
+    /// </summary>
+    public Action? ReadingTimestamp { get; set; }
+
+    /// <summary>
     /// Gets the frequency of <see cref="GetTimestamp"/>, the fake clock's.
     /// </summary>
     public override long TimestampFrequency => inner.TimestampFrequency;
@@ -84,7 +91,7 @@ internal sealed class CountingTimeProvider(FakeTimeProvider inner) : TimeProvide
 
     /// <summary>
     /// Gets the current timestamp from the fake clock, unless this is the call chosen by
-    /// <see cref="ThrowOnTimestamp"/>.
+    /// <see cref="ThrowOnTimestamp"/>; <see cref="ReadingTimestamp"/> is called first.
     /// </summary>
     /// <returns>
     /// The fake clock's timestamp.
@@ -94,6 +101,7 @@ internal sealed class CountingTimeProvider(FakeTimeProvider inner) : TimeProvide
     /// </exception>
     public override long GetTimestamp()
     {
+        ReadingTimestamp?.Invoke();
         if (Volatile.Read(ref _timestampsLeft) > 0 && Interlocked.Decrement(ref _timestampsLeft) == 0)
         {
             throw new InvalidOperationException("The clock failed.");

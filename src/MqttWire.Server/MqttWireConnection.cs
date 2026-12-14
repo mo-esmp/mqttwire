@@ -276,8 +276,8 @@ public sealed partial class MqttWireConnection
     /// path's lock, from two fields that another thread may be changing, so it is a hint: a moment late, or mixing two
     /// moments, which may count the delivery being written or make it 0 or less. For the server's relief, which looks
     /// for the connection that has the most waiting (<see cref="MqttWireServer.TryMakeRoom"/>), checks again under
-    /// the lock before it evicts (<see cref="TryEvictForServerTotal"/>), and reads <see cref="GetQueuedBytes"/> when
-    /// these figures say that nothing waits anywhere.
+    /// the lock before it evicts (<see cref="TryBeginEvictionForServerTotal"/>), and reads
+    /// <see cref="GetQueuedBytes"/> when these figures say that nothing waits anywhere.
     /// </summary>
     internal int QueuedBytesNow => Volatile.Read(ref _outgoingBytes) - Volatile.Read(ref _writingBytes);
 

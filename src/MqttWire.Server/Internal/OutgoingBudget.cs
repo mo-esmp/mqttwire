@@ -127,4 +127,17 @@ internal sealed class OutgoingBudget
     /// which never overflows.
     /// </returns>
     public bool HasRoom(int bytes) => bytes <= _limit - Volatile.Read(ref _total);
+
+    /// <summary>
+    /// Tells how many bytes are missing now for bytes to fit, without counting them: what a relief has still to
+    /// take out of the total.
+    /// </summary>
+    /// <param name="bytes">
+    /// The bytes.
+    /// </param>
+    /// <returns>
+    /// By how much the total and the bytes together pass the limit; zero or less when they fit
+    /// (<see cref="HasRoom"/>). Computed from the room left, which never overflows.
+    /// </returns>
+    public long GetShortfall(int bytes) => bytes - (_limit - Volatile.Read(ref _total));
 }

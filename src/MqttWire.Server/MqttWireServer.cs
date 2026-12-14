@@ -45,8 +45,10 @@ public sealed class MqttWireServer
     private long _lastSweepTicks;
 
     /// <summary>
-    /// The lock under which <see cref="TryMakeRoom"/> evicts, so that two threads short of room for the same bytes
-    /// never evict a connection each.
+    /// The lock under which <see cref="TryMakeRoom"/> chooses whom to evict and moves each to Closing, so that two
+    /// threads short of room for the same bytes never evict a connection each. Nothing is logged, returned to a pool
+    /// or handed to a link under it: the evictions are finished by the thread that asked, once it has released the
+    /// lock and decided again on what it asked room for.
     /// </summary>
     private readonly Lock _reliefGate = new();
 
@@ -586,11 +588,12 @@ public sealed class MqttWireServer
     /// that is all, and nothing is rented or sorted. Only when the bytes still do not fit, and more connections have
     /// bytes waiting, does it walk again, into arrays from the shared pool as long as the connections the first walk
     /// counted, and evict those largest first (<see cref="EvictLargestFirst"/>), until the bytes fit, or until the
-    /// requester no longer needs to queue them: each eviction takes the waiting bytes out of the total in that close,
-    /// and before each the requester is asked again, under its lock, whether its message or answer would still wait
-    /// (<see cref="MqttWireConnection.StillNeedsRoom"/>). The requester is one of the candidates, with what waits for
-    /// it, not with the bytes it asks room for. A candidate whose queue has been written out since the walk is left
-    /// open (<see cref="MqttWireConnection.TryEvictForServerTotal"/>). A walk reads each connection's two counts
+    /// requester no longer needs to queue them: each eviction takes the waiting bytes out of the total in the hold
+    /// that moves the evicted connection to Closing, and before each the requester is asked again, under its lock,
+    /// whether its message or answer would still wait (<see cref="MqttWireConnection.StillNeedsRoom"/>). The requester
+    /// is one of the candidates, with what waits for it, not with the bytes it asks room for. A candidate whose queue
+    /// has been written out since the walk is left open
+    /// (<see cref="MqttWireConnection.TryBeginEvictionForServerTotal"/>). A walk reads each connection's two counts
     /// without its lock, and so may catch one between its two changes of them, where what waits for it looks like
     /// nothing; so a walk that finds nothing waiting anywhere is not believed: the slots are walked again with each
     /// connection's lock taken (<see cref="MqttWireConnection.GetQueuedBytes"/>), which waits for such a change to end.
@@ -600,6 +603,17 @@ public sealed class MqttWireServer
     /// second finds the room the first made. Called outside every connection's lock and the registry's; an eviction
     /// takes the evicted connection's lock and calls no code of the host's.
     /// </summary>
+    /// <remarks>
+    /// An eviction is made here by half (the design of the eviction outside the relief lock): the move to Closing,
+    /// which is what makes the room. The other half of each, its log line, the buffers that go back to their pools
+    /// and the abort of its link or its DISCONNECT, is left in <paramref name="evictions"/> for the caller, so that
+    /// the threads that wait for the relief's lock meanwhile wait for no link. The caller finishes them
+    /// (<see cref="PendingEvictions.Finish"/>) outside every lock, once it has decided again on what it asked room
+    /// for, so that the room is taken by the message it was made for before this thread spends time on links; a
+    /// caller that finds the total short again at that decision asks again first, with what this call began still
+    /// in <paramref name="evictions"/>. It finishes them whatever is thrown here or there, since a connection moved
+    /// to Closing does not end before its abort has been issued.
+    /// </remarks>
     /// <param name="requester">
     /// The connection that asks for room.
     /// </param>
@@ -610,11 +624,20 @@ public sealed class MqttWireServer
     /// <param name="deliveryQoS">
     /// The QoS of the delivery that asks, or <see langword="null"/> for an answer of the read path.
     /// </param>
+    /// <param name="evictions">
+    /// Where the evictions begun here are kept for the caller to finish, behind those an earlier call for the same
+    /// message or answer left in it. The requester's own is among them when the result is <see langword="false"/>.
+    /// </param>
     /// <returns>
     /// <see langword="true"/> when the requester is to decide again: there may be room now, or it may not need it any
     /// more; <see langword="false"/> when the requester itself was evicted.
     /// </returns>
-    internal bool TryMakeRoom(MqttWireConnection requester, int bytes, MqttQoS? deliveryQoS)
+    /// <exception cref="Exception">
+    /// The clock threw as a connection was moved to Closing, or the shared pool had no array. The evictions begun
+    /// before that are in <paramref name="evictions"/>, for the caller to finish all the same.
+    /// </exception>
+    internal bool TryMakeRoom(MqttWireConnection requester, int bytes, MqttQoS? deliveryQoS,
+        ref PendingEvictions evictions)
     {
         // Only a connection of a server with the limit set is ever refused a charge, and so asks.
         OutgoingBudget budget = OutgoingBudget!;
@@ -642,12 +665,11 @@ public sealed class MqttWireServer
             if (largest is null)
             {
                 // Nothing waits anywhere, under the locks either: the total is in charges being made now.
-                requester.BeginClose(CloseCause.ServerOutgoingLimitPassed, MqttReasonCode.QuotaExceeded,
-                    reasonString: null);
+                _ = evictions.TryBegin(requester, onlyWithQueuedBytes: false);
                 return false;
             }
 
-            if (largest.TryEvictForServerTotal() && ReferenceEquals(largest, requester))
+            if (evictions.TryBegin(largest, onlyWithQueuedBytes: true) && ReferenceEquals(largest, requester))
             {
                 return false;
             }
@@ -655,7 +677,7 @@ public sealed class MqttWireServer
             // With one queue found, or the room made, or the need gone, the requester decides again, and asks again
             // if it is still short; the arrays are rented only for a relief that has to evict more than one.
             return count == 1 || budget.HasRoom(bytes) || !requester.StillNeedsRoom(deliveryQoS)
-                || EvictLargestFirst(budget, requester, bytes, deliveryQoS, slots, count - 1);
+                || EvictLargestFirst(budget, requester, bytes, deliveryQoS, slots, count - 1, ref evictions);
         }
     }
 
@@ -717,7 +739,11 @@ public sealed class MqttWireServer
     /// lock by <see cref="TryMakeRoom"/>. The arrays are rented for the connections the first walk counted, not for
     /// the slots, and only the entries written are cleared before the connections' array goes back. Should more
     /// connections have bytes waiting by now than the arrays hold, the walk stops when they are full, and the
-    /// connections it did not reach are left for the next relief: the requester asks again if it is still short.
+    /// connections it did not reach are left for the next relief: the requester asks again if it is still short. An
+    /// eviction here is its first half only, as in <see cref="TryMakeRoom"/>; for those it begins,
+    /// <paramref name="evictions"/> rents a third array, which outlives the lock, with room for as many of the
+    /// largest queues as cover what is still missing once they are sorted (<see cref="CountToCover"/>), not for
+    /// every connection the walk found.
     /// </summary>
     /// <param name="budget">
     /// The server's total.
@@ -737,11 +763,18 @@ public sealed class MqttWireServer
     /// <param name="expected">
     /// How many connections the first walk left with bytes waiting, at least 1: the least the arrays hold.
     /// </param>
+    /// <param name="evictions">
+    /// Where the evictions begun here are kept, behind the one the relief began with and those before it.
+    /// </param>
     /// <returns>
     /// <see langword="true"/> when the requester is to decide again; <see langword="false"/> when it was evicted.
     /// </returns>
+    /// <exception cref="Exception">
+    /// The clock threw as a connection was moved to Closing, or the shared pool had no array; the evictions begun
+    /// before that stay in <paramref name="evictions"/>.
+    /// </exception>
     private static bool EvictLargestFirst(OutgoingBudget budget, MqttWireConnection requester, int bytes,
-        MqttQoS? deliveryQoS, MqttWireConnection?[] slots, int expected)
+        MqttQoS? deliveryQoS, MqttWireConnection?[] slots, int expected, ref PendingEvictions evictions)
     {
         MqttWireConnection[] candidates = ArrayPool<MqttWireConnection>.Shared.Rent(expected);
         int[] queued = ArrayPool<int>.Shared.Rent(expected);
@@ -750,8 +783,25 @@ public sealed class MqttWireServer
         {
             CollectQueues(slots, candidates, queued, ref count);
 
+            if (count == 0)
+            {
+                // Every queue the first walk counted has been written out since: nothing to evict, or to rent for.
+                return true;
+            }
+
             // Ascending, so the largest is last; the sort allocates nothing for arrays of value keys.
             Array.Sort(queued, candidates, index: 0, count);
+
+            // Room for as many of the largest as cover what is missing now, not for every candidate: a relief that
+            // evicts two of thousands is not to rent, or to allocate under this lock, an array for them all. The
+            // figures are those of the walk; should a queue have emptied since, the next is begun all the same.
+            long shortfall = budget.GetShortfall(bytes);
+            if (shortfall <= 0)
+            {
+                return true;
+            }
+
+            evictions.Reserve(CountToCover(queued.AsSpan(start: 0, count), shortfall));
             for (int i = count - 1; i >= 0; i--)
             {
                 if (budget.HasRoom(bytes) || !requester.StillNeedsRoom(deliveryQoS))
@@ -760,7 +810,7 @@ public sealed class MqttWireServer
                 }
 
                 MqttWireConnection candidate = candidates[i];
-                if (candidate.TryEvictForServerTotal() && ReferenceEquals(candidate, requester))
+                if (evictions.TryBegin(candidate, onlyWithQueuedBytes: true) && ReferenceEquals(candidate, requester))
                 {
                     return false;
                 }
@@ -777,6 +827,33 @@ public sealed class MqttWireServer
             ArrayPool<MqttWireConnection>.Shared.Return(candidates);
             ArrayPool<int>.Shared.Return(queued);
         }
+    }
+
+    /// <summary>
+    /// Counts how many of the largest queues a relief has to evict for the bytes that are missing, by the figures
+    /// of its walk: what its array of unfinished evictions is rented for.
+    /// </summary>
+    /// <param name="ascending">
+    /// The bytes waiting for each candidate, in ascending order.
+    /// </param>
+    /// <param name="shortfall">
+    /// The bytes that are missing.
+    /// </param>
+    /// <returns>
+    /// How many values, taken from the largest down, add up to <paramref name="shortfall"/> at least; all of them
+    /// when together they do not; 0 when nothing is missing.
+    /// </returns>
+    internal static int CountToCover(ReadOnlySpan<int> ascending, long shortfall)
+    {
+        long covered = 0;
+        int count = 0;
+        for (int i = ascending.Length - 1; i >= 0 && covered < shortfall; i--)
+        {
+            covered += ascending[i];
+            count++;
+        }
+
+        return count;
     }
 
     /// <summary>
