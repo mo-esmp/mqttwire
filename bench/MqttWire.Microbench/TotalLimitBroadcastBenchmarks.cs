@@ -17,6 +17,12 @@ namespace MqttWire.Microbench;
 /// other all four publish to one topic, and share its subscribers' locks as well. The limit, when set, is 1 GiB and
 /// never reached. The class is not sealed because BenchmarkDotNet generates a class that derives from it.
 /// </summary>
+/// <remarks>
+/// An invocation is <see cref="Rounds"/> rounds of that, not one. One round is about a tenth of a millisecond for
+/// each thread, which is what the thread pool takes to wake the threads: an invocation of one round measured the
+/// pool as much as the server, and differed from one process to the next by more than the limit costs (the report
+/// of issue #72, section 3).
+/// </remarks>
 [MemoryDiagnoser]
 public class TotalLimitBroadcastBenchmarks
 {
@@ -31,10 +37,16 @@ public class TotalLimitBroadcastBenchmarks
     private const int Subscribers = 64;
 
     /// <summary>
-    /// The messages each thread publishes in one invocation: with four threads on one topic, fewer wait for one
+    /// The messages each thread publishes in one round: with four threads on one topic, fewer wait for one
     /// subscriber than the queue the server's pool keeps holds.
     /// </summary>
     private const int Publishes = 32;
+
+    /// <summary>
+    /// The rounds of one invocation: in each, writes are held, every thread publishes its messages, and the held
+    /// writes are released.
+    /// </summary>
+    private const int Rounds = 8;
 
     /// <summary>
     /// How the threads are run: no more and no fewer than <see cref="Workers"/> at once.
@@ -159,12 +171,13 @@ public class TotalLimitBroadcastBenchmarks
 
     /// <summary>
     /// Four threads at once, each publishing to a topic of its own with 64 subscribers of its own, of which the
-    /// first <see cref="Behind"/> have a write held until the thread has published. Reported for each delivery.
+    /// first <see cref="Behind"/> have a write held until the thread has published, round after round. Reported for
+    /// each delivery.
     /// </summary>
     /// <returns>
     /// The number of deliveries taken.
     /// </returns>
-    [Benchmark(Baseline = true, OperationsPerInvoke = Workers * Publishes * Subscribers)]
+    [Benchmark(Baseline = true, OperationsPerInvoke = Workers * Rounds * Publishes * Subscribers)]
     public int OwnTopics_Publish()
     {
         _taken = 0;
@@ -174,29 +187,34 @@ public class TotalLimitBroadcastBenchmarks
 
     /// <summary>
     /// Four threads at once, all publishing to one topic with 64 subscribers, of which the first <see cref="Behind"/>
-    /// have a write held until every thread has published; the four then release a quarter of the held writes each.
-    /// Reported for each delivery.
+    /// have a write held until every thread has published; the four then release a quarter of the held writes each,
+    /// round after round. Reported for each delivery.
     /// </summary>
     /// <returns>
     /// The number of deliveries taken.
     /// </returns>
-    [Benchmark(OperationsPerInvoke = Workers * Publishes * Subscribers)]
+    [Benchmark(OperationsPerInvoke = Workers * Rounds * Publishes * Subscribers)]
     public int OneTopic_Publish()
     {
         _taken = 0;
-        for (int i = 0; i < Behind; i++)
+        for (int round = 0; round < Rounds; round++)
         {
-            _sharedLinks[i].HoldNextWrite();
+            for (int i = 0; i < Behind; i++)
+            {
+                _sharedLinks[i].HoldNextWrite();
+            }
+
+            Parallel.For(0, Workers, s_parallel, _publishShared);
+            Parallel.For(0, Workers, s_parallel, _releaseShared);
         }
 
-        Parallel.For(0, Workers, s_parallel, _publishShared);
-        Parallel.For(0, Workers, s_parallel, _releaseShared);
         return _taken;
     }
 
     /// <summary>
-    /// One thread's part of <see cref="OwnTopics_Publish"/>: holds the writes of its subscribers that have fallen
-    /// behind, publishes its messages, and releases those writes, which writes out what waited on this thread.
+    /// One thread's part of <see cref="OwnTopics_Publish"/>: in each round it holds the writes of its subscribers
+    /// that have fallen behind, publishes its messages, and releases those writes, which writes out what waited on
+    /// this thread.
     /// </summary>
     /// <param name="worker">
     /// The thread's number, from 0.
@@ -204,27 +222,30 @@ public class TotalLimitBroadcastBenchmarks
     private void PublishOwn(int worker)
     {
         ServerConnections.DiscardingLink[] links = _links[worker];
-        for (int i = 0; i < Behind; i++)
-        {
-            links[i].HoldNextWrite();
-        }
-
         int taken = 0;
-        for (int i = 0; i < Publishes; i++)
+        for (int round = 0; round < Rounds; round++)
         {
-            taken += _router.Publish(new MqttPublish(_topics[worker], _payload, MqttQoS.AtMostOnce, retain: false));
-        }
+            for (int i = 0; i < Behind; i++)
+            {
+                links[i].HoldNextWrite();
+            }
 
-        for (int i = 0; i < Behind; i++)
-        {
-            links[i].Release();
+            for (int i = 0; i < Publishes; i++)
+            {
+                taken += _router.Publish(new MqttPublish(_topics[worker], _payload, MqttQoS.AtMostOnce, retain: false));
+            }
+
+            for (int i = 0; i < Behind; i++)
+            {
+                links[i].Release();
+            }
         }
 
         Interlocked.Add(ref _taken, taken);
     }
 
     /// <summary>
-    /// One thread's publishes of <see cref="OneTopic_Publish"/>.
+    /// One thread's publishes of one round of <see cref="OneTopic_Publish"/>.
     /// </summary>
     /// <param name="worker">
     /// The thread's number; not used, since every thread publishes to the one topic.
@@ -241,8 +262,8 @@ public class TotalLimitBroadcastBenchmarks
     }
 
     /// <summary>
-    /// One thread's releases of <see cref="OneTopic_Publish"/>: every fourth held write, from its own number on, each
-    /// of which writes out on this thread what waited behind it.
+    /// One thread's releases of one round of <see cref="OneTopic_Publish"/>: every fourth held write, from its own
+    /// number on, each of which writes out on this thread what waited behind it.
     /// </summary>
     /// <param name="worker">
     /// The thread's number, from 0.
@@ -266,7 +287,7 @@ public class TotalLimitBroadcastBenchmarks
     /// </exception>
     private static void Check(int taken)
     {
-        const int Expected = Workers * Publishes * Subscribers;
+        const int Expected = Workers * Rounds * Publishes * Subscribers;
         if (taken != Expected)
         {
             throw new InvalidOperationException($"{taken} of {Expected} deliveries were taken.");
