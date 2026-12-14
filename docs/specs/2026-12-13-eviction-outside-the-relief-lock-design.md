@@ -14,7 +14,9 @@ This is for the server only. Nothing in `src/MqttWire/Codec`, `src/MqttWire/Link
 changes, and no public API.
 
 Status: written on 2026-12-13, with the change. The choices of section 7 were made by Claude,
-for the owner to check in the review of the pull request.
+for the owner to check in the review of the pull request. Changed on 2026-12-14 for that
+review: how long an array the relief rents (4.2, 4.6), and that the finish gives every evicted
+queue back before it touches a link (4.3, 4.5); decisions 7 and 8.
 
 ## 1. Intent
 
@@ -121,8 +123,15 @@ order, on the same thread, with nothing in between. `PendingClose` is a local of
 connection it now only begins the eviction (`TryBeginClose`, with the check that something
 still waits), and keeps the `PendingClose` in a `PendingEvictions` that its caller handed in by
 reference. `PendingEvictions` holds the first eviction in itself and the others in an array it
-rents, for as many connections as the second walk found, before the first of them is moved.
-The requester's own eviction, when nothing waits anywhere, is begun the same way. A caller
+rents before the first of them is moved. The array is rented for the evictions the relief
+expects, not for every connection the second walk found: once the candidates are sorted, the
+relief reads how many bytes are still missing and counts, from the largest queue down, how many
+of them cover that. A walk that finds thousands of small queues for a message that needs two of
+them rents for one, where an array for them all would be 48 bytes for each, allocated under the
+relief lock when the pool has none that long. The figures are those of the walk, so the count
+can be short: a queue may have been written out since, or another sender may have taken room.
+The relief then begins the next eviction all the same, and the array is exchanged for a longer
+one. The requester's own eviction, when nothing waits anywhere, is begun the same way. A caller
 that asks again for the same message hands the same `PendingEvictions` in, with what the
 relief before began still in it: the new ones go behind them, in a longer array if need be.
 
@@ -142,7 +151,10 @@ message that does not ask is the one it was:
    or counted and queued, or the total is short again;
 3. if the total was short again in step 2, go back to step 1, with the evictions begun so far
    still unfinished;
-4. finish every eviction begun in step 1, in the order they were begun.
+4. give back what every eviction begun in step 1 detached, the queue of deliveries and the
+   control packets' array, each to its pool;
+5. finish every eviction begun in step 1, in the order they were begun: log its end, and abort
+   its link or write its DISCONNECT. Each entry is cleared as it is done.
 
 The total is short again in step 2 when another sender took the room in the moment between
 the two steps, or when the relief began with the one queue there was and it freed too little
@@ -150,9 +162,16 @@ the two steps, or when the relief began with the one queue there was and it free
 the window approach B has: the room that is left would stand free for as long as the aborts
 take, and the next relief would have to make it all again.
 
-Step 4 runs in a `finally`: also when the relief or the decision throws, and also when the
-requester itself was evicted, in which case its own close is among those finished and `TrySend`
-answers `Evicted` after it, as before.
+Step 4 comes before any link is touched because nothing needs those buffers any more and their
+bytes have left the total: other senders may count as many again while the links take their
+time, so a queue that waited for the links of the connections evicted before it would keep its
+payloads alive beside the new ones. With 2,048 evictions and links that take 10 µs each, the
+last queue would be held for 20 ms. A session's link keeps its queue for its run, as before
+(4.1), and has nothing to give back here.
+
+Steps 4 and 5 run in a `finally`: also when the relief or the decision throws, and also when
+the requester itself was evicted, in which case its own close is among those finished and
+`TrySend` answers `Evicted` after it, as before.
 
 ### 4.4 What is kept, and how
 
@@ -215,7 +234,8 @@ What this costs, and is accepted:
   sender, and what is sent to it waits. Before, this gap was a few instructions.
 - **The evicted queues return to their pool after the decision,** so a sender that needs a
   queue for the first time in that decision takes another from the pool, or a new one, where
-  before it could take one an evicted connection had just returned.
+  before it could take one an evicted connection had just returned. They all return before the
+  first link is touched (4.3, step 4), so they wait for the decision only, not for the links.
 
 ### 4.6 Cost
 
@@ -225,8 +245,10 @@ locals. No field is added to a connection.
 
 Past the cap, the relief that evicts one connection rents nothing, as before. The relief that
 evicts more rents a third array from the shared pool beside the two of 5.3, 48 bytes for each
-connection the second walk found, and returns it when the evictions are finished, with only the
-entries written cleared. The issue expected the victims to fit the array of candidates; they do
+connection it expects to evict after the first (4.2), and returns it when the evictions are
+finished, with every entry written cleared. Counting how many it expects is one pass over the
+sorted figures, from the largest down, that stops when they cover what is missing. The finish
+visits each evicted connection twice, once for its buffers and once for its link. The issue expected the victims to fit the array of candidates; they do
 not, without fields on the connection (section 3). A sender that has to ask again rents again
 only when its evictions no longer fit the array it holds, and then moves them to a longer one.
 
@@ -250,27 +272,39 @@ only when its evictions no longer fit the array it holds, and then moves them to
   are the two links aborted, in that order.
 - Forty evictions begun one behind the other, with nothing reserved, are all kept and finished
   in order.
+- A relief that evicts five of twelve queues has given all five queues back to the pool at the
+  first abort, and at each abort after it; none is given back twice.
+- A relief that has to evict three of forty queues holds an array shorter than its thirty-nine
+  candidates; and the count of the largest queues that cover a shortfall is right at its edges:
+  one queue enough, all together too little, nothing missing, sums past an `int`.
 
 Each of the new tests was run against a build with the defect it is for, and fails there: one
 that finishes under the lock, one that finishes before the decision, one that finishes between
-two asks, one without the `finally`, and one that loses an entry when the array grows.
+two asks, one without the `finally`, one that loses an entry when the array grows, one that
+gives each queue back only as its link is aborted, and one that rents for every candidate.
 
 ## 6. Measurement
 
-[The report](../bench/2026-12-eviction-outside-the-relief-lock.md), before and after on
-.NET 10 and .NET 11:
+[The report](../bench/2026-12-eviction-outside-the-relief-lock.md), on .NET 10 and .NET 11,
+`main` beside the change as it was reviewed and as it is after the review:
 
 - `TotalLimitReliefContentionBenchmarks`, new: one sender evicts half of 1,024 or 4,096 small
   queues whose links take 10 microseconds to abort, while three threads send messages that
   need room. It reports the evicting sender's time, when the three had finished, and the 99th
-  percentile and the slowest of their sends. The slowest send of the three went from 5.8 to
-  8.7 ms to 0.18 to 0.34 ms with 1,024 queues, and from 22.3 to 25.4 ms to 0.44 to 0.73 ms with
-  4,096. The evicting sender was level with 1,024 queues and 0.1 to 7.2 ms slower on 22 to
-  25 ms with 4,096, for a cause the report did not establish.
-- `TotalLimitOverloadBenchmarks`, both shapes: no difference these runs can show. The relief
-  that evicts one connection allocates one queue more when the pool holds none (4.5).
+  percentile and the slowest of their sends. The slowest send of the three went from 5.5 to
+  6.6 ms to 0.15 to 0.17 ms with 1,024 queues, and from 21.8 to 35.8 ms to 0.32 to 0.40 ms with
+  4,096. The round as a whole, which ends with the evicting sender's last link, is as long as
+  it was, and so the throughput of the round is what it was: the change moves the waiting
+  senders' messages to the start of the round and does no work less. The evicting sender was
+  within 0.3 ms of `main`. As first written, with each queue given back as its link was
+  aborted, it was 0.1 to 7.2 ms slower with 4,096 queues, for a cause the report did not
+  establish, and the round allocated about 120 KB more, the waiting senders' new queues.
+- `TotalLimitOverloadBenchmarks`, three shapes: no difference these runs can show. The relief
+  that evicts one connection allocates one queue more when the pool holds none (4.5). The
+  relief that evicts two of 4,096 queues rents 16 entries; rented for every candidate, the
+  array was 196 KB, allocated when the pool had none.
 - `Held_TrySend`, `FanOut_TrySend`, `Pooled_TrySend` and `Burst_TrySend`: the path below the
-  cap.
+  cap, measured on the change as first written; the review changed nothing on it.
 
 ## 7. Decisions (Claude's, for the owner to check)
 
@@ -286,6 +320,11 @@ two asks, one without the `finally`, and one that loses an entry when the array 
    before, with the evictions begun before it finished. For an answer of the read path it ends
    the reading connection as a fault, as before.
 6. The three costs of 4.5 are accepted rather than designed away.
+7. The array of the unfinished evictions is rented for the evictions the relief expects from
+   the figures of its walk, and grows when they were too few, rather than for every candidate
+   (4.2). Asked for in the review, with a relief measured to rent 4,096 entries for one.
+8. The finish gives every evicted connection's buffers back before it touches the first link
+   (4.3, step 4), at the price of a second visit to each connection. Asked for in the review.
 
 ## 8. Found, and left as it was
 
