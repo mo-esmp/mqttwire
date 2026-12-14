@@ -203,6 +203,14 @@ there: when the bytes fit now, or the requester no longer needs the room, nobody
 - **The read is of one field,** so it cannot mix two moments as the two counts of 5.3 can: a
   credit read as 0 was 0 at that moment. What a connection takes after the walk has passed it
   is taken from room that was there then.
+- **Credit leaves the total before the field is lowered.** A connection that gives credit back
+  takes it out of the total first, so the walk never reads as none credit the total still
+  counts: it reads the higher figure, takes that connection's lock, and finds what is left.
+  The bytes that are leaving a queue at that moment are another matter, and as they were
+  before credit: the queue shows them gone an instant before the total does (5.3: a figure may
+  be a moment late), and a relief that looks in that instant can evict for room that is on its
+  way. Closing that too needs the connection's counts written in a fixed order that another
+  core is sure to see, on the path of every message that leaves a queue; it is left as it was.
 - **The walk costs one read more for each connection,** and a lock and an atomic add only for
   those that hold credit. Near the cap that is the first relief alone: the total is scarce
   then, no chunk is handed out and no credit kept (5.2, 5.3), so the reliefs that follow find
@@ -236,14 +244,27 @@ its unused credit. So:
 - **It is 0 when nothing waits anywhere,** since a connection with nothing waiting holds no
   credit.
 
-**Scarce.** The counter keeps one more thing: whether its last change left less than an eighth
-of the limit free. It is written only when it changes, by the thread that changed the total,
-and lies with the limit on a line of its own: the total is 128 bytes behind the last of them,
-the longest cache line there is, and a test holds it there. So reading it costs a connection
-nothing while the total keeps away from the cap. Two threads that change the total
-at the same moment can leave it one change behind; the next change puts it right. While it is
-behind, a connection may keep credit it would have given back, or give back credit it would
-have kept: the first is what the relief's walk is for, the second costs an atomic add.
+**Scarce.** The counter keeps one more thing: whether less than an eighth of the limit is
+free. It is written only when it changes, by a thread that changed the total, and lies with
+the limit on a line of its own: the total is 128 bytes behind the last of them, the longest
+cache line there is, and a test holds it there. So reading it costs a connection nothing while
+the total keeps away from the cap. Two threads that change the total at the same moment can
+come to record their changes in the other order, and the one that changed it first would then
+leave the flag wrong; near the cap it could stay wrong for as long as the connections queue
+out of credit they kept, since nothing changes the total then. So a thread that writes the
+flag reads the total again behind a full barrier, and writes again should the total have
+crossed back: either the other thread saw the write and records its own change, or its change
+is in the second read. The flag can be a change behind while changes are being made; once they
+have ended it is right. While it is behind, a connection may keep credit it would have given
+back, or give back credit it would have kept: the first is what the relief's walk is for, the
+second costs an atomic add. The call that finds nothing to write, the usual one, is the one
+comparison it was.
+
+**64 bits.** What waits for a connection is at most `MaxOutgoingBytes`, an `int` with no upper
+bound of its own, and its credit comes on top. The two are added, given back and released as
+64-bit figures, so that a host that sets the option near its most cannot make the sum wrap
+round when such a connection closes. What a connection keeps is less than two chunks and stays
+an `int`.
 
 ### 5.6 Sessions (amends 4.5 of the sessions' design)
 
@@ -316,6 +337,10 @@ The tests of the total's exactness say what the total promises now:
 - The connection object is no larger than it was: 248 bytes on a 64-bit runtime.
 - The total shares its cache line with none of the counter's other fields, with lines of up to
   128 bytes.
+- Two changes of the total that meet at the boundary of the last eighth leave the scarce flag
+  right, whichever thread records its change last.
+- A release of more than an `int` holds takes that much away, and a connection that closes with
+  that much waiting and credit together leaves the total empty.
 
 The tests that put a charge into the total by hand, as one being made on another thread looks
 to the relief, now make it before they fill the queues: far from the cap a queue takes a chunk,

@@ -42,8 +42,9 @@ with the new benchmark's file added to it unchanged, since the benchmark is new.
 f867e14, this branch: dc418c2 is credit in chunks, 116a937 keeps the connection object at its
 size (section 7), eccf641 changes the new benchmark only (section 3), and f867e14 puts the
 total 128 bytes behind the counter's other fields, where dc418c2 had left it 112 behind the
-last of them. The commits after it change documentation. Each side was built in a worktree of
-its own outside the repository, with the command run from inside that worktree.
+last of them. One commit after it changes code, for the review: b0c1889, which section 9
+measures on its own. The others change documentation. Each side was built in a worktree of its
+own outside the repository, with the command run from inside that worktree.
 
 **The method.** BenchmarkDotNet, with `[MemoryDiagnoser]`, both runtimes in one run:
 
@@ -305,7 +306,7 @@ The total is charged once for a batch, not once for a message: 128,000 charges a
 of it gave 58.0 to 69.3 ns without the limit and 62.2 to 74.0 with it for 16 of 16. What is
 left with every connection behind is therefore 5 to 20 ns for a message, against the 310 to
 430 of `main` in the same minutes: the two atomic operations that each batch still costs
-(section 9). The last row is a message written at once, which was added to the probe for the
+(section 10). The last row is a message written at once, which was added to the probe for the
 change: no charge at all, and the same time with the limit as without it.
 
 The probe was also built with the total where dc418c2 had it, 112 bytes behind the last of the
@@ -480,7 +481,26 @@ the queues do, and the reliefs on the way give that credit back and evict nobody
 check that every message is taken, and the count of the connections the measured message
 evicts, are as they were.
 
-## 9. What is left
+## 9. After the review
+
+b0c1889 answers the review of the pull request. A thread that records that the total has
+become scarce, or no longer is, reads the total again behind a full barrier and records what it
+reads; what a connection gives back is added and released as a 64-bit figure; and the credit
+leaves the total before the connection's field is lowered. The first is on the path of a change
+of the flag only, the others are the same instructions on a 64-bit runtime. The benchmarks of
+section 5 on that commit, 18:42 to 18:47, `--filter "*TotalLimitBenchmarks.*Held*"`:
+
+| Benchmark | Runtime | Without the limit | With the limit |
+|---|---|---|---|
+| `ContendedHeld_TrySend` | .NET 10 | 15.41 (0.32) | 21.67 (2.28) |
+| `ContendedHeld_TrySend` | .NET 11 | 18.89 (1.01) | 21.59 (1.26) |
+| `Held_TrySend` | .NET 10 | 46.11 (0.34) | 46.76 (0.21) |
+| `Held_TrySend` | .NET 11 | 45.81 (0.63) | 46.39 (0.18) |
+
+Where f867e14 was: 19 to 24 ns with the limit for the four threads, 46.0 to 47.1 for the one.
+The broadcast, the overload and the probes were not run again.
+
+## 10. What is left
 
 - **A burst that is shorter than a chunk still costs two atomic operations,** one when the
   first message of the burst waits and one when the queue has drained. With every connection
