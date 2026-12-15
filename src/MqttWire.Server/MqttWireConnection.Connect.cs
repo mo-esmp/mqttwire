@@ -206,9 +206,9 @@ public sealed partial class MqttWireConnection
             ? (ushort)ServerLimits.MaxKeepAliveSeconds
             : connect.KeepAliveSeconds;
         announceKeepAlive = _keepAliveSeconds != connect.KeepAliveSeconds;
-        _clientWindow = properties.TryGetInteger(PropertyId.ReceiveMaximum, out uint receiveMaximum)
-            ? (int)Math.Min(receiveMaximum, ServerLimits.ReceiveMaximum)
-            : ServerLimits.ReceiveMaximum;
+        _clientWindow = (ushort)(properties.TryGetInteger(PropertyId.ReceiveMaximum, out uint receiveMaximum)
+            ? Math.Min(receiveMaximum, ServerLimits.ReceiveMaximum)
+            : ServerLimits.ReceiveMaximum);
         _problemInformation =
             !properties.TryGetInteger(PropertyId.RequestProblemInformation, out uint problemInformation)
             || problemInformation != 0;

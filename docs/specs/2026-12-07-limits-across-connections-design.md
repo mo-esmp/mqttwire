@@ -16,7 +16,15 @@ Amended since: [the link work of an eviction outside the relief lock](2026-12-13
 for issue #64, amends section 5.3: under the relief lock a candidate is only moved to Closing,
 which takes what waits for it out of the total; the caller logs its end, returns its buffers and
 aborts its link, or writes its DISCONNECT, once the lock is released and it has decided again on
-its own message. The text below stays as it was approved.
+its own message.
+[Credit in chunks](2026-12-14-credit-in-chunks-design.md), for issue #72, amends sections 5.1,
+5.2 and 5.3: a connection that has bytes waiting takes its share of the total a chunk at a time
+and counts its queue against that under its own lock, so the total is what waits and the credit
+the connections hold unused, no longer the exact sum of what waits; within an eighth of the cap
+it is counted as below; and a relief takes unused credit back before it evicts anyone. Of the
+"6.2 to 8.8 times" that section 5.2 quotes from the measurement, the 8.8 is from a run that was
+unsteady and is not to be relied on: the three steady runs gave 6.2 to 7.0 times.
+The text below stays as it was approved.
 
 ## 1. Intent
 

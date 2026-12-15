@@ -1003,7 +1003,7 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// Moves the connection to Closing only from one state; the winner records the cause and writes
     /// <see cref="_closingAt"/>, which nothing else writes, and takes what the connection counts out of the server's
-    /// <see cref="MqttWireServer.OutgoingBudget"/>. The caller holds the send path's lock: every move to
+    /// <see cref="MqttWireServer.OutgoingBudget"/>, what waits for it and its unused credit. The caller holds the send path's lock: every move to
     /// Closing is made under it, so that the state read under that lock tells the send path exactly whether anything
     /// may still be added or written. The winner's caller logs the end once it has released the lock.
     /// </summary>
@@ -1029,9 +1029,15 @@ public sealed partial class MqttWireConnection
         Volatile.Write(ref _closingAt, _server.Time.GetTimestamp());
 
         // A closing connection counts no more across connections: nothing is added to its count from here and nothing
-        // taken away until its send path drops what it holds, so what waits leaves the server's total whole, now. The
-        // delivery being written was never in it.
-        _server.OutgoingBudget?.Release(_outgoingBytes - _writingBytes);
+        // taken away until its send path drops what it holds, so what waits leaves the server's total whole, now, and
+        // the credit the connection held unused with it. The delivery being written was never in it. The two are
+        // added as 64-bit figures: with MaxOutgoingBytes near its most they can together pass what an int holds.
+        if (_server.OutgoingBudget is { } budget)
+        {
+            budget.Release((long)(_outgoingBytes - _writingBytes) + _creditBytes);
+            _creditBytes = 0;
+        }
+
         return true;
     }
 

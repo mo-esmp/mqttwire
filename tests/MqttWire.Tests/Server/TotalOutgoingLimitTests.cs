@@ -47,9 +47,10 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
-    /// Proves that the server's total is the sum of what waits on the open connections, through waiting deliveries, a
-    /// waiting answer and a waiting delivery dropped because its lifetime ended, and leaves out the delivery each
-    /// connection is writing; and that it is back to 0 when every write has ended.
+    /// Proves that the server's total is the sum of what waits on the open connections and of the credit each of
+    /// them took for it and has not used, less than a chunk each, through waiting deliveries, a waiting answer and a
+    /// waiting delivery dropped because its lifetime ended, and leaves out the delivery each connection is writing;
+    /// and that the total and the credit are back to 0 when every write has ended.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -76,6 +77,8 @@ public sealed class TotalOutgoingLimitTests
         second.Deliver(ServerPackets.Subscribe);
         long whileHeld = budget.Total;
         long queued = one.QueuedBytesNow + two.QueuedBytesNow;
+        int creditOfOne = one.CreditBytesNow;
+        int creditOfTwo = two.CreditBytesNow;
         long counted = one.GetCounts().OutgoingBytes + two.GetCounts().OutgoingBytes;
         int waitingAnswers = two.GetCounts().WaitingControlPackets;
         harness.Advance(TimeSpan.FromSeconds(2));
@@ -88,9 +91,11 @@ public sealed class TotalOutgoingLimitTests
 
         // Assert
         waitingAnswers.ShouldBe(1);
-        whileHeld.ShouldBe(queued);
-        whileHeld.ShouldBe(2_000 + 3_000 + (2 * TopicBytes) + ServerPackets.SubAckGrantedQoS1.Length);
-        counted.ShouldBe(whileHeld + 1_000 + 500 + (2 * TopicBytes));
+        queued.ShouldBe(2_000 + 3_000 + (2 * TopicBytes) + ServerPackets.SubAckGrantedQoS1.Length);
+        creditOfOne.ShouldBe(OutgoingBudget.ChunkBytes - 2_000 - 3_000 - (2 * TopicBytes));
+        creditOfTwo.ShouldBe(OutgoingBudget.ChunkBytes - ServerPackets.SubAckGrantedQoS1.Length);
+        whileHeld.ShouldBe(queued + creditOfOne + creditOfTwo);
+        counted.ShouldBe(queued + 1_000 + 500 + (2 * TopicBytes));
         afterWrites.ShouldBe(0);
         writtenToFirst.ShouldBe(
             [.. ServerPackets.Delivery(new byte[1_000]), .. ServerPackets.Delivery(new byte[2_000])]);
@@ -99,9 +104,10 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
-    /// Proves that the server's total counts the bytes of a waiting delivery's Subscription Identifier with its
-    /// topic, payload and properties, and takes out what it put in: after a waiting delivery was written and one
-    /// was dropped because its lifetime ended, the total is 0 again.
+    /// Proves that the bytes of a waiting delivery's Subscription Identifier count with its topic, payload and
+    /// properties in what waits for the server's total, out of the connection's credit there, and that the total
+    /// takes out what it put in: after a waiting delivery was written and one was dropped because its lifetime
+    /// ended, the total is 0 again.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -125,15 +131,17 @@ public sealed class TotalOutgoingLimitTests
             .ShouldBe(MqttSendResult.Taken);
         long whileHeld = budget.Total;
         long queued = server.QueuedBytesNow;
+        int credit = server.CreditBytesNow;
         long counted = server.GetCounts().OutgoingBytes;
         harness.Advance(TimeSpan.FromSeconds(2));
         connection.CompleteHeldWrites();
         await connection.WhenSendPathIdleAsync().Within("The connection's writes");
 
-        // Assert
-        whileHeld.ShouldBe(queued);
-        whileHeld.ShouldBe((2_000 + 4) + (3_000 + 27 + 2) + (2 * TopicBytes));
-        counted.ShouldBe(whileHeld + 1_000 + TopicBytes);
+        // Assert: the two that wait took one chunk, and what of it they do not use is the connection's credit.
+        queued.ShouldBe((2_000 + 4) + (3_000 + 27 + 2) + (2 * TopicBytes));
+        whileHeld.ShouldBe(OutgoingBudget.ChunkBytes);
+        credit.ShouldBe(OutgoingBudget.ChunkBytes - (int)queued);
+        counted.ShouldBe(queued + 1_000 + TopicBytes);
         budget.Total.ShouldBe(0);
         connection.TakeWritten().ShouldBe(
         [
@@ -210,6 +218,7 @@ public sealed class TotalOutgoingLimitTests
         // Act
         MqttSendResult result = Send(sender, 10_000);
         long after = budget.Total;
+        int sendersCredit = sender.Connection.ShouldNotBeNull().CreditBytesNow;
         bool largestAborted = largest.Link.IsAborted;
         largest.CompleteHeldWrites(new IOException("The socket was aborted."));
         await largest.RunEnded();
@@ -221,7 +230,10 @@ public sealed class TotalOutgoingLimitTests
         // Assert
         before.ShouldBe(40_000 + 20_000 + (2 * TopicBytes));
         result.ShouldBe(MqttSendResult.Taken);
-        after.ShouldBe(20_000 + 10_000 + (2 * TopicBytes));
+
+        // The eviction left the total far from its limit, so the sender's message was counted as a chunk.
+        sendersCredit.ShouldBe(OutgoingBudget.ChunkBytes - 10_000 - TopicBytes);
+        after.ShouldBe(20_000 + 10_000 + (2 * TopicBytes) + sendersCredit);
         largestAborted.ShouldBeTrue();
         sender.TakeWritten().ShouldBe([.. PlugDelivery, .. ServerPackets.Delivery(new byte[10_000])]);
         smaller.TakeWritten().ShouldBe([.. PlugDelivery, .. ServerPackets.Delivery(new byte[20_000])]);
@@ -476,7 +488,7 @@ public sealed class TotalOutgoingLimitTests
     /// Proves that the link of a connection evicted for the server's total is aborted once the relief has released
     /// its lock and the sender has taken the room, so that no other sender waits for a link or takes that room
     /// meanwhile: when the abort is issued the lock is not held, the connection is Closing, and the total counts the
-    /// sender's message in place of what waited for the evicted connection.
+    /// sender's message, as the chunk it took for it, in place of what waited for the evicted connection.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -510,7 +522,7 @@ public sealed class TotalOutgoingLimitTests
 
         // Assert
         result.ShouldBe(MqttSendResult.Taken);
-        whenAborted.ShouldBe((false, ConnectionState.Closing, 10_000L + TopicBytes));
+        whenAborted.ShouldBe((false, ConnectionState.Closing, (long)OutgoingBudget.ChunkBytes));
         harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed"]);
     }
 
@@ -675,7 +687,7 @@ public sealed class TotalOutgoingLimitTests
         Plug(sender);
 
         // As a charge being made on another thread looks to the relief: counted, and waiting on no connection yet.
-        budget.TryCharge(Limit).ShouldBeTrue();
+        budget.TryCharge(Limit, withCredit: true).ShouldBe(Limit);
         bool? heldWhenAborted = null;
 
         // The eviction's abort is the first; the link is aborted again when its held write fails.
@@ -720,11 +732,12 @@ public sealed class TotalOutgoingLimitTests
         TestConnection sender = harness.Connect("c2");
         Plug(only);
         Plug(sender);
-        Send(only, 10_000).ShouldBe(MqttSendResult.Taken);
 
         // As a charge being made on another thread looks to the relief: counted, and waiting on no connection yet.
-        // With it the sender's message has no room even when the one queue is gone.
-        budget.TryCharge(Charging).ShouldBeTrue();
+        // With it the sender's message has no room even when the one queue is gone. It is made first, so that the
+        // total is near its limit when the queue is filled, and the queue is counted alone, without credit.
+        budget.TryCharge(Charging, withCredit: true).ShouldBe(Charging);
+        Send(only, 10_000).ShouldBe(MqttSendResult.Taken);
         List<string> aborts = [];
         (bool Held, ConnectionState Sender)? whenFirstAborted = null;
 
@@ -848,21 +861,23 @@ public sealed class TotalOutgoingLimitTests
         long after = budget.Total;
         int waitingAnswers = server.GetCounts().WaitingControlPackets;
         int queued = server.QueuedBytesNow;
+        int credit = server.CreditBytesNow;
         largest.CompleteHeldWrites(new IOException("The socket was aborted."));
         await largest.RunEnded();
 
-        // Assert
+        // Assert: the eviction left the total far from its limit, so the answer was counted as a chunk.
         (before + answer).ShouldBe(Limit + 1);
         waitingAnswers.ShouldBe(1);
-        after.ShouldBe(queued);
-        after.ShouldBe(before - (60_000 + TopicBytes) + answer);
+        queued.ShouldBe((int)before - (60_000 + TopicBytes) + answer);
+        credit.ShouldBe(OutgoingBudget.ChunkBytes - answer);
+        after.ShouldBe(queued + credit);
         harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed"]);
     }
 
     /// <summary>
     /// Proves that an answer of the read path that makes room has the evicted connection's link aborted once the
     /// relief has released its lock and the answer waits, counted: when the abort is issued the lock is not held and
-    /// the total counts the answer in place of what waited for the evicted connection.
+    /// the total counts the answer, as the chunk taken for it, in place of what waited for the evicted connection.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -897,7 +912,7 @@ public sealed class TotalOutgoingLimitTests
         await largest.RunEnded();
 
         // Assert
-        whenAborted.ShouldBe((false, (long)readersQueue + TopicBytes + answer));
+        whenAborted.ShouldBe((false, (long)readersQueue + TopicBytes + OutgoingBudget.ChunkBytes));
         harness.ClosedCalls().ShouldBe(["OnClosed c1 OutgoingLimitPassed"]);
     }
 
@@ -924,13 +939,15 @@ public sealed class TotalOutgoingLimitTests
         Plug(largest);
         Plug(next);
         Plug(reader);
-        Send(largest, 1).ShouldBe(MqttSendResult.Taken);
-        Send(next, 0).ShouldBe(MqttSendResult.Taken);
 
         // As a charge being made on another thread looks to the relief. With it the answer is one byte short of
-        // room when the four bytes that wait for c1 have gone, so that c2 has to go too.
+        // room when the four bytes that wait for c1 have gone, so that c2 has to go too. It is made first, so that
+        // the total is near its limit when the two queues are filled, and each is counted alone, without credit.
         int waiting = (1 + TopicBytes) + TopicBytes;
-        budget.TryCharge(Limit - waiting - (answer - 1 - (1 + TopicBytes))).ShouldBeTrue();
+        int charging = Limit - waiting - (answer - 1 - (1 + TopicBytes));
+        budget.TryCharge(charging, withCredit: true).ShouldBe(charging);
+        Send(largest, 1).ShouldBe(MqttSendResult.Taken);
+        Send(next, 0).ShouldBe(MqttSendResult.Taken);
         InvalidOperationException clockFailed = new("The clock failed.");
         MqttWireConnection second = next.Connection.ShouldNotBeNull();
 
@@ -1259,8 +1276,9 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
-    /// Proves that a connection takes what waits for it out of the server's total the moment it begins to close, with
-    /// its write still held, and that nothing comes back to the total when the write ends.
+    /// Proves that a connection takes what waits for it, and the credit it holds unused, out of the server's total
+    /// the moment it begins to close, with its write still held, and that nothing comes back to the total when the
+    /// write ends.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -1277,6 +1295,7 @@ public sealed class TotalOutgoingLimitTests
         Send(connection, 40_000).ShouldBe(MqttSendResult.Taken);
         Send(connection, 10_000).ShouldBe(MqttSendResult.Taken);
         long before = budget.Total;
+        int credit = server.CreditBytesNow;
 
         // Act
         server.Close(MqttReasonCode.AdministrativeAction);
@@ -1286,7 +1305,8 @@ public sealed class TotalOutgoingLimitTests
         await connection.RunEnded();
 
         // Assert
-        before.ShouldBe(50_000 + (2 * TopicBytes));
+        credit.ShouldBe(OutgoingBudget.ChunkBytes - 10_000 - TopicBytes);
+        before.ShouldBe(50_000 + (2 * TopicBytes) + credit);
         closing.ShouldBe(0);
         stillWriting.ShouldBeTrue();
         budget.Total.ShouldBe(0);
@@ -1295,10 +1315,434 @@ public sealed class TotalOutgoingLimitTests
     }
 
     /// <summary>
+    /// Proves that a connection that begins to close takes what waits for it and the credit it holds unused out of
+    /// the server's total as one 64-bit figure: with <see cref="MqttWireServerOptions.MaxOutgoingBytes"/> at its most
+    /// the two can together be more than an <see cref="int"/> holds, and a sum that wrapped round to a negative
+    /// number would add to the total what it should take out. The bytes are put into the connection's count and
+    /// into the total by hand, since no test queues two gibibytes, and taken out of the count again before the
+    /// write ends.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Close_WaitingBytesAndCreditAreTogetherMoreThanAnInt_LeavesTheTotalEmpty()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create(static options =>
+        {
+            options.MaxOutgoingBytes = int.MaxValue;
+            options.MaxTotalOutgoingBytes = long.MaxValue;
+        });
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect("c1");
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        Plug(connection);
+        Send(connection, 10_000).ShouldBe(MqttSendResult.Taken);
+        FieldInfo outgoing = PrivateField("_outgoingBytes");
+        int added = int.MaxValue - (int)server.GetCounts().OutgoingBytes;
+        outgoing.SetValue(server, int.MaxValue);
+        budget.ChargeOver(added);
+        int credit = server.CreditBytesNow;
+        long before = budget.Total;
+
+        // Act
+        server.Close(MqttReasonCode.AdministrativeAction);
+        long closing = budget.Total;
+        outgoing.SetValue(server, (int)server.GetCounts().OutgoingBytes - added);
+        connection.CompleteHeldWrites(new IOException("The socket was aborted."));
+        await connection.RunEnded();
+
+        // Assert
+        credit.ShouldBe(OutgoingBudget.ChunkBytes - 10_000 - TopicBytes);
+        before.ShouldBeGreaterThan(int.MaxValue);
+        closing.ShouldBe(0);
+        budget.Total.ShouldBe(0);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+        harness.Pool.Outstanding.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that many small messages behind one held write change the server's total once: the first takes a chunk
+    /// of credit, the rest are counted out of it under the connection's own lock, and the credit goes back with the
+    /// queue when the writes have ended.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_ManySmallMessagesBehindAHeldWrite_ChangesTheTotalOnce()
+    {
+        // Arrange
+        const int Messages = 100;
+        const int Payload = 61;
+        ServerHarness harness = ServerHarness.Create(static options => options.MaxTotalOutgoingBytes = 4 << 20);
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect("c1");
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        Plug(connection);
+
+        // Act
+        Send(connection, Payload).ShouldBe(MqttSendResult.Taken);
+        long afterTheFirst = budget.Total;
+        for (int i = 1; i < Messages; i++)
+        {
+            Send(connection, Payload).ShouldBe(MqttSendResult.Taken);
+        }
+
+        long afterAll = budget.Total;
+        int queued = server.QueuedBytesNow;
+        int credit = server.CreditBytesNow;
+        connection.CompleteHeldWrites();
+        await connection.WhenSendPathIdleAsync().Within("The connection's writes");
+
+        // Assert
+        afterTheFirst.ShouldBe(OutgoingBudget.ChunkBytes);
+        afterAll.ShouldBe(OutgoingBudget.ChunkBytes);
+        queued.ShouldBe(Messages * (Payload + TopicBytes));
+        credit.ShouldBe(OutgoingBudget.ChunkBytes - queued);
+        budget.Total.ShouldBe(0);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
+    /// Proves that a long queue that is written out, one write at a time, never holds two chunks of credit unused,
+    /// that the server's total is what waits and that credit after every write, and that the credit goes back with
+    /// the last delivery taken off the queue, while that delivery is still being written.
+    /// </summary>
+    [Fact]
+    public void TrySend_LongQueueWrittenOut_NeverHoldsTwoChunksUnusedAndNoneOnceItHasDrained()
+    {
+        // Arrange
+        const int Messages = 24;
+        ServerHarness harness = ServerHarness.Create(static options => options.MaxTotalOutgoingBytes = 4 << 20);
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect("c1");
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        connection.Link.PendWrites();
+        Send(connection, 0).ShouldBe(MqttSendResult.Taken);
+        for (int i = 0; i < Messages; i++)
+        {
+            Send(connection, 5_000).ShouldBe(MqttSendResult.Taken);
+        }
+
+        int queuedAtFirst = server.QueuedBytesNow;
+        long totalAtFirst = budget.Total;
+        int creditAtFirst = server.CreditBytesNow;
+        int mostCredit = 0;
+        bool totalIsQueueAndCredit = true;
+        (long Total, int Credit, bool IsWriting)? whenDrained = null;
+
+        // Act
+        while (connection.Link.CompletePendingWrite())
+        {
+            int queued = server.QueuedBytesNow;
+            int credit = server.CreditBytesNow;
+            mostCredit = Math.Max(mostCredit, credit);
+            totalIsQueueAndCredit &= budget.Total == queued + credit;
+            if (queued == 0)
+            {
+                whenDrained ??= (budget.Total, credit, server.GetCounts().IsWriting);
+            }
+        }
+
+        // Assert
+        queuedAtFirst.ShouldBe(Messages * (5_000 + TopicBytes));
+        totalAtFirst.ShouldBe(queuedAtFirst + creditAtFirst);
+        creditAtFirst.ShouldBeLessThan(OutgoingBudget.ChunkBytes);
+        totalIsQueueAndCredit.ShouldBeTrue();
+        mostCredit.ShouldBeGreaterThanOrEqualTo(OutgoingBudget.ChunkBytes);
+        mostCredit.ShouldBeLessThan(2 * OutgoingBudget.ChunkBytes);
+        whenDrained.ShouldBe((0L, 0, true));
+        budget.Total.ShouldBe(0);
+        server.GetCounts().ShouldBe(ServerHarness.Idle);
+    }
+
+    /// <summary>
+    /// Proves that within an eighth of its limit the server's total is what waits and no more: a message that waits
+    /// there is counted alone, with no chunk, and one that leaves a queue there leaves the total at once, kept as no
+    /// credit.
+    /// </summary>
+    [Fact]
+    public void TrySend_TotalWithinAnEighthOfItsLimit_CountsEachMessageAloneAndKeepsNoCredit()
+    {
+        // Arrange: 58,003 of 65,536 bytes wait for the first connection, so less than an eighth, 8,192, is free.
+        ServerHarness harness = CreateAtTheLimit();
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection holder = harness.Connect("c1");
+        TestConnection other = harness.Connect("c2");
+        MqttWireConnection server = other.Connection.ShouldNotBeNull();
+        Plug(holder);
+        Send(holder, 58_000).ShouldBe(MqttSendResult.Taken);
+        other.Link.PendWrites();
+        Send(other, 0).ShouldBe(MqttSendResult.Taken);
+
+        // Act
+        Send(other, 1_000).ShouldBe(MqttSendResult.Taken);
+        Send(other, 1_000).ShouldBe(MqttSendResult.Taken);
+        Send(other, 1_000).ShouldBe(MqttSendResult.Taken);
+        bool scarce = budget.IsScarce;
+        long whileThreeWait = budget.Total;
+        int creditWhileThreeWait = server.CreditBytesNow;
+
+        // The write of the empty message ends, and the first of the three is taken off the queue to be written.
+        other.Link.CompletePendingWrite().ShouldBeTrue();
+        int queued = server.QueuedBytesNow;
+        long whileTwoWait = budget.Total;
+        int creditWhileTwoWait = server.CreditBytesNow;
+
+        // Assert
+        scarce.ShouldBeTrue();
+        whileThreeWait.ShouldBe(58_000 + (3 * 1_000) + (4 * TopicBytes));
+        creditWhileThreeWait.ShouldBe(0);
+        queued.ShouldBe(2 * (1_000 + TopicBytes));
+        whileTwoWait.ShouldBe(58_000 + (2 * 1_000) + (3 * TopicBytes));
+        creditWhileTwoWait.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a relief takes back the credit connections hold and do not use before it evicts anyone: with the
+    /// total full of the chunks three small queues took, a message that has no room makes the relief give their
+    /// unused credit back, and is then taken with every connection still open.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_TotalShortOnlyByUnusedCredit_TakesTheCreditBackAndEvictsNobody()
+    {
+        // Arrange
+        ServerHarness harness = CreateAtTheLimit();
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection[] holders = [harness.Connect("c1"), harness.Connect("c2"), harness.Connect("c3")];
+        TestConnection sender = harness.Connect("c4");
+        TestConnection[] all = [.. holders, sender];
+        foreach (TestConnection holder in holders)
+        {
+            Plug(holder);
+            Send(holder, 5_000).ShouldBe(MqttSendResult.Taken);
+        }
+
+        Plug(sender);
+        long before = budget.Total;
+        int creditBefore = holders.Sum(static holder => holder.Connection.ShouldNotBeNull().CreditBytesNow);
+
+        // Act
+        // 15,009 bytes wait, counted as three chunks: 30,003 more have no room in the 16,384 that are left, and have
+        // it once the 34,143 of credit are back.
+        MqttSendResult result = Send(sender, 30_000);
+        long after = budget.Total;
+        int creditAfter = all.Sum(static connection => connection.Connection.ShouldNotBeNull().CreditBytesNow);
+        ConnectionState[] states = [.. all.Select(static connection => connection.Connection.ShouldNotBeNull().StateNow)];
+        foreach (TestConnection connection in all)
+        {
+            connection.CompleteHeldWrites();
+            await connection.WhenSendPathIdleAsync().Within("A connection's writes");
+        }
+
+        // Assert
+        before.ShouldBe(3L * OutgoingBudget.ChunkBytes);
+        creditBefore.ShouldBe(3 * (OutgoingBudget.ChunkBytes - 5_000 - TopicBytes));
+        result.ShouldBe(MqttSendResult.Taken);
+        creditAfter.ShouldBe(0);
+        after.ShouldBe((3 * 5_000) + 30_000 + (4 * TopicBytes));
+        states.ShouldAllBe(static state => state == ConnectionState.Active);
+        harness.ClosedCalls().ShouldBeEmpty();
+        harness.Log.EntriesNow().ShouldNotContain(static entry => entry.Id.Id == ServerOutgoingLimitPassedEvent);
+        budget.Total.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that a connection takes no chunk while a relief is at work: one that queues again once the relief's
+    /// walk has passed it, and taken its credit back, counts the new bytes alone, so nobody is evicted for credit
+    /// made behind the walk.
+    /// </summary>
+    [Fact]
+    public void TrySend_QueuesAgainBehindTheReclaimWalk_CountsOnlyTheNewBytes()
+    {
+        // Arrange
+        ServerHarness harness = CreateAtTheLimit();
+        TestConnection first = harness.Connect("a");
+        TestConnection second = harness.Connect("b");
+        TestConnection largest = harness.Connect("c");
+        TestConnection sender = harness.Connect("d");
+        Plug(first);
+        Plug(second);
+        Plug(largest);
+        Plug(sender);
+        Send(first, 5_000).ShouldBe(MqttSendResult.Taken);
+        Send(second, 5_000).ShouldBe(MqttSendResult.Taken);
+        Send(largest, 7_000).ShouldBe(MqttSendResult.Taken);
+        MqttWireConnection passed = first.Connection.ShouldNotBeNull();
+        passed.CreditBytesNow.ShouldBeGreaterThan(0);
+        Lock next = (Lock)PrivateField("_sendLock").GetValue(second.Connection).ShouldNotBeNull();
+        MqttSendResult result = MqttSendResult.NotOpen;
+        Thread thread = new(() => result = Send(sender, 45_000));
+
+        // Act: hold the walk on b while a adds three bytes. All four queues together need only 62,015 bytes.
+        bool reached;
+        MqttSendResult added;
+        lock (next)
+        {
+            thread.Start();
+            reached = SpinWait.SpinUntil(() => passed.CreditBytesNow == 0, BoundedWaits.Limit);
+            added = Send(first, 0);
+        }
+
+        thread.JoinWithin("The sender asking for room");
+
+        // Assert
+        reached.ShouldBeTrue();
+        added.ShouldBe(MqttSendResult.Taken);
+        result.ShouldBe(MqttSendResult.Taken);
+        passed.StateNow.ShouldBe(ConnectionState.Active);
+        second.Connection.ShouldNotBeNull().StateNow.ShouldBe(ConnectionState.Active);
+        largest.Connection.ShouldNotBeNull().StateNow.ShouldBe(ConnectionState.Active);
+        harness.Server.OutgoingBudget.ShouldNotBeNull().Total.ShouldBe(62_015);
+    }
+
+    /// <summary>
+    /// Proves that a relief finds no credit on a connection once its walk has passed it, whatever the connection is
+    /// doing at that moment: while one thread makes a connection take a chunk where it held no credit, or keep
+    /// credit for what leaves its queue where it held none, another begins a relief, takes back what the
+    /// connection shows, as the walk does, and then finds the connection without credit under its lock, every time.
+    /// </summary>
+    /// <param name="keepsCredit">
+    /// Whether the connection comes to hold credit by keeping it for a delivery that leaves its queue; otherwise by
+    /// taking a chunk.
+    /// </param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TrySend_ReliefBeginsWhileAConnectionMakesCredit_FindsNoneOnceItsWalkHasPassed(bool keepsCredit)
+    {
+        // Arrange
+        const int Rounds = 20_000;
+        ServerHarness harness = CreateAtTheLimit();
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection connection = harness.Connect("a");
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
+        Lock sendLock = (Lock)PrivateField("_sendLock").GetValue(server).ShouldNotBeNull();
+
+        // Half a chunk with its topic: the first takes a chunk, the second uses it up, and the first to leave the
+        // queue is kept as credit where none was held.
+        byte[] half = new byte[(OutgoingBudget.ChunkBytes / 2) - TopicBytes];
+        byte[] small = new byte[100];
+        int missed = 0;
+        long walks = 0;
+        bool stop = false;
+        Thread relief = new(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                budget.BeginRelief();
+                if (server.CreditBytesNow != 0)
+                {
+                    _ = server.TakeBackCredit(budget);
+                }
+
+                lock (sendLock)
+                {
+                    if (server.CreditBytesNow != 0)
+                    {
+                        missed++;
+                    }
+                }
+
+                budget.EndRelief();
+                walks++;
+                Thread.SpinWait((int)(walks & 31));
+            }
+        });
+
+        // Act
+        relief.Start();
+        bool taken = true;
+        try
+        {
+            for (int round = 0; round < Rounds; round++)
+            {
+                connection.Link.HoldWrites();
+                taken &= server.TrySend(ServerHarness.Topic, ReadOnlyMemory<byte>.Empty, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                if (keepsCredit)
+                {
+                    taken &= server.TrySend(ServerHarness.Topic, half, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                    taken &= server.TrySend(ServerHarness.Topic, half, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                }
+                else
+                {
+                    taken &= server.TrySend(ServerHarness.Topic, small, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                }
+
+                connection.CompleteHeldWrites();
+                _ = connection.Link.TakeWritten();
+            }
+        }
+        finally
+        {
+            // Whatever the sends threw: the other thread spins until it is told to stop, and is no background
+            // thread, so left running it would keep the test host from ending.
+            Volatile.Write(ref stop, value: true);
+            relief.JoinWithin("The thread that begins the reliefs");
+        }
+
+        // Assert
+        taken.ShouldBeTrue();
+        walks.ShouldBeGreaterThan(0);
+        missed.ShouldBe(0);
+        server.StateNow.ShouldBe(ConnectionState.Active);
+        budget.Total.ShouldBe(0);
+    }
+
+    /// <summary>
+    /// Proves that the relief chooses whom to evict by the bytes that wait, never by credit: of two connections that
+    /// took a chunk each, the one with the smaller queue holds nearly all of its chunk as credit, and it is the one
+    /// with the larger queue that is evicted when the total is still short once the credit is back.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task TrySend_ConnectionWithTheMostCreditHasTheSmallerQueue_EvictsTheLargerQueue()
+    {
+        // Arrange
+        ServerHarness harness = CreateAtTheLimit();
+        OutgoingBudget budget = harness.Server.OutgoingBudget.ShouldNotBeNull();
+        TestConnection smaller = harness.Connect("c1");
+        TestConnection larger = harness.Connect("c2");
+        TestConnection sender = harness.Connect("c3");
+        MqttWireConnection kept = smaller.Connection.ShouldNotBeNull();
+        Plug(smaller);
+        Plug(larger);
+        Plug(sender);
+        Send(smaller, 1_000).ShouldBe(MqttSendResult.Taken);
+        Send(larger, 16_000).ShouldBe(MqttSendResult.Taken);
+        int creditOfTheSmaller = kept.CreditBytesNow;
+        int creditOfTheLarger = larger.Connection.ShouldNotBeNull().CreditBytesNow;
+
+        // Act
+        // With the credit back 17,006 bytes wait, and 55,003 more fit only once the larger queue has gone.
+        MqttSendResult result = Send(sender, 55_000);
+        long after = budget.Total;
+        larger.CompleteHeldWrites(new IOException("The socket was aborted."));
+        await larger.RunEnded();
+
+        // Assert
+        creditOfTheSmaller.ShouldBe(OutgoingBudget.ChunkBytes - 1_000 - TopicBytes);
+        creditOfTheLarger.ShouldBe(OutgoingBudget.ChunkBytes - 16_000 - TopicBytes);
+        result.ShouldBe(MqttSendResult.Taken);
+        after.ShouldBe(1_000 + 55_000 + (2 * TopicBytes));
+        kept.StateNow.ShouldBe(ConnectionState.Active);
+        kept.CreditBytesNow.ShouldBe(0);
+        harness.ClosedCalls().ShouldBe(["OnClosed c2 OutgoingLimitPassed"]);
+    }
+
+    /// <summary>
     /// Proves, with eight threads sending to sixteen connections, half of them with a write held, so that the limit is
-    /// passed again and again, that the server's total is exactly the sum of what waits on the open connections once
-    /// the senders have finished, never more than the limit then, and 0 when every connection has ended; and that
-    /// every connection admitted gets one <c>OnClosed</c> and every buffer is back.
+    /// passed again and again, that the server's total is exactly the sum of what waits on the open connections and
+    /// of the credit they hold unused once the senders have finished, never more than the limit then, and 0 when
+    /// every connection has ended; and that every connection admitted gets one <c>OnClosed</c> and every buffer is
+    /// back.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -1354,6 +1798,7 @@ public sealed class TotalOutgoingLimitTests
         long settled = budget.Total;
         long queued = servers.Where(static server => server.StateNow == ConnectionState.Active)
             .Sum(static server => server.QueuedBytesNow);
+        long credit = servers.Sum(static server => server.CreditBytesNow);
         foreach (TestConnection connection in connections)
         {
             connection.CompleteHeldWrites(new IOException("The socket was aborted."));
@@ -1363,7 +1808,7 @@ public sealed class TotalOutgoingLimitTests
         await Task.WhenAll(connections.Select(static connection => connection.Run)).Within("Every run");
 
         // Assert
-        settled.ShouldBe(queued);
+        settled.ShouldBe(queued + credit);
         settled.ShouldBeLessThanOrEqualTo(2 * Limit);
         harness.ClosedCalls().Count(static call => call.EndsWith("OutgoingLimitPassed", StringComparison.Ordinal))
             .ShouldBeGreaterThan(0);

@@ -23,8 +23,13 @@ pull request.
 
 Amended since: [subscription identifiers](2026-12-12-subscription-identifiers-design.md), for
 issue #45, amends section 5.3: the reconnecting client subscribes again, on the connection that
-resumes a session, to a remembered filter whose replacement the server did not confirm. The text
-below is as it was approved.
+resumes a session, to a remembered filter whose replacement the server did not confirm.
+[Credit in chunks](2026-12-14-credit-in-chunks-design.md), for issue #72, amends "Across the
+server" in section 4.5: a link takes credit from the server's total for what waits on it; it
+gives that credit back with what waits when it begins to close, so an away session holds none,
+and what was parked enters the total on attach as the bytes that wait again, without credit.
+While what was parked has the total past its limit, no connection queues out of the credit it
+holds: it asks the relief for room, as a charge does. The text below is as it was approved.
 
 ## 1. Intent
 
