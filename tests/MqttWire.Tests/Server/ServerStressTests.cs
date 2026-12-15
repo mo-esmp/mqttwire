@@ -128,9 +128,11 @@ public sealed class ServerStressTests
     /// <see cref="MqttCloseReason.OutgoingLimitPassed"/> (0x97), and no look at the connection, taken by every thread
     /// after each of its steps, ever finds more deliveries waiting than
     /// <see cref="MqttWireServerOptions.MaxOutgoingMessages"/>, more bytes counted than
-    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>, or more buffers out than a connection may hold. Nothing
-    /// is written after the close; what was written is, for each sender, the first of its messages in order, no more
-    /// than were taken; every buffer is back once and nothing is counted any more.
+    /// <see cref="MqttWireServerOptions.MaxOutgoingBytes"/>, or more buffers out than a connection may hold. The
+    /// limit is also reached exactly: the writer stalls from the first message on, so the senders are taken as many
+    /// messages as the limit admits and not one fewer. Nothing is written after the close; what was written is, for
+    /// each sender, the first of its messages in order, no more than were taken; every buffer is back once and
+    /// nothing is counted any more.
     /// </summary>
     /// <param name="maxOutgoingMessages">
     /// The limit of waiting deliveries.
@@ -179,18 +181,22 @@ public sealed class ServerStressTests
             sequences[sender].Count.ShouldBeLessThanOrEqualTo(run.Taken[sender], $"sender {sender}");
         }
 
-        // What waited when the connection was evicted waits until the stalled write ends, after every sender has
-        // finished, so the looks that followed the eviction saw the limit reached exactly, and none saw it passed.
+        // No look saw a bound passed. That the limit was reached exactly is proved by what was taken, not by the
+        // looks: the close detaches what waits in the hold that begins it, so a look finds the queue full only when
+        // it comes between the last message taken and the eviction, which another sender may make first. The first
+        // message is with the link for as long as the senders run, and every message taken after it waits.
         run.Watch.AssertNoBoundWasPassed(looksAtLeast: Total);
         if (reached == "messages")
         {
-            run.Watch.PeakWaitingDeliveries.ShouldBe(maxOutgoingMessages);
+            // The message being written does not wait: one more than the limit of waiting deliveries.
+            run.Taken.Sum().ShouldBe(1 + maxOutgoingMessages);
         }
         else
         {
-            // As many messages of 11 bytes as fit the limit: one more would have passed it.
+            // As many messages of 11 bytes as fit the limit, the one being written among them: one more would have
+            // passed it.
             const int MessageBytes = TopicLength + PayloadLength;
-            run.Watch.PeakOutgoingBytes.ShouldBe(maxOutgoingBytes / MessageBytes * MessageBytes);
+            run.Taken.Sum().ShouldBe(maxOutgoingBytes / MessageBytes);
         }
 
         link.OverlappingWrites.ShouldBe(0);
@@ -370,8 +376,8 @@ public sealed class ServerStressTests
     /// </param>
     /// <param name="stall">
     /// Whether the writer stalls: the toggling thread then holds the link's writes and never releases them until
-    /// every sender has finished, so that what waits can only grow and stays as it was when the connection was
-    /// evicted, and then ends the write it holds with an error, as an aborted socket does. Otherwise it holds and
+    /// every sender has finished, so that what waits can only grow until the connection is evicted, whose close
+    /// detaches it, and then ends the write it holds with an error, as an aborted socket does. Otherwise it holds and
     /// releases until every sender has finished, and releases what is held at the end.
     /// </param>
     /// <returns>
@@ -452,8 +458,9 @@ public sealed class ServerStressTests
         };
         if (stall)
         {
-            // Held before any thread starts: the first eviction then meets a held write whichever thread runs
-            // first, so what waited at that moment is still there for every look that follows.
+            // Held before any thread starts: the first message is then with the link, whichever thread sends it,
+            // for as long as the senders run, and every message taken after it waits, so the limit decides how
+            // many are taken.
             link.HoldWrites();
         }
 
