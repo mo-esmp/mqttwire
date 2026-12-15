@@ -26,14 +26,19 @@ that separates the two causes (section 4); and `main` beside the change (section
   limit against 17 to 24 without it, where `main` took 95 to 103 against 19 to 21, 4.5 to 5.4
   times. On dedicated threads, 5 to 20 ns are left of the 310 to 430 the total added to each
   message.
-- **Nothing else moved.** One thread that queues (`Held_TrySend`), a message written at once,
-  every benchmark without the option and the relief under overload are where they were, within
+- **Nothing else moved on the paths that queue.** One thread that queues (`Held_TrySend`), a
+  message written at once and every benchmark without the option are where they were, within
   what the runs differ by; the connection object takes 248 bytes, as before.
-- **The second review's fixes** (section 10) cost the paths above nothing that shows. The
-  relief that evicts one large queue was level with `main` in one run of that evening and 14
-  to 45 % above it in three, on a machine that was no longer steady, and the branch before
-  those fixes was above it as well: that is not settled. A relief that only takes credit
-  back, from 3,584 connections, takes 49 to 88 µs.
+- **The second review's fixes** (section 10) cost the paths above nothing that shows. A relief
+  that only takes credit back, from 3,584 connections, takes 49 to 88 µs.
+- **A relief under overload costs more than on `main`,** which BenchmarkDotNet runs minutes
+  apart could not show and both builds in one process do (section 11). Where one large queue
+  is evicted, the branch as the second review left it took 5 to 17 % longer with 1,024 queues
+  and 14 to 29 % longer with 4,096: the walk read each connection's credit with a volatile
+  read, a fifth beside the four it makes on `main`. With an ordinary read, which is all the
+  design needs there, 1 % less to 5 % more with 1,024 and 5 to 9 % more with 4,096 on .NET 10,
+  and 4 to 12 % and 11 to 20 % on .NET 11: at most 1.7 µs and 2 to 10 µs for the message
+  that asks.
 
 ## 2. What was measured
 
@@ -50,7 +55,8 @@ total 128 bytes behind the counter's other fields, where dc418c2 had left it 112
 last of them. One commit after it changes code, for the review: b0c1889, which section 9
 measures on its own. The others change documentation. Each side was built in a worktree of its
 own outside the repository, with the command run from inside that worktree. The second review
-is answered by b1b1b51, cf2db36 and bea087f, which section 10 measures with runs of their own.
+is answered by b1b1b51, cf2db36 and bea087f, which section 10 measures with runs of their own,
+and d80a880 changes one read of the relief's walk, which section 11 measures.
 
 **The method.** BenchmarkDotNet, with `[MemoryDiagnoser]`, both runtimes in one run:
 
@@ -321,7 +327,7 @@ The total is charged once for a batch, not once for a message: 128,000 charges a
 of it gave 58.0 to 69.3 ns without the limit and 62.2 to 74.0 with it for 16 of 16. What is
 left with every connection behind is therefore 5 to 20 ns for a message, against the 310 to
 430 of `main` in the same minutes: the two atomic operations that each batch still costs
-(section 11). The last row is a message written at once, which was added to the probe for the
+(section 12). The last row is a message written at once, which was added to the probe for the
 change: no charge at all, and the same time with the limit as without it.
 
 The probe was also built with the total where dc418c2 had it, 112 bytes behind the last of the
@@ -496,6 +502,10 @@ the queues do, and the reliefs on the way give that credit back and evict nobody
 check that every message is taken, and the count of the connections the measured message
 evicts, are as they were.
 
+"Within its deviations" was all these runs could say, and the deviations are a tenth to a
+quarter of the figures. Section 11 measures the same benchmark with both builds in one
+process, and finds a cost that they hid.
+
 ## 9. After the review
 
 b0c1889 answers the review of the pull request. A thread that records that the total has
@@ -626,8 +636,8 @@ What these show, and what they do not:
 - **So this is not settled.** Near the limit the measured relief finds no credit on any
   connection: what the change adds to it is one read for each connection, of a field beside
   those it reads already, and one flag written twice. Run 1 and section 8 agree with that;
-  runs 2 and 3 do not, on both the change and the branch before the review. Section 11 names
-  what would settle it.
+  runs 2 and 3 do not, on both the change and the branch before the review. Section 11
+  settles it: there is a cost, smaller than runs 2 and 3 read and larger than run 1 did.
 
 Where two or half of the queues are evicted, the deviations are as large as in section 8 and
 no side is apart from another by more than them.
@@ -700,13 +710,142 @@ taken out, three runs of each on .NET 11, and none with them in, twelve runs on 
 It is a test of two threads and of this machine's timing; it cannot prove the order, which the
 design argues.
 
-## 11. What is left
+## 11. The relief under overload, with both builds in one process
 
-- **Whether the relief under overload costs more than on `main`** (section 10). Run 1 and
-  section 8 say no; runs 2 and 3 say 14 to 45 % for one of the three shapes, on a machine that
-  `main` itself then measured unsteadily on, and say the same of the branch before the second
-  review. BenchmarkDotNet runs minutes apart cannot settle that here: the probe, with both
-  builds in one process and the measurements interleaved, can.
+Section 10 could not say whether the relief that evicts one large queue costs more than on
+`main`. This section can, and the answer was yes. Measured on 2026-12-15 between 09:30 and
+10:40, on the machine, SDK and runtimes of section 2.
+
+**The method.** A small program that is not part of the repository, like the probes of section
+4, and needs no patch to either side:
+
+- It loads each build's `MqttWire.Microbench.dll` into an assembly load context of its own,
+  which takes `MqttWire.dll` and `MqttWire.Server.dll` from the folder beside it. Each side is
+  therefore its own build of the benchmark class on its own build of the server, as
+  BenchmarkDotNet would run it. Before it measures it prints, for each side, the files and
+  module version ids of those assemblies and whether the server's counter has `BeginRelief`:
+  `main`'s has not.
+- For the benchmark method it is given it does what BenchmarkDotNet's engine does for a
+  benchmark with `[InvocationCount(1)]` (`Engine.RunIteration`, 0.15.8): the method's
+  `[IterationSetup]`, a collection (`GC.Collect`, `GC.WaitForPendingFinalizers`,
+  `GC.Collect`), one invocation, timed with `Stopwatch`, its `[IterationCleanup]`, and a
+  collection again; after each collection it waits until the thread pool has nothing queued.
+  The process runs at high priority.
+- A round does that once for each side, and the side that goes first moves on by one every
+  round. 300 rounds warm up, long enough for the optimized code of both sides; then 1,000
+  rounds are measured with 1,024 queues and 400 with 4,096. A side's figure is the median of
+  its rounds, and a ratio is that of two medians.
+- Each build was made in a clean worktree of its commit outside the repository, with the
+  command run from inside it (`dotnet build -c Release bench/MqttWire.Microbench`, SDK
+  11.0.101), and the probe ran each runtime's build of itself on that runtime's builds.
+
+**The collection between the setup and the invocation matters here.** The first version of the
+program left it out, and measured the branch 9 to 21 % *below* `main` (0.82, 0.81, 0.79 and
+0.91 times, .NET 11, 1,024 queues). The branch's setup ends with a relief of its own, the one
+that takes back the credit the first queues took (section 8), and that relief walks every
+connection just before the measured one does. With the collection in between, as in
+BenchmarkDotNet, neither side's setup reaches its measurement.
+
+**The commits.** `main` is 70dcbe1, as it is: the overload benchmark's file is the same on both
+sides. "Before the fix" is afc45ed, the head the second review's answer left, whose code is
+bea087f. "The fix" is d80a880. No build or test ran during a run.
+
+**The same build on both sides** reads 0.995 and 1.007 times itself for `main` (.NET 11 and
+.NET 10), 1.010 and 1.010 for afc45ed, and 1.032 and 0.996 for d80a880, with 1,024 queues: the
+program tells two sides apart to about 3 %.
+
+**`TrySend_EvictsTheOneLargeQueue`,** microseconds for the one message, the median with the
+quartiles in brackets, from the first run that had all three sides in one process; every side
+allocated 776 bytes in every run:
+
+| Runtime | Queues | `main` | Before the fix | The fix |
+|---|---|---|---|---|
+| .NET 10 | 1,024 | 14.44 (13.67 to 15.50) | 15.12 (14.24 to 16.42) | 14.60 (13.83 to 15.67) |
+| .NET 10 | 4,096 | 47.21 (43.82 to 53.34) | 56.81 (51.61 to 62.09) | 51.48 (47.62 to 56.29) |
+| .NET 11 | 1,024 | 18.71 (16.17 to 22.54) | 20.60 (17.79 to 24.42) | 20.33 (17.67 to 24.06) |
+| .NET 11 | 4,096 | 52.29 (47.78 to 59.54) | 66.46 (60.73 to 74.50) | 60.46 (56.54 to 65.86) |
+
+A process differs from the next by more than the sides differ within one (`main` with 1,024
+queues on .NET 11 read 11.9 to 23.7 µs across the processes of that hour), so what counts is
+the ratio within a process. Every run's ratio to `main`:
+
+| Runtime | Queues | Before the fix | The fix |
+|---|---|---|---|
+| .NET 10 | 1,024 | 1.09, 1.06, 1.07, 1.05, 1.06 | 1.01, 1.02, 1.05, 0.99, 1.04, 1.02, 1.02, 1.00 |
+| .NET 10 | 4,096 | 1.20, 1.20, 1.21, 1.20, 1.19 | 1.09, 1.08, 1.05, 1.07, 1.07, 1.06, 1.05, 1.05 |
+| .NET 11 | 1,024 | 1.17, 1.12, 1.14, 1.10, 1.11 | 1.09, 1.08, 1.10, 1.04, 1.11, 1.07, 1.12, 1.05 |
+| .NET 11 | 4,096 | 1.29, 1.25, 1.14, 1.27, 1.28 | 1.16, 1.18, 1.16, 1.15, 1.20, 1.11, 1.13, 1.18 |
+
+Before the fix: two processes of `main` and afc45ed alone, one in each order; one with two
+variants beside them; two with the three sides. The fix: those two with the three sides; four
+of `main` and d80a880 alone, two in each order; and two more with a variant beside them.
+
+**Where it was.** With counters added to `main` and to the fix (each relief asked for and
+each walk, counted and timed inside the server), an invocation makes one relief and one walk on both; the
+time outside the relief is the same, 8.3 to 8.7 µs with 1,024 queues and 12.2 to 13.5 with
+4,096; and the walk is the difference. The walk's loop on `main` loads four things for each
+connection, each with a volatile read: the slot, the state and the two counts. On arm64 the
+compiler makes each of those an acquiring load (`ldapr`). afc45ed read the credit the same way,
+a fifth. The design does not need that: the read has to come after the relief's flag, and the
+full barrier that follows the flag's write gives that order to every read after it (the
+design, 5.4). d80a880 makes it an ordinary read: in the optimized code of .NET 11 the fixed
+loop is `main`'s with one `ldr` and one `cbnz` more. The walk timed alone, 3,000 times in
+turns on the same 1,026 connections, takes 2.6 to 3.3 ns for a connection on `main` on both
+runtimes; afc45ed 1.14 and 1.19 times that; d80a880 0.98 and 0.92 times on .NET 11 and 1.00
+and 1.01 on .NET 10, with `main` against itself at 1.00 and 0.99.
+
+**What is left** is in the walk still: timed inside the measured invocation, where the
+connections are not in the nearest cache, the fixed walk took 3.83 and 3.96 µs against 3.54
+and 3.54 with 1,024 queues, and 34.7 and 34.7 against 31.7 and 32.2 with 4,096: 0.3 to 0.8 ns
+for a connection, for one more read of a line the walk reads anyway and one more branch. In
+the whole message that is the last column above: nothing to 5 % with 1,024 queues and 5 to 9 %
+with 4,096 on .NET 10, 4 to 12 % and 11 to 20 % on .NET 11. Why .NET 11 pays about twice what
+.NET 10 does was not found. Reading the credit after the two counts instead of before them
+changed nothing (0.98 to 1.03 times the fix, eight processes).
+
+**With the caches emptied** (64 MiB written between the collection and the invocation), one
+run with the three sides, microseconds and the ratios to `main`:
+
+| Runtime | Queues | `main` | Before the fix | The fix |
+|---|---|---|---|---|
+| .NET 10 | 1,024 | 31.58 | 36.62 (1.16) | 34.10 (1.08) |
+| .NET 10 | 4,096 | 89.75 | 112.69 (1.26) | 101.42 (1.13) |
+| .NET 11 | 1,024 | 32.33 | 38.79 (1.20) | 35.62 (1.10) |
+| .NET 11 | 4,096 | 91.10 | 119.00 (1.31) | 106.48 (1.17) |
+
+**The other two shapes,** 1,024 queues, one run with the three sides (600 and 300 rounds):
+
+| Benchmark | Runtime | `main` | Before the fix | The fix | Allocated |
+|---|---|---|---|---|---|
+| `TrySend_EvictsTwoOfTheQueues` | .NET 10 | 31.42 | 32.17 (1.02) | 31.67 (1.01) | 856 B |
+| `TrySend_EvictsTwoOfTheQueues` | .NET 11 | 32.31 | 34.00 (1.05) | 34.00 (1.05) | 856 B |
+| `TrySend_EvictsHalfTheQueues` | .NET 10 | 79.52 | 81.48 (1.03) | 80.83 (1.02) | 58,808 B |
+| `TrySend_EvictsHalfTheQueues` | .NET 11 | 79.69 | 82.96 (1.04) | 81.08 (1.02) | 58,808 B |
+
+The same walk in a longer relief: 1 to 5 %.
+
+**What the program did not settle.** A relief that only takes credit back
+(`TrySend_ReclaimsUnusedCredit`), afc45ed against d80a880: 0.68 and 1.20 times on .NET 11 and
+0.79 and 1.21 on .NET 10, with the side that was loaded second the faster one in all four
+processes. That benchmark keeps its 3,584 connections for the whole run, so where each side's
+connections lie decides more than the read does; section 10's figures for it stand. And the
+walk alone with 4,096 queues gave 1.06 and 0.92 times `main` on .NET 11 and 1.14 and 0.86 on
+.NET 10 for the same two builds in the two orders.
+
+**What this says of sections 8 and 10.** The cost was in the change from the start: the branch
+before the second review read the credit on the walk with a volatile read as well. Section 8
+called every pair "within its deviations", which was true of deviations of a tenth to a
+quarter, and section 10's run 1 read the relief level with `main` for the same reason. Its
+runs 2 and 3 read 14 to 45 %, more than there was.
+
+## 12. What is left
+
+- **A relief under overload costs a read and a branch more for each connection it walks**
+  (section 11): for the message that evicts one large queue, nothing to 5 % with 1,024 queues
+  and 5 to 9 % with 4,096 on .NET 10, and 4 to 12 % and 11 to 20 % on .NET 11, which is at
+  most 1.7 µs and 2 to 10 µs; 1 to 5 % where two or half of the queues are evicted. The read
+  is what lets the relief take credit back before it evicts. Why it costs .NET 11 about twice
+  what it costs .NET 10 was not found.
 - **A relief that only takes credit back costs a lock and an atomic add for each connection
   that holds credit,** 49 to 88 µs for 3,584 of them, under the relief's lock, where `main`
   has no such relief. It is rare by the design's argument (5.4), not by a measurement of a

@@ -211,7 +211,10 @@ close a client for room the server has.
 - **The walk reads each open connection's credit, one field, without its lock,** and takes the
   lock only of a connection that shows some: under it, it gives the credit back and reads what
   waits for that connection. The flag is written behind a full barrier, so the read is no
-  older than the flag.
+  older than the flag. That is all the order the read needs, so it is an ordinary read, not a
+  volatile one: on arm64 a volatile read is an acquiring load, and as a fifth beside the four
+  the walk makes for a connection anyway it cost a relief under overload 5 to 29 % until it
+  was measured in one process with `main` (the report, section 11).
 - **A credit read as 0 means that the connection holds none and comes to hold none until the
   relief ends.** A connection can be in the middle of making credit when the relief begins, in
   a hold of its lock that read the flag clear. So a connection that holds no credit shows that
@@ -243,7 +246,9 @@ close a client for room the server has.
 - **The walk costs one read more for each connection,** and a lock and an atomic add only for
   those that show credit. Near the cap that is the first relief alone: the total is scarce
   then, no chunk is handed out and no credit kept (5.2, 5.3), so the reliefs that follow find
-  none, and cost what they did before credit.
+  none, and cost what they did before credit but for that read and its branch: 0.3 to 0.8 ns
+  for a connection, measured inside a relief that evicts one large queue (the report, section
+  11).
 - **A connection pays a barrier where its credit comes from nothing:** with the chunk it takes
   when it falls behind, beside the compare-exchange it makes then anyway, and when it keeps
   credit having used up exactly what it had. Not for a message its credit covers, and not near
@@ -432,11 +437,16 @@ change, each pair in one session:
   and allocate what they did, and the connection object takes 248 bytes.
 - **A message written at once** reaches neither the counter nor the credit, on dedicated
   threads the same with the limit as without it.
-- **Under overload** (`TotalLimitOverloadBenchmarks`, both shapes and the one large queue) every
-  pair of the first measurement lies within its deviations. Measured again after the second
-  review, on a machine that was less steady, the relief that evicts the one large queue was
-  level with `main` in one run and 14 to 45 % above it in three, as was the branch before
-  that review: not settled (the report, section 10).
+- **Under overload** (`TotalLimitOverloadBenchmarks`) BenchmarkDotNet runs minutes apart could
+  not tell the sides apart: every pair of the first measurement lies within its deviations, a
+  tenth to a quarter of the figures, and the runs after the second review disagree with each
+  other (the report, sections 8 and 10). With both builds in one process and their
+  measurements in turns (the report, section 11), the message that evicts one large queue
+  takes 1 % less to 5 % more than on `main` with 1,024 queues and 5 to 9 % more with 4,096 on
+  .NET 10, and 4 to 12 % and 11 to 20 % more on .NET 11: at most 1.7 µs and 2 to 10 µs, for
+  the read of each connection's credit. Where two or half of the queues are evicted, 1 to
+  5 %. Before that measurement the read was a volatile one, and the same message took 5 to
+  17 % and 14 to 29 % more.
 - **A relief that only takes credit back,** from 3,584 connections that hold a chunk each:
   49 to 88 µs for the message that asks, where `main`, which has no credit and so room for
   it, takes 1.3 to 2.0; the same 696 bytes allocated. Every connection stays (the report,
@@ -483,6 +493,11 @@ change, each pair in one session:
    reads one byte more where it queues. The alternative, taking all credit back in the attach
    that takes the total past the cap, costs the path nothing but walks every connection under
    the registry's and the session's locks.
+10. The walk reads a connection's credit with an ordinary read (5.4), and a relief under
+    overload is left 0.3 to 0.8 ns dearer for each connection than on `main` (the report,
+    section 11). The read cannot be left out for a connection with nothing waiting, although
+    such a connection holds no credit: one that is about to take its first chunk shows that
+    in the credit field before anything waits for it, and the walk has to see it.
 
 ## 10. Found, and left as it was
 

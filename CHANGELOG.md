@@ -243,8 +243,10 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
     Four threads that broadcast to 64 subscribers each, all of them behind, took 114 to 147 ns
     for a delivery with the limit set and take 25 to 29, what they take without it. Within an
     eighth of the limit every message is counted alone, as before, so the limit is met where it
-    was and a connection is still chosen by what waits for it. Without the limit nothing
-    changes, and the connection object keeps its size
+    was and a connection is still chosen by what waits for it. The message that has to
+    disconnect a client for room reads one field more of every connection: among 4,096
+    connections it takes 5 to 9 % longer on .NET 10 and 11 to 20 % on .NET 11, 2 to 10 µs.
+    Without the limit nothing changes, and the connection object keeps its size
     ([the design](docs/specs/2026-12-14-credit-in-chunks-design.md),
     [the measurement](docs/bench/2026-12-credit-in-chunks.md)).
   - A limit on how fast clients connect is left to ASP.NET Core's rate limiter, on the endpoint

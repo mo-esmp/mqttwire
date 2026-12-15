@@ -335,8 +335,8 @@ public sealed partial class MqttWireConnection
     /// chunk is being asked for, the figure is <see cref="AnnouncedCredit"/>, not an amount. An ordinary read, not a
     /// volatile one, on purpose: the order it needs is that it comes after the relief's flag, which the full barrier
     /// of <see cref="OutgoingBudget.BeginRelief"/> gives every read that follows it, and a volatile read would cost
-    /// the walk a barrier more for every connection on arm64, a tenth to a quarter of a relief under overload (the
-    /// report of credit in chunks, section 12).
+    /// the walk an acquiring load more for every connection on arm64, which a relief under overload showed (the
+    /// report of credit in chunks, section 11).
     /// </summary>
     internal int CreditBytesNow => _creditBytes;
 
