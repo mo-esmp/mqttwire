@@ -49,7 +49,7 @@ and send a message from each.
   router always calls `Remove` from `OnClosed`.
 - The chat keeps no retained message: a group has no "last message" to show a member who joins.
   A host that wants one calls the router's `Retain` before `PublishFrom`
-  ([the README](../../README.md#retained-messages)).
+  ([the router guide](../../docs/router.md#retained-messages)).
 
 **`ChatSession`** (the client's side):
 
