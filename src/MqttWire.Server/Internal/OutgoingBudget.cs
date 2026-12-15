@@ -123,7 +123,10 @@ internal sealed class OutgoingBudget
     /// together grows no further past the limit (the design of credit in chunks, 5.6). Read by every connection
     /// that queues out of its credit, from the line that is written only when the level changes; only when that
     /// says the total is past the limit is the total itself read, so that a level that is a change behind never
-    /// sends a connection to the relief for nothing.
+    /// sends a connection to the relief for nothing. The level is also a change behind while a session's bytes
+    /// arrive, between the add of <see cref="ChargeOver"/> and its record: a connection that reads it then queues
+    /// out of its credit as it would have just before they arrived, which changes nothing in the total, and the
+    /// total is not read for every message to close that moment (the same design, 5.6).
     /// </summary>
     public bool IsOverLimit => _level == Over && Volatile.Read(ref _total) > _limit;
 

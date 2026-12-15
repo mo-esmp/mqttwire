@@ -327,7 +327,13 @@ when what waits is still too much, as it does for a charge. The connection reads
 level for this (5.5), from the line it reads anyway, and the total itself only when the level
 says that it is past the limit, so that a level that is a change behind sends nobody to the
 relief for nothing. A send that read the level just before the session's bytes arrived came
-before them, and is counted as it would have been.
+before them, and is counted as it would have been. So is one that reads the level while they
+arrive, after the total has them and before the level says so (`ChargeOver` adds, then
+records): the attach has not ended, the send changes nothing in the total, and what it leaves
+is what the same send would have left just before the attach. The total is past the cap by no
+more than the session brought either way, and what waits is never more than the total. Reading
+the total itself for every message that credit covers would close that moment, at the price
+of a read, for each message that waits, of the line that every chunk writes; it is not done.
 
 ### 5.7 Cost
 
