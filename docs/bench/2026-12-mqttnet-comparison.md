@@ -169,7 +169,7 @@ median of 35.1 ns, against 16.9 ns in run 2; run 2 is the one to read, and in it
 encode is 0.89 of MQTTnet's time. On .NET 10 MqttWire's encode is the slower in both runs, by
 4 to 5 ns, while it does more of the work (section 1). MqttWire's own encode is 6.5 ns faster on
 .NET 11 than on .NET 10 in run 2, as `EncodePublishLongTopic` was in
-[the .NET 11 report](2026-11-net11.md); why was not looked into.
+[the .NET 11 report](2026-11-net11.md); the cause was not looked into.
 
 ## 6. What was not measured
 

@@ -97,7 +97,7 @@ process allocates per operation on .NET 10
 | Burst of 50, blocking, per message | 0.51 (0.40 to 0.55) | 0.37 (0.24 to 0.44) | 1,939 | 5,997 |
 | Burst of 50, awaiting, per message | 0.51 (0.29 to 0.56) | 0.50 (0.41 to 0.52) | 1,936 | 5,965 |
 
-- **MqttWire's client is the faster in every run,** and a burst takes it about half of MQTTnet's
+- **MqttWire's client is faster in every run,** and a burst takes it about half of MQTTnet's
   time or less. In BenchmarkDotNet a QoS 0 publish, timed to the broker's receipt, takes it 7.2
   and 6.9 microseconds on .NET 10 and .NET 11, against 15.1 and 13.2 for MQTTnet's.
 - **The bytes are those of the whole process for each operation,** the broker and the WebSocket
@@ -147,12 +147,13 @@ which is the framework's, not MqttWire's
 dotnet build -c Release
 dotnet run -c Release -f net10.0 --no-build --project bench/MqttWire.Microbench -- --both-runtimes --filter "*ClientComparisonBenchmarks*" "*CodecComparisonBenchmarks*"
 dotnet bench/MqttWire.Probe/bin/Release/net10.0/MqttWire.Probe.dll
+dotnet bench/MqttWire.Probe/bin/Release/net11.0/MqttWire.Probe.dll
 dotnet run -c Release -f net10.0 --no-build --project bench/MqttWire.Microbench -- --both-runtimes --filter "*.CodecBenchmarks.*" "*ClientBenchmarks*"
 dotnet run -c Release -f net10.0 --no-build --project bench/MqttWire.Bench -- run
 ```
 
 The second compares the clients and the codecs with MQTTnet's on .NET 10 and .NET 11 in one
-BenchmarkDotNet run, the third is the probe (its `net11.0` build runs it on .NET 11), the fourth
+BenchmarkDotNet run, the third and fourth are the probe on .NET 10 and on .NET 11, the fifth
 times MqttWire's codec and client alone, and the last is the idle-memory benchmark.
 
 ## Server
