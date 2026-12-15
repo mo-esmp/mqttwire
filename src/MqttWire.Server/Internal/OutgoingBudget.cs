@@ -9,7 +9,8 @@ namespace MqttWire.Server.Internal;
 /// that is not closing counts here what waits for it, a delivery or a control packet, and credit it has taken for
 /// what it queues next: far from the limit it takes that credit a chunk at a time (<see cref="ChunkBytes"/>), so that
 /// the cores that queue at the same moment write this one counter once for many messages; within an eighth of the
-/// limit it counts every message alone, as it did before there was credit. So the total is the sum, over the
+/// limit it takes no more credit and keeps none, so that once it has used up what it holds it counts every message
+/// alone, as it did before there was credit. So the total is the sum, over the
 /// connections that are not closing, of what waits for each, less the delivery it is writing, and of its unused
 /// credit: never less than what waits, and never more than the limit, but for what a resumed session brings
 /// (<see cref="ChargeOver"/>). A connection gives its credit back when nothing waits for it any more, when it begins

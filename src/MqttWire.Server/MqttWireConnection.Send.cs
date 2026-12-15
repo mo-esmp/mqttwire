@@ -445,8 +445,8 @@ public sealed partial class MqttWireConnection
         int credit = held - bytes;
         if (credit < 0)
         {
-            // A chunk is asked for only far from the limit, where one may be counted: near it every message is
-            // counted alone, and pays for no barrier.
+            // A chunk is asked for only far from the limit, where one may be counted: near it the bytes the credit
+            // does not cover are counted alone, and pay for no barrier.
             bool withCredit = -credit < OutgoingBudget.ChunkBytes && !budget.IsScarce;
             if (withCredit && held == 0)
             {

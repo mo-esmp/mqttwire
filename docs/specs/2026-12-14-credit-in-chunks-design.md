@@ -358,7 +358,9 @@ drained; a barrier when credit is kept where none was held.
 **A relief** reads one field more of each connection, and takes the lock of those that show
 credit (5.4).
 
-**Near the cap** every message that waits is counted alone, as before.
+**Near the cap** no chunk is handed out and no credit kept (5.2, 5.3): a connection uses up
+the credit it still holds, less than two chunks and gone with the next delivery that leaves its
+queue, and every message that waits after that is counted alone, as before.
 
 ## 6. The issue's conditions, and where each is met
 
@@ -385,8 +387,8 @@ The tests of the total's exactness say what the total promises now:
 - Many small messages behind one held write change the total once.
 - A queue that drains gives its credit back with its last delivery, not later; a long queue
   that is written out never holds two chunks unused.
-- Within an eighth of the limit, a message that waits is counted alone and leaves the total
-  alone.
+- Within an eighth of the limit, a message that waits for a connection without credit is
+  counted alone and leaves the total alone.
 - A relief that finds the total full of credit takes it back and evicts nobody; one that is
   still short after that evicts the connection with the most bytes waiting, not the one with
   the most credit.
