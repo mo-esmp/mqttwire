@@ -14,19 +14,37 @@ itself.
 > until 1.0.
 
 ```csharp
-// The server, in an ASP.NET Core host.
+// The server: Program.cs of an ASP.NET Core host.
+using MqttWire;
+using MqttWire.Server;
+
+WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 builder.Services.AddMqttWireServer<ChatHandler>();
+
+WebApplication app = builder.Build();
 app.UseWebSockets();
 app.MapMqttWire("/mqtt");
+app.Run();
 
 public sealed class ChatHandler : IMqttWireHandler
 {
     private readonly MqttTopicRouter _router = new();
 
+    public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken) =>
+        ValueTask.FromResult(request.UserName is null   // who may connect: check a token or a password here
+            ? MqttConnectResult.Refuse(MqttReasonCode.BadUserNameOrPassword, "A user name is required.")
+            : MqttConnectResult.Accept());
+
+    public MqttAdmitResult OnAdmit(MqttWireConnection connection, MqttWireConnection? replaces) =>
+        MqttAdmitResult.Accepted;   // a new connection with the same client id takes over the old one
+
     public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options) =>
         _router.Subscribe(connection, topicFilter, options)
             ? MqttSubscribeResult.Granted(options.QoS)
             : MqttSubscribeResult.NotAuthorized;
+
+    public void OnUnsubscribe(MqttWireConnection connection, string topicFilter) =>
+        _router.Unsubscribe(connection, topicFilter);
 
     public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
     {
@@ -34,9 +52,8 @@ public sealed class ChatHandler : IMqttWireHandler
         return MqttPublishResult.Accepted;
     }
 
-    public void OnClosed(MqttWireConnection connection, MqttCloseReason reason) => _router.Remove(connection);
-
-    // OnConnectAsync (who may connect), OnAdmit and OnUnsubscribe: see the server guide.
+    public void OnClosed(MqttWireConnection connection, MqttCloseReason reason) =>
+        _router.Remove(connection);   // always: the router keeps a subscriber until it is removed
 }
 ```
 
