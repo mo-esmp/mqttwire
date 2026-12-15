@@ -1658,26 +1658,33 @@ public sealed class TotalOutgoingLimitTests
         // Act
         relief.Start();
         bool taken = true;
-        for (int round = 0; round < Rounds; round++)
+        try
         {
-            connection.Link.HoldWrites();
-            taken &= server.TrySend(ServerHarness.Topic, ReadOnlyMemory<byte>.Empty, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
-            if (keepsCredit)
+            for (int round = 0; round < Rounds; round++)
             {
-                taken &= server.TrySend(ServerHarness.Topic, half, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
-                taken &= server.TrySend(ServerHarness.Topic, half, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
-            }
-            else
-            {
-                taken &= server.TrySend(ServerHarness.Topic, small, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
-            }
+                connection.Link.HoldWrites();
+                taken &= server.TrySend(ServerHarness.Topic, ReadOnlyMemory<byte>.Empty, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                if (keepsCredit)
+                {
+                    taken &= server.TrySend(ServerHarness.Topic, half, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                    taken &= server.TrySend(ServerHarness.Topic, half, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                }
+                else
+                {
+                    taken &= server.TrySend(ServerHarness.Topic, small, MqttQoS.AtMostOnce) == MqttSendResult.Taken;
+                }
 
-            connection.CompleteHeldWrites();
-            _ = connection.Link.TakeWritten();
+                connection.CompleteHeldWrites();
+                _ = connection.Link.TakeWritten();
+            }
         }
-
-        Volatile.Write(ref stop, value: true);
-        relief.JoinWithin("The thread that begins the reliefs");
+        finally
+        {
+            // Whatever the sends threw: the other thread spins until it is told to stop, and is no background
+            // thread, so left running it would keep the test host from ending.
+            Volatile.Write(ref stop, value: true);
+            relief.JoinWithin("The thread that begins the reliefs");
+        }
 
         // Assert
         taken.ShouldBeTrue();
