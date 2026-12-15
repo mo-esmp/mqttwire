@@ -61,6 +61,42 @@ public sealed class OutgoingBudgetTests
     }
 
     /// <summary>
+    /// Proves that the counter says whether a chunk would be counted exactly where a charge decides it, and not
+    /// only where the total is scarce: with room for a chunk and an eighth of the limit beside it, it says so and a
+    /// charge counts a chunk; with one byte less, it says no, while the total is not yet scarce, and a charge
+    /// counts its bytes alone. So a connection that asks first pays the barrier of a chunk only where it gets one.
+    /// </summary>
+    [Fact]
+    public void CountsChunks_RoomForAChunkBesideAnEighthOfTheLimitOrOneByteLess_SaysWhatAChargeCounts()
+    {
+        // Arrange: of 80 KiB, 10 KiB stay free of credit, so a chunk is counted while 26,624 bytes of room are left.
+        const long Limit = 81_920;
+        const int LastRoomForAChunk = (int)(Limit / 8) + OutgoingBudget.ChunkBytes;
+        OutgoingBudget budget = new(Limit);
+        budget.TryCharge((int)Limit - LastRoomForAChunk, withCredit: false).ShouldNotBe(0);
+
+        // Act
+        bool withRoom = budget.CountsChunks;
+        budget.TryCharge(1, withCredit: false).ShouldBe(1);
+        bool oneByteLess = budget.CountsChunks;
+        bool scarceOneByteLess = budget.IsScarce;
+        int alone = budget.TryCharge(100, withCredit: true);
+        budget.Release(101);
+        bool withRoomAgain = budget.CountsChunks;
+        int chunk = budget.TryCharge(100, withCredit: true);
+
+        // Assert
+        withRoom.ShouldBeTrue();
+        oneByteLess.ShouldBeFalse();
+        scarceOneByteLess.ShouldBeFalse();
+        alone.ShouldBe(100);
+        withRoomAgain.ShouldBeTrue();
+        chunk.ShouldBe(OutgoingBudget.ChunkBytes);
+        budget.CountsChunks.ShouldBeFalse();
+        budget.IsScarce.ShouldBeFalse();
+    }
+
+    /// <summary>
     /// Proves that a chunk is counted only while it leaves an eighth of the limit free: the last charge that does
     /// counts a chunk, and the next counts its own bytes, so that credit never takes the room near the limit.
     /// </summary>

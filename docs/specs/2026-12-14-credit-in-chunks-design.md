@@ -251,8 +251,11 @@ close a client for room the server has.
   11).
 - **A connection pays a barrier where its credit comes from nothing:** with the chunk it takes
   when it falls behind, beside the compare-exchange it makes then anyway, and when it keeps
-  credit having used up exactly what it had. Not for a message its credit covers, and not near
-  the cap, where it asks for no chunk.
+  credit having used up exactly what it had. Not for a message its credit covers, and not
+  where a chunk would no longer be counted, which the counter's level tells it (5.5): there it
+  asks for none. That holds a chunk's width before the total is scarce too, where a connection
+  without credit would otherwise pay the barrier for every message it queues behind another
+  and get no chunk for it.
 - **A relief that only gives credit back is rare.** When the credit was the room, the total
   falls back to what waits, and chunks are handed out again only while an eighth of the limit
   stays free after them. Before the next such relief the bytes that wait have therefore grown
@@ -282,9 +285,12 @@ its unused credit. So:
 - **It is 0 when nothing waits anywhere,** since a connection with nothing waiting holds no
   credit.
 
-**Scarce, and past the cap.** The counter keeps one more thing, in one byte: whether less than
-an eighth of the limit is free, and whether the total is past the limit, which what a resumed
-session brought can make it (5.6). It is written only when it changes, by a thread that changed
+**Scarce, and past the cap.** The counter keeps one more thing, in one byte: whether a chunk
+asked for would still be counted, whether less than an eighth of the limit is free, and whether
+the total is past the limit, which what a resumed session brought can make it (5.6). The first
+is the comparison a charge makes (5.2), a chunk's width before the second: a connection reads
+it before it asks for credit, so that it asks, and shows the relief that it is about to hold
+some (5.4), only where a chunk comes of it. It is written only when it changes, by a thread that changed
 the total, and lies with the limit and the relief's flag (5.4) on a line of its own: the total
 is 128 bytes behind the last of them, the longest cache line there is, and a test holds it
 there. So reading it costs a connection nothing while the total keeps away from the cap. Two threads that change the total at the same moment can

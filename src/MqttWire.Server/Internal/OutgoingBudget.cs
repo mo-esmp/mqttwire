@@ -33,20 +33,27 @@ internal sealed class OutgoingBudget
     public const int ChunkBytes = 16_384;
 
     /// <summary>
-    /// The <see cref="_level"/> of a total that leaves an eighth of the limit free, or more.
+    /// The <see cref="_level"/> of a total that leaves room for a chunk and an eighth of the limit beside it, or
+    /// more: a chunk asked for is counted (<see cref="TryCharge"/>).
     /// </summary>
     private const byte Roomy = 0;
 
     /// <summary>
+    /// The <see cref="_level"/> of a total that leaves an eighth of the limit free, but not a chunk beside it: no
+    /// chunk is counted any more, and credit is still kept for what leaves a queue.
+    /// </summary>
+    private const byte Tight = 1;
+
+    /// <summary>
     /// The <see cref="_level"/> of a total within an eighth of the limit.
     /// </summary>
-    private const byte Scarce = 1;
+    private const byte Scarce = 2;
 
     /// <summary>
     /// The <see cref="_level"/> of a total past the limit, which only what a resumed session brought makes it
     /// (<see cref="ChargeOver"/>).
     /// </summary>
-    private const byte Over = 2;
+    private const byte Over = 3;
 
     /// <summary>
     /// The most bytes the total may reach: <see cref="MqttWireServerOptions.MaxTotalOutgoingBytes"/>.
@@ -62,8 +69,9 @@ internal sealed class OutgoingBudget
     private readonly long _reserve;
 
     /// <summary>
-    /// How near the total is to the limit: <see cref="Roomy"/>, <see cref="Scarce"/> when it leaves less room than
-    /// <see cref="_reserve"/>, or <see cref="Over"/> when it is past the limit. Written only when it changes, by a
+    /// How near the total is to the limit: <see cref="Roomy"/>, <see cref="Tight"/> when a chunk would leave less
+    /// room than <see cref="_reserve"/>, <see cref="Scarce"/> when the total itself leaves less, or
+    /// <see cref="Over"/> when it is past the limit. Written only when it changes, by a
     /// thread that changed the total, which then reads the total again (<see cref="NoteRoom"/>): while changes are
     /// being made on other threads it may be a change behind, and once they have ended it is right.
     /// </summary>
@@ -115,7 +123,19 @@ internal sealed class OutgoingBudget
     /// limit decides. Read by every connection that takes a message off its queue, from a line that is written only
     /// when the value changes.
     /// </summary>
-    public bool IsScarce => _level != Roomy;
+    public bool IsScarce => _level >= Scarce;
+
+    /// <summary>
+    /// Gets a value indicating whether a chunk asked for now would be counted, were no relief at work: the total
+    /// leaves room for one and an eighth of the limit beside it, which is what <see cref="TryCharge"/> asks of a
+    /// chunk. A change behind at most while the total is being changed on other threads, as
+    /// <see cref="IsScarce"/> is. A connection asks for credit only then, and so pays the barrier that shows a
+    /// connection without credit to the relief (<see cref="IsRelieving"/>) only where a chunk comes of it: with
+    /// less room left, its bytes are counted alone and without that barrier, also in the last chunk's width before
+    /// the total is scarce, where otherwise every message queued behind another would pay one and get no credit
+    /// for it.
+    /// </summary>
+    public bool CountsChunks => _level == Roomy;
 
     /// <summary>
     /// Gets a value indicating whether the total is past the limit now, which only what a resumed session brought
@@ -242,7 +262,7 @@ internal sealed class OutgoingBudget
     /// </returns>
     public long GetCreditToReturn(long credit, bool nothingWaits)
     {
-        if (nothingWaits || _level != Roomy || _relieving)
+        if (nothingWaits || _level >= Scarce || _relieving)
         {
             return credit;
         }
@@ -325,13 +345,15 @@ internal sealed class OutgoingBudget
     /// The limit less the total; negative when the total is past the limit.
     /// </param>
     /// <returns>
-    /// <see cref="Over"/>, <see cref="Scarce"/> or <see cref="Roomy"/>.
+    /// <see cref="Over"/>, <see cref="Scarce"/>, <see cref="Tight"/> or <see cref="Roomy"/>.
     /// </returns>
     private byte GetLevel(long room)
     {
         if (room >= _reserve)
         {
-            return Roomy;
+            // The comparison a charge makes before it counts a chunk (TryCharge), so that the level says what a
+            // charge would do.
+            return room - ChunkBytes >= _reserve ? Roomy : Tight;
         }
 
         return room < 0 ? Over : Scarce;
