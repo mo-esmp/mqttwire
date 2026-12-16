@@ -1,6 +1,7 @@
 ﻿using System.Buffers;
 using System.Diagnostics;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -29,7 +30,7 @@ internal sealed class ServerConnections
     /// <summary>
     /// The links of the connections, kept so that <see cref="Close"/> can end them.
     /// </summary>
-    private readonly List<DiscardingLink> _links = [];
+    private readonly List<IMqttLink> _links = [];
 
     /// <summary>
     /// Creates and starts the server with the default options.
@@ -76,7 +77,7 @@ internal sealed class ServerConnections
     /// <exception cref="InvalidOperationException">
     /// The server did not admit the connection before the call returned.
     /// </exception>
-    public MqttWireConnection Connect(string clientId) => Connect(clientId, out _);
+    public MqttWireConnection Connect(string clientId) => Connect(clientId, out DiscardingLink _);
 
     /// <summary>
     /// Connects a client and returns the server's connection for it, with the link it writes to, which can hold a
@@ -96,13 +97,94 @@ internal sealed class ServerConnections
     /// </exception>
     public MqttWireConnection Connect(string clientId, out DiscardingLink link)
     {
-        // An MQTT 5 CONNECT with a clean start, no keep-alive and no properties.
-        byte[] connect =
-        [
-            0x10, (byte)(13 + clientId.Length), 0x00, 0x04, (byte)'M', (byte)'Q', (byte)'T', (byte)'T', 0x05, 0x02,
-            0x00, 0x00, 0x00, 0x00, (byte)clientId.Length, .. System.Text.Encoding.ASCII.GetBytes(clientId),
-        ];
-        link = new DiscardingLink(connect);
+        link = new DiscardingLink(ConnectBytes(clientId));
+        return Admit(clientId, link);
+    }
+
+    /// <summary>
+    /// Connects a client and returns the server's connection for it, with the link that hands the server the bytes
+    /// the benchmark feeds it.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id, in ASCII and unique among the connections.
+    /// </param>
+    /// <param name="link">
+    /// The connection's link.
+    /// </param>
+    /// <returns>
+    /// The connection, open.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server did not admit the connection before the call returned.
+    /// </exception>
+    public MqttWireConnection Connect(string clientId, out FeedingLink link)
+    {
+        link = new FeedingLink(ConnectBytes(clientId));
+        return Admit(clientId, link);
+    }
+
+    /// <summary>
+    /// Gets the number of PUBLISH packets the handler has been given, over every connection: the sum of the counts
+    /// of the connections, each kept on an object of its own, so that connections read on different threads do not
+    /// write the same cache line.
+    /// </summary>
+    public long PublishesReceived
+    {
+        get
+        {
+            long sum = 0;
+            foreach (PublishCounter counter in _handler.Counters)
+            {
+                sum += Volatile.Read(ref counter.Count);
+            }
+
+            return sum;
+        }
+    }
+
+    /// <summary>
+    /// Ends every connection by aborting its link.
+    /// </summary>
+    public void Close()
+    {
+        foreach (IMqttLink link in _links)
+        {
+            link.Abort();
+        }
+    }
+
+    /// <summary>
+    /// Builds an MQTT 5 CONNECT with a clean start, no keep-alive and no properties.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id, in ASCII.
+    /// </param>
+    /// <returns>
+    /// The bytes of the CONNECT.
+    /// </returns>
+    private static byte[] ConnectBytes(string clientId) =>
+    [
+        0x10, (byte)(13 + clientId.Length), 0x00, 0x04, (byte)'M', (byte)'Q', (byte)'T', (byte)'T', 0x05, 0x02,
+        0x00, 0x00, 0x00, 0x00, (byte)clientId.Length, .. System.Text.Encoding.ASCII.GetBytes(clientId),
+    ];
+
+    /// <summary>
+    /// Runs a connection over the link and returns the connection the handler admitted.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id, for the message of the exception.
+    /// </param>
+    /// <param name="link">
+    /// The link, which completes every read and write at once until its CONNECT has been read.
+    /// </param>
+    /// <returns>
+    /// The connection, open.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server did not admit the connection before the call returned.
+    /// </exception>
+    private MqttWireConnection Admit(string clientId, IMqttLink link)
+    {
         _links.Add(link);
         int admitted = _handler.Admitted.Count;
 
@@ -114,14 +196,19 @@ internal sealed class ServerConnections
     }
 
     /// <summary>
-    /// Ends every connection by aborting its link.
+    /// The count of the publishes one connection has received, on an object of its own and padded to cache lines of
+    /// 64 bytes on both sides of the count, so that the counters of connections read on different threads never
+    /// share a line and counting costs the benchmark nothing in contention.
     /// </summary>
-    public void Close()
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private sealed class PublishCounter
     {
-        foreach (DiscardingLink link in _links)
-        {
-            link.Abort();
-        }
+        /// <summary>
+        /// The count; written by the thread that reads the connection, read by the benchmark once that thread is
+        /// done.
+        /// </summary>
+        [FieldOffset(64)]
+        public long Count;
     }
 
     /// <summary>
@@ -136,7 +223,12 @@ internal sealed class ServerConnections
         public List<MqttWireConnection> Admitted { get; } = [];
 
         /// <summary>
-        /// Accepts every client.
+        /// Gets the publish counters of the connections that were accepted, in order.
+        /// </summary>
+        public List<PublishCounter> Counters { get; } = [];
+
+        /// <summary>
+        /// Accepts every client, with a counter of its own as the connection's state.
         /// </summary>
         /// <param name="request">
         /// The CONNECT; not used.
@@ -147,8 +239,12 @@ internal sealed class ServerConnections
         /// <returns>
         /// The acceptance, completed.
         /// </returns>
-        public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(MqttConnectResult.Accept());
+        public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken)
+        {
+            PublishCounter counter = new();
+            Counters.Add(counter);
+            return ValueTask.FromResult(MqttConnectResult.Accept(counter));
+        }
 
         /// <summary>
         /// Lets the connection in and keeps it.
@@ -200,7 +296,7 @@ internal sealed class ServerConnections
         }
 
         /// <summary>
-        /// Accepts and does nothing: no connection of a benchmark publishes through the server.
+        /// Counts the message on the connection's own counter and accepts it; nothing sends it on.
         /// </summary>
         /// <param name="connection">
         /// The publishing connection.
@@ -211,8 +307,12 @@ internal sealed class ServerConnections
         /// <returns>
         /// <see cref="MqttPublishResult.Accepted"/>.
         /// </returns>
-        public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish) =>
-            MqttPublishResult.Accepted;
+        public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
+        {
+            // The state of every connection here is the counter OnConnectAsync gave it, so the cast cannot fail.
+            ((PublishCounter)connection.State!).Count++;
+            return MqttPublishResult.Accepted;
+        }
 
         /// <summary>
         /// Does nothing.
