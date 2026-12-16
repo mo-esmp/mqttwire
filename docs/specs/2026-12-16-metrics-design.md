@@ -9,9 +9,10 @@ else.
 This is for the server only. Nothing in `src/MqttWire` changes: not the codec, not the link, not
 the client. No public type or member is added; the names of section 5 are what a host relies on.
 
-Status: draft of 2026-12-16, waiting for the owner's approval. Nothing is built. The choices of
-section 10 were made by the owner on 2026-12-16; those of section 11 by Claude, for the owner to
-confirm.
+Status: draft of 2026-12-16, revised the same day after
+[a review](2026-12-16-metrics-design-review.md), waiting for the owner's approval. Section 14 says
+what was taken from the review. Nothing is built. The choices of section 10 were made by the owner
+on 2026-12-16; those of section 11 by Claude, for the owner to confirm.
 
 ## 1. Intent
 
@@ -47,7 +48,7 @@ Goals:
 
 - The numbers above, through `System.Diagnostics.Metrics`, with no package dependency.
 - With no listener, next to nothing: a check for each message and each write, no allocation.
-- With a listener, no contention: cores that send to different connections do not wait for each
+- With a listener, little contention: cores that send to different connections seldom wait for each
   other because somebody watches.
 - An idle connection costs what it costs today. `MqttWireConnection` gets no field.
 
@@ -62,8 +63,8 @@ Anti-goals (failures even if it works):
 
 - A client can create time series: by its client id, a topic, a user name, or a reason code of
   its own choosing.
-- A listener that is slow or throws delays, breaks or ends a connection other than by the time
-  its own callback takes.
+- A listener that throws breaks or ends a connection. (One that is slow does delay the server, as a
+  slow logging provider does: section 7.3 says where.)
 - A number that only the ends of some connections reach, so that the sums drift.
 
 ## 3. What was measured first
@@ -131,11 +132,34 @@ builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter("Mqt
   tests and the benchmarks can make one.
 - **Two hosts in one process have two meters,** with the same name and with their own factory as
   `Meter.Scope`. A listener that looks at the scope, as a test does, keeps them apart.
-  **OpenTelemetry does not:** it selects by name, so one provider sees both meters and takes them
-  for one. For an observable instrument the value of one host then replaces the other's (checked
-  with 1.20.1: 5 and 100 came out as 100; a plain counter came out as 105). Nothing inside
-  MqttWire can mend that without putting a tag on the meter, which would mark every series of
-  every host for the sake of a rare one. `docs/metrics.md` says it.
+  **OpenTelemetry does not:** it selects by name, so every provider in the process sees both meters
+  and takes them for one, also when each host has a provider of its own. Each then exports the other
+  host's numbers: for an observable instrument the value of one host replaces the other's, and
+  counters and histograms are added up (checked with 1.20.1 and a provider for each host: from 5 and
+  100, both exported 100 and 105).
+- **A provider for each host can be told to take only its own,** with a view that drops what comes
+  from another factory. `docs/metrics.md` gives it beside the first example:
+
+  ```csharp
+  builder.Services.ConfigureOpenTelemetryMeterProvider((services, metrics) =>
+  {
+      IMeterFactory factory = services.GetRequiredService<IMeterFactory>();
+      metrics.AddView(instrument =>
+          instrument.Meter.Name == "MqttWire.Server"
+          && !ReferenceEquals(instrument.Meter.Scope, factory)
+              ? MetricStreamConfiguration.Drop
+              : null);
+  });
+  ```
+
+  With it each host exported its own numbers, histograms included. It relies on the scope being the
+  factory, which holds for .NET's own factory; a host with another one has to check. **One provider
+  for both hosts stays unsolved:** it would take a tag on the meter, which would mark every series
+  of every host for the sake of a rare one. None of this is a wall between hosts that do not trust
+  each other: code in one process can read all of it. Those need processes of their own.
+- **A listener that throws when an instrument is published stops the host from starting.** The
+  exception comes out of the instrument's creation, for every library that has instruments. It is
+  left so: it shows at once, at the start, and its stack names the listener at fault.
 
 ### 5.2 The list
 
@@ -265,9 +289,17 @@ Without sessions it is `ConnectionCount`. A closing connection is in it until ju
 
 **The duration** runs from the moment the CONNECT passed MqttWire's checks to the decision to
 close, so it includes the host's authentication. Both moments are in fields the connection has
-already: `_stateEnteredAt`, which is not written after the admission, and `_closingAt`. When the
-authentication deadline, or the stop, meets the host's answer at that very moment, the first is
-stamped again and the duration is short by at most the authentication deadline, 10 seconds.
+already, `_stateEnteredAt` and `_closingAt`.
+
+**One thing in the code has to change for it.** `CancelAuthentication`, which the sweep and the stop
+call, writes `_stateEnteredAt` before it knows whether it or the host's answer came first. When the
+answer did, the stamp is wrong, and the write can even come after the admission and the close: a
+test that forced the order got a duration of -1 second, and one of 1 second in place of 11. So
+`CancelAuthentication` reads the source, writes the stamp and makes the exchange in one hold of the
+send path's lock, and puts the old stamp back when it loses the exchange. The admission step takes
+the same lock after the source is gone, so no write can follow the admission, and the duration is
+exact. The work item for the thread pool is queued after the lock is released, as today without
+one. Which side wins, and what happens then, does not change.
 
 ### 6.2 Connections with a session
 
@@ -306,7 +338,9 @@ turn comes. One that expires while it waits, or is dropped when its connection c
 **Received bytes** are what each read of the link returned, **sent bytes** the pieces handed to it,
 every packet included: CONNECT, CONNACK, acknowledgements and pings, also of connections that are
 refused. They are bytes of MQTT. WebSocket frames and TLS come on top. A write that fails or is
-aborted has been counted.
+aborted has been counted. **Bytes that nobody takes are not received:** when an authentication
+exchange runs out of time, the read that was waiting for the client's answer may still end with
+bytes, which the server throws away (`TryAwaitClientAsync`), and those do not count.
 
 Counting starts when somebody listens, and stops when nobody does. The sums go on from where they
 were, so a rate is right and the total since the start of the process is not promised.
@@ -326,9 +360,14 @@ has parked is in neither, as it is outside `MaxTotalOutgoingBytes`.
   connection read in the middle of a change can count with too little or too much: without what it
   has waiting, or with the delivery it is writing; with the length of a queue it has just given back
   to the pool. It never counts as less than 0, and the next sweep is right again.
-- **An old value is never reported.** A sweep that finds no listener throws the last sum away, and
-  until a sweep has measured again the instruments report nothing, not 0. After the server has
-  stopped they report 0, whatever a sweep that was still running wrote last.
+- **What is reported is the newest sweep that has finished.** Two sweeps can run at once, since the
+  timer does not wait for a slow one. So a sweep publishes its sums, or that it found no listener,
+  only if it began later than the one published last. A number taken at its start tells, not the
+  clock, which may stand still between two.
+- A sweep that finds no listener throws the last sum away, and until a sweep has measured again the
+  instruments report nothing, not 0. A listener that comes in the place of another between two
+  sweeps is given the last sum, which is no older than any other.
+- After the server has stopped they report 0, whatever a sweep that was still running found.
 
 ## 7. How it is built
 
@@ -341,6 +380,8 @@ Rules for the builder. The names of types are proposals.
 | `Internal/ServerMetrics.cs`, new | The meter, the instruments, the tags' strings; `MqttWireServer` holds it, or `null` without a factory |
 | `Internal/TrafficCells.cs`, new | The cells of 7.2 |
 | An end | The five places that move a connection to Closing and log it: `FinishClose`, which has the state left in `PendingClose.Left`; `AbortStalledWrite` and the winner of `RefuseUnencodableConnAck`, always Active; `EndUnanswered` and `AbortFromAccepted`, never admitted |
+| The `CloseCause` of a bug (6.1) | `RunCoreAsync` closes with it. It is `ConnectionLost` in `TryNarrow`, `KeepsSession`, `EncodeClosingPacket` and the lines of `LogEnd` (18, then 21). Its value comes after `SessionExpired`, up to which `TryNarrow` converts by number |
+| The start of the duration | `CancelAuthentication` (6.1) |
 | Received bytes | The three callers of `link.ReadAsync`: `ReadConnectAsync`, `HandleAvailableAsync`, `ReadForAnswerAsync` |
 | Received messages | `HandlePublish` after the decoding; `FeedSkip` when a skip is complete |
 | Sent bytes | The loop of `StartSending`, the one caller of `link.WriteAsync`, before the piece is handed over |
@@ -357,9 +398,11 @@ Rules for the builder. The names of types are proposals.
   each processor, rounded up to a power of two and at most 64, and one unused in front, so that the
   first does not share a line with the array's header. That is about 3 KB for a server on 10
   processors and 10 KB at most, whatever the number of connections.
-- An add takes the cell of `Thread.GetCurrentProcessorId()` and adds with `Interlocked`: the
-  thread may be moved between the two, so a plain add could lose a count. The line is almost always
-  the core's own, which is what makes it cheap.
+- An add takes the cell `1 + (Thread.GetCurrentProcessorId() & (cells - 1))`, where `cells` leaves
+  out the unused one, and adds with `Interlocked`: the thread may be moved between the two, so a
+  plain add could lose a count. The line is almost always the core's own, which is what makes it
+  cheap. Two cores can share a cell, above 64 processors or where their numbers have gaps: they then
+  wait for each other as with an ordinary counter, and the counts stay right.
 - A collection sums the cells with volatile reads. A sum is never less than the one before it.
 - It is asked for only when its instrument's `Enabled` says that somebody listens.
 
@@ -373,14 +416,29 @@ Rules for the builder. The names of types are proposals.
   histogram or the refusals runs the listener's code. The ends are recorded where the log line is
   written, which is outside those locks already. (A host that closes a connection from inside
   `OnAdmit` has both run under the registry's lock.)
-- **An end is recorded by whoever won the move to Closing, beside the call of `LogEnd`, never inside
-  it.** `LogEnd` runs a second time for an end that has an exception to log.
+- **An end is recorded by whoever won the move to Closing, never inside `LogEnd`,** which runs a
+  second time for an end that has an exception to log. It is recorded after the log line and after
+  what the close detached has gone back to its pools (`ReleaseDetached`), so that a listener does
+  not hold up the memory of what waited, and before the link is aborted or given its last packet.
+  The run cannot end before that, so the count is there when `OnClosed` is called.
+- **A slow listener delays the server by the time it takes.** Its code runs where the log line is
+  written: on the sweep's thread for a deadline, so the connections after it are looked at later,
+  and under the registry's lock for a host that closes a connection inside its own `OnAdmit`, so
+  admissions wait. The log line has the same cost today. A buffer between the two would keep the
+  listener away from both, at the price of a rule for when it is full and of ends that are not
+  counted yet when `OnClosed` is called; it is not worth that. `docs/metrics.md` says that a
+  listener must be fast and must not block. OpenTelemetry's only adds to its own sums in memory.
 - **A listener that throws breaks nothing.** `Add` and `Record` let the listener's exception out.
-  It is swallowed, as that of a logging provider is in `LogEnd`, and the close goes on.
+  It is swallowed, as that of a logging provider is in `LogEnd`, and the close goes on. An end is
+  recorded once, and never again after an exception: the listeners behind the one that threw do not
+  get it.
 - **The sweep asks once for each run whether somebody listens to the queues,** and reads nothing
-  more from a connection when nobody does.
+  more from a connection when nobody does. The sums are `long`s, and a connection whose bytes read
+  as less than 0 adds 0. The publishing (6.4) has a small lock of its own, which no callback takes.
 - Nothing is allocated on a path of a message. An end with a listener allocates nothing either: its
-  tags are strings that exist.
+  tags are strings that exist, passed one by one and not as an array. A collection allocates a
+  little each time, for the measurements with a tag (168 bytes for two of them in a trial), which
+  does not grow with the connections.
 
 ## 8. Left out
 
@@ -408,36 +466,49 @@ by its scope. No new test package.
 
 1. **Ends:** each of the sixteen reasons, once, with its tag; two causes that narrow to one reason;
    a theory over `MqttCloseReason` and `MqttReasonCode`, so that a new member without a name fails;
-   the duration from a clock the test moves; the count is there when `OnClosed` is called.
+   the duration from a clock the test moves, also when the authentication deadline meets the host's
+   answer, in both orders; the count is there when `OnClosed` is called.
 2. **Refusals:** every row of the table in 5.3 with its two tags; a code MQTT does not define; a
    host that never answers counts at the deadline, and one that blocks its thread one close deadline
-   later; a bug before the admission is `server_fault`; a client that goes first counts nowhere.
+   later; a client that goes first counts nowhere. A bug is `server_fault` before the admission and
+   `connection_lost` after it, with the packets, the log lines, the host's reason and the kept
+   session of today.
 3. **Every row of the tables in 6.1 and 6.2,** takeovers, the close inside `OnAdmit` and the stop
    among them, and a session that ends while its client waits to resume it. After a stress run of
    connects, takeovers, refusals and closes, `active` is 0, and admissions that became Active equal
    the ends.
 4. **Messages and bytes:** exact sums for a known exchange at QoS 0, 1 and 2, with a message in
    pieces, one skipped for its size, a repetition, a resend, one that expires while it waits, and a
-   refused CONNECT. Many threads that count while another collects: the sums never go back, and at
-   the end they are exact.
+   refused CONNECT, a CONNECT and a PUBLISH in one read, and an answer to a challenge that comes too
+   late. Many threads that count while another collects, also all on one cell: the sums never go
+   back, and at the end they are exact.
 5. **Queues:** nothing before the first sweep; the sums behind held writes and behind a full window;
    without the delivery being written; 0 once written, closed or stopped, also when a sweep ends
-   after the stop; nothing again after a time without a listener.
+   after the stop; nothing again after a time without a listener; a sweep that ends after a later
+   one changes nothing, whether it has sums or found no listener; sums over 2 GiB.
 6. **The meter:** it comes from the host's factory, also when the host registered none; two hosts in
    one process keep their numbers apart by scope; after the container is disposed no instrument is
    left.
 7. **The rules of 7.3:** a listener that throws, at an end and at a refusal, leaves the close as it
-   was; a collection completes while a host's `OnAdmit` is held.
+   was and is called once; a collection completes while a host's `OnAdmit` is held; while a listener
+   is held at an end, what waited for that connection is back in its pools.
 8. **Allocation** (`ServerAllocationTests`): reading, `TrySend`, a delivery in pieces and the sweep
-   allocate nothing, without a listener and with one.
+   allocate nothing, without a listener and with one, nor does recording an end or a refusal,
+   `_OTHER` included. A collection allocates the same with one connection as with many.
 9. **Idle cost** (`IdleCostTests`): the bounds stay, 768 bytes for a connection and 248 for its
    object.
 10. **Over Kestrel** (interop): a host built with `AddMqttWireServer` reports a connection, its
-    messages and its end.
+    messages and its end. Two hosts with a provider each, and the view of 5.1, are checked by hand
+    with OpenTelemetry for the report of 9.2, since the tests get no new package.
+11. **Nothing else in a tag:** every key and value that the tests of ends and refusals see is in the
+    lists of 5.3, whatever the client id, the topic, the authentication data and the host's reason
+    string, and for each of the 256 values of a reason code.
 
 ### 9.2 Measurement
 
 A report, `docs/bench/2026-12-metrics.md`, before and after on both runtimes, as `AGENTS.md` asks.
+The servers of the benchmarks come from the internal constructor, so they have to be given a meter
+factory, also for "no listener": without one only a check for `null` would be measured.
 
 | What | With | To pass |
 |---|---|---|
@@ -457,6 +528,8 @@ Should a figure not pass, the design comes back to the owner with the number.
 2. **An end is the end of a network link,** not a call of `OnClosed` (6.2). Without sessions the two
    are the same, but for a connection the host closes inside its own `OnAdmit` (6.1).
 3. **The server only, for now** (section 8).
+4. **Ends are recorded in place, like their log line,** and a slow listener may delay the server by
+   the time it takes (7.3). Decided after the review.
 
 ## 11. Proposed by Claude (owner to confirm)
 
@@ -470,18 +543,22 @@ Should a figure not pass, the design comes back to the owner with the number.
    in the log (5.3).
 5. **The queues are measured by the sweep,** up to 2 seconds late (6.4).
 6. **`AddMqttWireServer` registers the meter factory** when the host has none (5.1).
-7. **Two hosts in one process under one OpenTelemetry provider are documented, not solved** (5.1).
-   It does not depend on decision 1 alone: open connections and queues can only be observable.
+7. **Two hosts in one process:** a view keeps them apart when each has an OpenTelemetry provider of
+   its own; under one provider it is documented, not solved (5.1). It does not depend on decision 1
+   alone: open connections and queues can only be observable.
 8. **`session.away` is added** though nobody asked for it (5.2).
 9. **A bug before the admission gets a `CloseCause` of its own** (6.1), so that it is not taken for
    a client that went. Nothing but the metrics changes by it.
 10. **The buckets** (5.4) **and the limits a measurement has to pass** (9.2).
+11. **A listener that throws at the start stops the host** (5.1).
+12. **Bytes thrown away after an authentication exchange ran out of time do not count** (6.3).
 
 ## 12. Documents that change, with the code
 
 - `docs/metrics.md`, new: the meter, the instruments and their tags, how to turn them on, how to
   read them together (refusals at `MaxConnections` with `active` and `away`; a growing queue with
-  `outgoing_limit_passed`), and the limits of 5.1 and 6.4.
+  `outgoing_limit_passed`), the view for two hosts (5.1), what a listener must not do (7.3), and the
+  limits of 5.1 and 6.4.
 - `README.md`: "No metrics" leaves the limits, and the new page joins the list. `docs/server.md`
   links to it.
 - `docs/mqtt-support.md`: "Metrics" leaves the list of what is not there.
@@ -509,3 +586,21 @@ match `MqttWire.Server`, so its documentation has to name both.
 - **Where the issue is out of date:** it calls the log line and `ConnectionCount` the only signals;
   `OnClosed` gives the host a reason too. And the limits across connections (#40) are merged, whose
   counting section 4 looks at and does not use.
+- For the revision, on both runtimes: two hosts with an OpenTelemetry provider each, without and
+  with the view of 5.1; a listener that throws when an instrument is published, and one that throws
+  before another; what recording and collecting allocate; that the callbacks of a timer overlap. In
+  a copy of the repository: the wrong durations of 6.1 as the code is, the exact ones with the
+  change, and the server's 1,058 unit tests with it.
+
+## 14. What was taken from the review
+
+| Finding | Taken |
+|---|---|
+| 1. Two hosts export each other's metrics | Yes: the warning and the view (5.1) |
+| 2. A slow listener delays other connections | In part: pooled memory goes back first, and the promise is narrower. No buffer, and no delay of the close inside `OnAdmit` (7.3, decision 4) |
+| 3. An older sweep replaces a newer value | Yes (6.4) |
+| 4. A cancellation overwrites the start of the duration | Yes, with the lock in place of a second copy of the time (6.1) |
+| 5. A listener that throws when an instrument is published | Documented, with no guard (5.1) |
+| 6. Allocation of ends and of collections | Yes (7.3, 9.1) |
+| 7. Contention above 64 processors | The wording, the index and a test of the counts. No benchmark of a shared cell: section 3 has measured shared counters |
+| The additional checks | Yes (6.3, 7.1, 9.1) |
