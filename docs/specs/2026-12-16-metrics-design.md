@@ -9,10 +9,10 @@ else.
 This is for the server only. Nothing in `src/MqttWire` changes: not the codec, not the link, not
 the client. No public type or member is added; the names of section 5 are what a host relies on.
 
-Status: draft of 2026-12-16, revised the same day after
-[a review](2026-12-16-metrics-design-review.md), waiting for the owner's approval. Section 14 says
-what was taken from the review. Nothing is built. The choices of section 10 were made by the owner
-on 2026-12-16; those of section 11 by Claude, for the owner to confirm.
+Status: written on 2026-12-16, before the change, and revised the same day after
+[its review](2026-12-16-metrics-design-review.md); section 14 says what was taken from it. The owner
+made the choices of section 10 and approved the design, with those of section 11, on 2026-12-16.
+Nothing is built yet.
 
 ## 1. Intent
 
@@ -531,7 +531,7 @@ Should a figure not pass, the design comes back to the owner with the number.
 4. **Ends are recorded in place, like their log line,** and a slow listener may delay the server by
    the time it takes (7.3). Decided after the review.
 
-## 11. Proposed by Claude (owner to confirm)
+## 11. Proposed by Claude, approved by the owner (2026-12-16)
 
 1. **The eight instruments and their names** (5.2). Once released they are a contract: renaming one,
    a tag or a value is a breaking change, listed as such in the changelog.
