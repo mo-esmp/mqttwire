@@ -15,6 +15,15 @@ namespace MqttWire.Server;
 public sealed partial class MqttWireConnection
 {
     /// <summary>
+    /// Gets how long the connection was connected: from the moment its CONNECT passed MqttWire's checks
+    /// (<see cref="_stateEnteredAt"/>, which nothing writes after the admission) to its move to Closing
+    /// (<see cref="_closingAt"/>), by the server's clock. Meaningful once a connection that was Active is Closing;
+    /// before that, or for one that was never admitted, the figure means nothing.
+    /// </summary>
+    internal TimeSpan ConnectedFor =>
+        _server.Time.GetElapsedTime(Volatile.Read(ref _stateEnteredAt), Volatile.Read(ref _closingAt));
+
+    /// <summary>
     /// Begins the close (design 6.6, "Closing, bounded"), with WebSocket status 1000: see
     /// <see cref="BeginCloseWithStatus"/>. Safe from any thread; a call after the first changes nothing.
     /// </summary>
@@ -911,22 +920,32 @@ public sealed partial class MqttWireConnection
     /// when the source is cancelled and disposed on the calling thread, because nothing else would. The time is
     /// written to <see cref="_stateEnteredAt"/> before the mark is set, so whoever sees the mark reads the time of
     /// this cancellation: the sweep measures from it how long the host's call has stayed out
-    /// (<see cref="EndUnanswered"/>).
+    /// (<see cref="EndUnanswered"/>). The source is read, the stamp written and the exchange made in one hold of the
+    /// send path's lock, and when the exchange loses (the host answered at this moment) the old stamp, the time the
+    /// CONNECT passed MqttWire's checks, is put back before the lock is released. The admission step takes the same
+    /// lock (<see cref="TryEnterAdmission"/>) after the connect phase has taken the source out, so it cannot pass
+    /// while the stamp is the cancellation's, and nothing writes the stamp after it: <see cref="ConnectedFor"/> is
+    /// exact. The work item is queued once the lock is released.
     /// </summary>
     private void CancelAuthentication()
     {
-        CancellationTokenSource? source = Volatile.Read(ref _authentication);
-        if (source is null || ReferenceEquals(source, s_hostCallCancelled))
+        CancellationTokenSource? source;
+        lock (_sendLock)
         {
-            return;
-        }
+            source = Volatile.Read(ref _authentication);
+            if (source is null || ReferenceEquals(source, s_hostCallCancelled))
+            {
+                return;
+            }
 
-        // Should the exchange lose (the host answered at this moment), the stamp is unused: the connect phase is on
-        // its way out of Authenticating.
-        Volatile.Write(ref _stateEnteredAt, _server.Time.GetTimestamp());
-        if (!ReferenceEquals(Interlocked.CompareExchange(ref _authentication, s_hostCallCancelled, source), source))
-        {
-            return;
+            long entered = _stateEnteredAt;
+            Volatile.Write(ref _stateEnteredAt, _server.Time.GetTimestamp());
+            if (!ReferenceEquals(Interlocked.CompareExchange(ref _authentication, s_hostCallCancelled, source), source))
+            {
+                // The host answered first. The admission step takes this lock, so it has not passed yet.
+                Volatile.Write(ref _stateEnteredAt, entered);
+                return;
+            }
         }
 
         try

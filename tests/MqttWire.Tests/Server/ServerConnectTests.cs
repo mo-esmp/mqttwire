@@ -844,6 +844,59 @@ public sealed class ServerConnectTests
     }
 
     /// <summary>
+    /// Proves that a host that answers while the sweep cancels its token at the authentication deadline, after the
+    /// cancellation has read the source and before it has made its exchange, is admitted with the time of its
+    /// CONNECT: the cancellation's stamp, which lost, never overwrites it, so the connection's duration runs from the
+    /// CONNECT to its close.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task CancelAuthentication_HostAnswersAtTheDeadline_KeepsTheTimeOfTheConnect()
+    {
+        // Arrange
+        ServerHarness harness = ServerHarness.Create();
+        TaskCompletionSource<MqttConnectResult> answer = new();
+        harness.Handler.Connect = (_, _) => new ValueTask<MqttConnectResult>(answer.Task);
+        TestConnection connection = harness.Accept();
+        connection.Deliver(ServerPackets.Connect);
+        harness.Advance(ServerLimits.AuthenticationDeadline - ServerLimits.SweepInterval);
+        int readings = 0;
+        Task? answering = null;
+
+        // In the sweep at 10 s the first reading of the clock is the sweep's own, the second the cancellation's,
+        // after it has read the source: the host answers there. Without the lock the admission passes meanwhile;
+        // with it the admission waits for the cancellation, and the wait below ends at its bound.
+        harness.Timers.ReadingTimestamp = () =>
+        {
+            if (Interlocked.Increment(ref readings) != 2)
+            {
+                return;
+            }
+
+            harness.Timers.ReadingTimestamp = null;
+            answering = Task.Run(() => answer.SetResult(MqttConnectResult.Accept()));
+            SpinWait.SpinUntil(() => connection.Connection?.StateNow == ConnectionState.Active,
+                TimeSpan.FromSeconds(1));
+        };
+
+        // Act
+        harness.Advance(ServerLimits.SweepInterval);
+        await answering.ShouldNotBeNull().Within("The host's answer");
+        await connection.Link.WhenWrittenAsync(1);
+        MqttWireConnection admitted = connection.Connection.ShouldNotBeNull();
+        admitted.StateNow.ShouldBe(ConnectionState.Active);
+        harness.Advance(TimeSpan.FromSeconds(1));
+        connection.Link.EndFromPeer();
+        await connection.RunEnded();
+
+        // Assert
+        admitted.ConnectedFor.ShouldBe(TimeSpan.FromSeconds(11));
+        connection.TakeWritten().ShouldBe(ServerPackets.ConnAck);
+    }
+
+    /// <summary>
     /// Proves that a token callback of the host's that throws at the authentication deadline is logged as an error
     /// of <c>OnConnectAsync</c>, and the connection still gets CONNACK 0x88 and ends.
     /// </summary>
