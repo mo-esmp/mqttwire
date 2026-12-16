@@ -78,7 +78,11 @@ public sealed partial class MqttWireConnection
     /// <see cref="IMqttWireHandler.OnConnectAsync"/> has been cancelled, when it was; a timestamp of the server's
     /// clock, and 0 before the accept. The move to Closing never writes it, so a stamp written by a move that then
     /// lost its race is harmless, and a connection ended because its host's call did not come back still tells when
-    /// that call was cancelled.
+    /// that call was cancelled. From the admission on it is the time the CONNECT passed MqttWire's checks, whichever
+    /// came first, the host's answer or the cancellation: a cancellation that loses its exchange puts the old stamp
+    /// back in the hold of the send path's lock that the admission waits for, and when one wins but the answer comes
+    /// through all the same, the connect phase writes the CONNECT's time back before the admission. Nothing writes it
+    /// after the admission.
     /// </summary>
     private long _stateEnteredAt;
 

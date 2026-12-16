@@ -897,6 +897,47 @@ public sealed class ServerConnectTests
     }
 
     /// <summary>
+    /// Proves that a host whose answer comes through after the sweep's cancellation has won its exchange, but before
+    /// the connect phase sees the token cancelled, is admitted with the time of its CONNECT, not the cancellation's:
+    /// the connection's duration runs from the CONNECT to its close.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task CancelAuthentication_AnswerComesBeforeTheTokenIsSeen_KeepsTheTimeOfTheConnect()
+    {
+        // Arrange
+        // A token runs its callbacks in the reverse order of their registration: the test registers once the connect
+        // phase waits on the token, so the host's answer comes before the connect phase sees the cancellation, as in
+        // Connect_HostAnswersAtTheSweepOfTheDeadline_WritesExactlyOneConnAck with the host first.
+        ServerHarness harness = ServerHarness.Create();
+        TaskCompletionSource<MqttConnectResult> answer = new();
+        CancellationToken given = default;
+        harness.Handler.Connect = (_, cancellationToken) =>
+        {
+            given = cancellationToken;
+            return new ValueTask<MqttConnectResult>(answer.Task);
+        };
+        TestConnection connection = harness.Accept();
+        connection.Deliver(ServerPackets.Connect);
+        given.Register(() => answer.TrySetResult(MqttConnectResult.Accept()));
+
+        // Act
+        harness.Advance(ServerLimits.AuthenticationDeadline);
+        await connection.Link.WhenWrittenAsync(1);
+        MqttWireConnection admitted = connection.Connection.ShouldNotBeNull();
+        admitted.StateNow.ShouldBe(ConnectionState.Active);
+        harness.Advance(TimeSpan.FromSeconds(1));
+        connection.Link.EndFromPeer();
+        await connection.RunEnded();
+
+        // Assert
+        admitted.ConnectedFor.ShouldBe(TimeSpan.FromSeconds(11));
+        connection.TakeWritten().ShouldBe(ServerPackets.ConnAck);
+    }
+
+    /// <summary>
     /// Proves that a token callback of the host's that throws at the authentication deadline is logged as an error
     /// of <c>OnConnectAsync</c>, and the connection still gets CONNACK 0x88 and ends.
     /// </summary>

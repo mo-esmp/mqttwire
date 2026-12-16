@@ -16,7 +16,8 @@ public sealed partial class MqttWireConnection
 {
     /// <summary>
     /// Gets how long the connection was connected: from the moment its CONNECT passed MqttWire's checks
-    /// (<see cref="_stateEnteredAt"/>, which nothing writes after the admission) to its move to Closing
+    /// (<see cref="_stateEnteredAt"/>, which holds that time at the admission whether the host's answer or a
+    /// cancellation of its token came first, and which nothing writes after the admission) to its move to Closing
     /// (<see cref="_closingAt"/>), by the server's clock. Meaningful once a connection that was Active is Closing;
     /// before that, or for one that was never admitted, the figure means nothing.
     /// </summary>
@@ -924,8 +925,11 @@ public sealed partial class MqttWireConnection
     /// send path's lock, and when the exchange loses (the host answered at this moment) the old stamp, the time the
     /// CONNECT passed MqttWire's checks, is put back before the lock is released. The admission step takes the same
     /// lock (<see cref="TryEnterAdmission"/>) after the connect phase has taken the source out, so it cannot pass
-    /// while the stamp is the cancellation's, and nothing writes the stamp after it: <see cref="ConnectedFor"/> is
-    /// exact. The work item is queued once the lock is released.
+    /// while a losing cancellation's stamp is in the field. When the exchange wins and the host's answer still comes
+    /// through before the token is cancelled, the connect phase writes the CONNECT's time back itself, after it has
+    /// taken the mark out and before the admission (<see cref="AuthenticateAsync"/>). Either way the admission finds
+    /// the CONNECT's time and nothing writes the stamp after it: <see cref="ConnectedFor"/> is exact. The work item
+    /// is queued once the lock is released.
     /// </summary>
     private void CancelAuthentication()
     {
