@@ -442,6 +442,7 @@ public sealed class LoggingTests
         lines[1].Exception.ShouldBeSameAs(thrown);
         lines[1].Message.ShouldContain("c1");
         harness.ClosedCalls().ShouldBe(["OnClosed c1 ConnectionLost"]);
+        connection.TakeWritten().ShouldBeEmpty();
     }
 
     /// <summary>
@@ -468,6 +469,7 @@ public sealed class LoggingTests
         line.Level.ShouldBe(LogLevel.Error);
         line.Exception.ShouldBeSameAs(thrown);
         line.Message.ShouldContain("192.0.2.7:50123");
+        harness.Log.EntriesNow().Select(static entry => entry.Id.Id).ShouldBe([ConnectionLostEvent, RunFaultedEvent]);
     }
 
     /// <summary>

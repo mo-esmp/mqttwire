@@ -91,8 +91,10 @@ public sealed partial class MqttWireConnection
         catch (Exception exception)
         {
             // The wait or a read failed: the link was aborted or lost. A reason recorded first is kept.
-            BeginClose(CloseCause.ConnectionLost, MqttReasonCode.Success, reasonString: null);
-            if (!IsLinkFailure(exception))
+            bool linkFailed = IsLinkFailure(exception);
+            BeginClose(linkFailed ? CloseCause.ConnectionLost : CloseCause.RunFaulted, MqttReasonCode.Success,
+                reasonString: null);
+            if (!linkFailed)
             {
                 // Anything else is a bug, of MqttWire or of what it runs on: never hidden behind a lost connection.
                 LogEnd(CloseCause.ConnectionLost, MqttReasonCode.Success, payloadLength: 0, method: null, exception);

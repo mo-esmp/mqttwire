@@ -416,7 +416,8 @@ public sealed partial class MqttWireConnection
         buffer = null;
         if (left == ConnectionState.Active)
         {
-            if (cause is CloseCause.ClientDisconnected or CloseCause.ConnectionLost or CloseCause.SendPathFaulted)
+            if (cause is CloseCause.ClientDisconnected or CloseCause.ConnectionLost or CloseCause.RunFaulted
+                or CloseCause.SendPathFaulted)
             {
                 return 0;
             }
@@ -467,7 +468,7 @@ public sealed partial class MqttWireConnection
     /// Narrows why a connection ended to what <see cref="IMqttWireHandler.OnClosed"/> reports: every cause that
     /// <see cref="MqttCloseReason"/> names is itself, an eviction for the server's total
     /// (<see cref="CloseCause.ServerOutgoingLimitPassed"/>) is <see cref="MqttCloseReason.OutgoingLimitPassed"/>, and
-    /// a fault of the send path is <see cref="MqttCloseReason.ConnectionLost"/>. The five ends before an admission
+    /// a fault of the send path or of the run is <see cref="MqttCloseReason.ConnectionLost"/>. The five ends before an admission
     /// (<see cref="CloseCause.RefusedByHost"/>, <see cref="CloseCause.AuthenticationTimedOut"/>,
     /// <see cref="CloseCause.AuthenticationExchangeTimedOut"/>, <see cref="CloseCause.ConnectTimedOut"/> and
     /// <see cref="CloseCause.ConnectionLimitReached"/>) are never narrowed: no
@@ -501,6 +502,10 @@ public sealed partial class MqttWireConnection
             case CloseCause.SessionMoved:
                 // Never an end of the session; should it reach the host all the same, it was taken over.
                 reason = MqttCloseReason.TakenOver;
+                return true;
+
+            case CloseCause.RunFaulted:
+                reason = MqttCloseReason.ConnectionLost;
                 return true;
         }
 
@@ -1192,6 +1197,7 @@ public sealed partial class MqttWireConnection
                 break;
 
             case CloseCause.ConnectionLost:
+            case CloseCause.RunFaulted:
                 ServerLog.ConnectionLostFrom(logger, remote);
                 break;
 
@@ -1346,6 +1352,7 @@ public sealed partial class MqttWireConnection
                 break;
 
             case CloseCause.ConnectionLost:
+            case CloseCause.RunFaulted:
                 ServerLog.ConnectionLost(logger, ClientId);
                 break;
 

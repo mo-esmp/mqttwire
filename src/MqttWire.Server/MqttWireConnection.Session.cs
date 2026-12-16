@@ -97,7 +97,7 @@ public sealed partial class MqttWireConnection
     /// stopping.
     /// </returns>
     internal static bool KeepsSession(CloseCause cause) => cause is CloseCause.ConnectionLost
-        or CloseCause.ClientDisconnected or CloseCause.SessionMoved or CloseCause.KeepAliveTimedOut
+        or CloseCause.RunFaulted or CloseCause.ClientDisconnected or CloseCause.SessionMoved or CloseCause.KeepAliveTimedOut
         or CloseCause.PartialPacketTimedOut or CloseCause.WriteTimedOut or CloseCause.AcknowledgementTimedOut
         or CloseCause.MalformedPacket or CloseCause.ProtocolError or CloseCause.ReceiveMaximumPassed
         or CloseCause.SendPathFaulted;
