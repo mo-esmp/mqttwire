@@ -862,12 +862,20 @@ public sealed class ServerConnectTests
         TestConnection connection = harness.Accept();
         connection.Deliver(ServerPackets.Connect);
         harness.Advance(ServerLimits.AuthenticationDeadline - ServerLimits.SweepInterval);
+        // The one slot taken is this connection's, so the slot found is not null.
+        MqttWireConnection authenticating = harness.Server.Registry.Slots.Single(static slot => slot is not null)!;
         int readings = 0;
         Task? answering = null;
+        bool sourceTaken = false;
+        Exception? failed = null;
 
         // In the sweep at 10 s the first reading of the clock is the sweep's own, the second the cancellation's,
-        // after it has read the source: the host answers there. Without the lock the admission passes meanwhile;
-        // with it the admission waits for the cancellation, and the wait below ends at its bound.
+        // after it has read the source: the host answers there. The hook waits until the connect phase has taken the
+        // source out, so the cancellation's exchange is sure to lose. Then it gives the admission up to 100 ms to
+        // pass: without the lock it passes, and the cancellation's stamp is written after it; with the lock it
+        // cannot. That bound only decides whether the fault would show at once; the stamp is written after the hook
+        // either way, so the outcome does not depend on it. The sweep may swallow what the hook throws, so its
+        // results are asserted below.
         harness.Timers.ReadingTimestamp = () =>
         {
             if (Interlocked.Increment(ref readings) != 2)
@@ -876,9 +884,17 @@ public sealed class ServerConnectTests
             }
 
             harness.Timers.ReadingTimestamp = null;
-            answering = Task.Run(() => answer.SetResult(MqttConnectResult.Accept()));
-            SpinWait.SpinUntil(() => connection.Connection?.StateNow == ConnectionState.Active,
-                TimeSpan.FromSeconds(1));
+            try
+            {
+                answering = Task.Run(() => answer.SetResult(MqttConnectResult.Accept()));
+                sourceTaken = SpinWait.SpinUntil(() => !authenticating.HoldsAuthenticationSourceNow, BoundedWaits.Limit);
+                SpinWait.SpinUntil(() => authenticating.StateNow == ConnectionState.Active,
+                    TimeSpan.FromMilliseconds(100));
+            }
+            catch (Exception exception)
+            {
+                failed = exception;
+            }
         };
 
         // Act
@@ -892,6 +908,8 @@ public sealed class ServerConnectTests
         await connection.RunEnded();
 
         // Assert
+        failed.ShouldBeNull();
+        sourceTaken.ShouldBeTrue();
         admitted.ConnectedFor.ShouldBe(TimeSpan.FromSeconds(11));
         connection.TakeWritten().ShouldBe(ServerPackets.ConnAck);
     }
