@@ -1,5 +1,6 @@
 ﻿using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
+using System.Diagnostics.Metrics;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -74,9 +75,12 @@ public sealed class MqttWireServer
     /// The pools of the queues and exchange records, or <see langword="null"/> for the server's own; given only by
     /// the tests of a pool that fails.
     /// </param>
+    /// <param name="meterFactory">
+    /// The factory the server's meter comes from, or <see langword="null"/> for a server without metrics.
+    /// </param>
     internal MqttWireServer(IMqttWireHandler handler, MqttWireServerOptions options, ILogger<MqttWireServer> logger,
-        TimeProvider time, ArrayPool<byte> pool, ServerPools? pools = null)
-        : this(options, logger, time, pool, pools) =>
+        TimeProvider time, ArrayPool<byte> pool, ServerPools? pools = null, IMeterFactory? meterFactory = null)
+        : this(options, logger, time, pool, pools, meterFactory) =>
         _handler = handler;
 
     /// <summary>
@@ -99,9 +103,12 @@ public sealed class MqttWireServer
     /// <param name="pool">
     /// The pool every buffer is rented from.
     /// </param>
+    /// <param name="meterFactory">
+    /// The factory the server's meter comes from, or <see langword="null"/> for a server without metrics.
+    /// </param>
     internal MqttWireServer(IServiceProvider services, MqttWireServerOptions options, ILogger<MqttWireServer> logger,
-        TimeProvider time, ArrayPool<byte> pool)
-        : this(options, logger, time, pool, pools: null) =>
+        TimeProvider time, ArrayPool<byte> pool, IMeterFactory? meterFactory = null)
+        : this(options, logger, time, pool, pools: null, meterFactory) =>
         _services = services;
 
     /// <summary>
@@ -122,8 +129,14 @@ public sealed class MqttWireServer
     /// <param name="pools">
     /// The pools of the queues and exchange records, or <see langword="null"/> for the server's own.
     /// </param>
+    /// <param name="meterFactory">
+    /// The factory the server's meter comes from, or <see langword="null"/> for a server without metrics.
+    /// </param>
+    /// <exception cref="Exception">
+    /// A listener threw when one of the server's instruments was published; no server is made.
+    /// </exception>
     private MqttWireServer(MqttWireServerOptions options, ILogger<MqttWireServer> logger, TimeProvider time,
-        ArrayPool<byte> pool, ServerPools? pools)
+        ArrayPool<byte> pool, ServerPools? pools, IMeterFactory? meterFactory)
     {
         Options = options;
         Logger = logger;
@@ -140,6 +153,7 @@ public sealed class MqttWireServer
         PartialPacketDeadlineLength = ToTimestampLength(ServerLimits.PartialPacketDeadline, time);
         WriteDeadlineLength = ToTimestampLength(ServerLimits.WriteDeadline, time);
         AcknowledgementDeadlineLength = ToTimestampLength(ServerLimits.AcknowledgementDeadline, time);
+        Metrics = meterFactory is null ? null : new ServerMetrics(meterFactory, Registry);
     }
 
     /// <summary>
@@ -200,6 +214,12 @@ public sealed class MqttWireServer
     /// Gets the connections: the slots the sweep walks and the client-id table.
     /// </summary>
     internal ConnectionRegistry Registry { get; } = new();
+
+    /// <summary>
+    /// Gets the server's meter and its instruments, or <see langword="null"/> for a server made without a meter
+    /// factory, which only the tests and the benchmarks make.
+    /// </summary>
+    internal ServerMetrics? Metrics { get; }
 
     /// <summary>
     /// Gets the pools of the objects a busy connection needs; an idle connection holds none of them.

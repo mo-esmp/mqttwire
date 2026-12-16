@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics.Metrics;
 using System.Net.WebSockets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -156,6 +157,72 @@ public sealed class HostingTests
         RecordingHandler handler = host.Services.GetRequiredService<IMqttWireHandler>().ShouldBeOfType<RecordingHandler>();
         server.Handler.ShouldBeSameAs(handler);
         handler.Calls.ShouldBe(["OnConnectAsync c1", "OnAdmit c1 replaces=-", "OnClosed c1 ConnectionLost"]);
+    }
+
+    /// <summary>
+    /// Proves that a host that registered no meter factory gets one from the registration, and the server its meter
+    /// from it.
+    /// </summary>
+    [Fact]
+    public void AddMqttWireServer_HostWithoutAMeterFactory_RegistersOne()
+    {
+        // Arrange
+        ServiceCollection services = new();
+        services.AddLogging();
+        services.AddMqttWireServer<RecordingHandler>();
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        // Act
+        MqttWireServer server = provider.GetRequiredService<MqttWireServer>();
+
+        // Assert
+        ServerMetrics metrics = server.Metrics.ShouldNotBeNull();
+        metrics.Meter.Scope.ShouldBeSameAs(provider.GetRequiredService<IMeterFactory>());
+    }
+
+    /// <summary>
+    /// Proves that a host that registered a meter factory of its own keeps it, and the server's meter comes from it.
+    /// </summary>
+    [Fact]
+    public void AddMqttWireServer_HostWithAMeterFactory_UsesIt()
+    {
+        // Arrange
+        using TestMeterFactory meters = new();
+        ServiceCollection services = new();
+        services.AddSingleton<IMeterFactory>(meters);
+        services.AddLogging();
+        services.AddMqttWireServer<RecordingHandler>();
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        // Act
+        MqttWireServer server = provider.GetRequiredService<MqttWireServer>();
+
+        // Assert
+        server.Metrics.ShouldNotBeNull().Meter.Scope.ShouldBeSameAs(meters);
+    }
+
+    /// <summary>
+    /// Proves that disposing the container ends the server's instruments: a listener started afterwards is given
+    /// none from the container's meter factory, where one started before was given both.
+    /// </summary>
+    [Fact]
+    public void Dispose_OfTheContainer_LeavesNoInstrument()
+    {
+        // Arrange
+        ServiceCollection services = new();
+        services.AddLogging();
+        services.AddMqttWireServer<RecordingHandler>();
+        ServiceProvider provider = services.BuildServiceProvider();
+        IMeterFactory factory = provider.GetRequiredService<IMeterFactory>();
+        provider.GetRequiredService<MqttWireServer>().Metrics.ShouldNotBeNull();
+        int before = CountInstruments(factory);
+
+        // Act
+        provider.Dispose();
+
+        // Assert
+        before.ShouldBe(2);
+        CountInstruments(factory).ShouldBe(0);
     }
 
     /// <summary>
@@ -379,6 +446,32 @@ public sealed class HostingTests
         }
 
         return httpContext;
+    }
+
+    /// <summary>
+    /// Starts a listener and counts the instruments published to it whose meter has a factory as its scope.
+    /// </summary>
+    /// <param name="factory">
+    /// The factory.
+    /// </param>
+    /// <returns>
+    /// The number of instruments that are published now.
+    /// </returns>
+    private static int CountInstruments(IMeterFactory factory)
+    {
+        int count = 0;
+        using MeterListener listener = new()
+        {
+            InstrumentPublished = (instrument, _) =>
+            {
+                if (ReferenceEquals(instrument.Meter.Scope, factory))
+                {
+                    count++;
+                }
+            },
+        };
+        listener.Start();
+        return count;
     }
 
     /// <summary>

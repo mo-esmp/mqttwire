@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
@@ -14,8 +15,9 @@ public static class MqttWireServiceCollectionExtensions
 {
     /// <summary>
     /// Registers the MQTT server: <typeparamref name="THandler"/> as the one <see cref="IMqttWireHandler"/>, the
-    /// options, one <see cref="MqttWireServer"/>, and the service that starts it with
-    /// the host and stops it, closing every connection, when the host stops. Map its endpoint with
+    /// options, one <see cref="MqttWireServer"/>, .NET's meter factory when the host has none, which the server's
+    /// meter comes from, and the service that starts the server with the host and stops it, closing every
+    /// connection, when the host stops. Map its endpoint with
     /// <see cref="MqttWireEndpointRouteBuilderExtensions.MapMqttWire"/>.
     /// </summary>
     /// <typeparam name="THandler">
@@ -66,6 +68,8 @@ public static class MqttWireServiceCollectionExtensions
         }
 
         options.ValidateOnStart();
+        // Registers .NET's meter factory when the host has none; one the host registered stays.
+        services.AddMetrics();
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IValidateOptions<MqttWireServerOptions>, MqttWireServerOptionsValidator>());
         // The handler is not resolved here but when the server starts, so that it may take the server itself.
@@ -74,7 +78,8 @@ public static class MqttWireServiceCollectionExtensions
             provider.GetRequiredService<IOptions<MqttWireServerOptions>>().Value,
             provider.GetRequiredService<ILogger<MqttWireServer>>(),
             TimeProvider.System,
-            ArrayPool<byte>.Shared));
+            ArrayPool<byte>.Shared,
+            provider.GetRequiredService<IMeterFactory>()));
         services.AddHostedService<MqttWireServerLifetime>();
         return services;
     }

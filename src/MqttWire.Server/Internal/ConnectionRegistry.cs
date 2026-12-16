@@ -75,6 +75,17 @@ internal sealed class ConnectionRegistry
     private volatile bool _stopping;
 
     /// <summary>
+    /// The number of connections in the table less the away sessions, as <see cref="UpdateCurrentLocked"/> last
+    /// wrote it.
+    /// </summary>
+    private int _openNow;
+
+    /// <summary>
+    /// The number of away sessions, as <see cref="UpdateCurrentLocked"/> last wrote it.
+    /// </summary>
+    private int _awayNow;
+
+    /// <summary>
     /// Gets the lock that guards the slots and the table; admission runs inside it.
     /// </summary>
     public Lock Gate { get; } = new();
@@ -92,6 +103,23 @@ internal sealed class ConnectionRegistry
             }
         }
     }
+
+    /// <summary>
+    /// Gets the number of open connections: those in the client-id table less the away sessions. Read without the
+    /// lock, for a callback of an instrument; it is the number of the last change of the table or the away list.
+    /// </summary>
+    /// <remarks>
+    /// When an away session ends, its place in the away list and in the table are given up one after the other in
+    /// one hold of <see cref="Gate"/>, so a read that falls between them sees one open connection too many for that
+    /// moment.
+    /// </remarks>
+    public int OpenNow => Volatile.Read(ref _openNow);
+
+    /// <summary>
+    /// Gets the number of sessions whose client is away. Read without the lock, for a callback of an instrument; it
+    /// is the number of the last change of the away list.
+    /// </summary>
+    public int AwayNow => Volatile.Read(ref _awayNow);
 
     /// <summary>
     /// Gets a value indicating whether the server's stop has begun. Set under <see cref="Gate"/> by
@@ -155,6 +183,7 @@ internal sealed class ConnectionRegistry
                 && ReferenceEquals(current, connection))
             {
                 _table.Remove(connection.ClientId);
+                UpdateCurrentLocked();
             }
         }
     }
@@ -173,6 +202,7 @@ internal sealed class ConnectionRegistry
             && ReferenceEquals(current, connection))
         {
             _table.Remove(connection.ClientId);
+            UpdateCurrentLocked();
         }
     }
 
@@ -188,6 +218,7 @@ internal sealed class ConnectionRegistry
         List<ServerSession> away = _away ??= [];
         session.AwayIndex = away.Count;
         away.Add(session);
+        UpdateCurrentLocked();
     }
 
     /// <summary>
@@ -214,6 +245,7 @@ internal sealed class ConnectionRegistry
         last.AwayIndex = index;
         away.RemoveAt(away.Count - 1);
         session.AwayIndex = -1;
+        UpdateCurrentLocked();
     }
 
     /// <summary>
@@ -386,6 +418,7 @@ internal sealed class ConnectionRegistry
     {
         Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
         _table[connection.ClientId] = connection;
+        UpdateCurrentLocked();
     }
 
     /// <summary>
@@ -427,6 +460,19 @@ internal sealed class ConnectionRegistry
             _empty ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             return _empty.Task;
         }
+    }
+
+    /// <summary>
+    /// Writes <see cref="OpenNow"/> and <see cref="AwayNow"/> after a change of the table or the away list. The caller
+    /// holds <see cref="Gate"/>; the away list may change while its caller also holds a session's lock, and this takes
+    /// no further lock.
+    /// </summary>
+    private void UpdateCurrentLocked()
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        int away = _away?.Count ?? 0;
+        Volatile.Write(ref _openNow, _table.Count - away);
+        Volatile.Write(ref _awayNow, away);
     }
 
     /// <summary>
