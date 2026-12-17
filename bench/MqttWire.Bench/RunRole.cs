@@ -231,8 +231,9 @@ internal static class RunRole
     /// </summary>
     /// <remarks>
     /// The sweeps are timed after the heap of this state has been measured, so they cannot change it. They allocate
-    /// nothing, which the server checks and this method logs; what the request itself allocates is garbage by the time
-    /// the next state is measured, after two full collections.
+    /// nothing: the server measures what its thread allocated while it ran them, and this method ends the run with an
+    /// exception should it be anything. What the request itself allocates is garbage by the time the next state is
+    /// measured, after two full collections.
     /// </remarks>
     /// <param name="http">
     /// The client for the server's endpoints.
@@ -253,7 +254,7 @@ internal static class RunRole
     /// The last measurement, with the timed sweeps when there are any.
     /// </returns>
     /// <exception cref="InvalidOperationException">
-    /// The server does not hold exactly <paramref name="count"/> connections.
+    /// The server does not hold exactly <paramref name="count"/> connections, or the timed sweeps allocated.
     /// </exception>
     private static async Task<Measurement> MeasureAsync(HttpClient http, IdleClients clients, int count, string what,
         bool timeSweeps)
@@ -299,6 +300,12 @@ internal static class RunRole
         SweepTimes sweeps = await response.Content.ReadFromJsonAsync<SweepTimes>();
         Log(string.Create(CultureInfo.InvariantCulture,
             $"{what}: {sweeps.Count} timed sweeps after {ServerRole.WarmUpSweeps}, in {ServerRole.SweepBlocks} blocks: median of the blocks {sweeps.MedianMicroseconds:F1} µs, of all {sweeps.MedianOfAllMicroseconds:F1} µs, range {sweeps.MinMicroseconds:F1} to {sweeps.MaxMicroseconds:F1} µs, {sweeps.AllocatedBytes} bytes allocated."));
+        if (sweeps.AllocatedBytes != 0)
+        {
+            throw new InvalidOperationException(
+                $"{what}: the timed sweeps allocated {sweeps.AllocatedBytes} bytes, which a later heap figure could hold.");
+        }
+
         return previous with { Sweeps = sweeps };
     }
 

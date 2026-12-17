@@ -207,7 +207,7 @@ internal static class ServerRole
             InstrumentPublished = (instrument, published) =>
             {
                 if (ReferenceEquals(instrument.Meter.Scope, factory)
-                    && string.Equals(instrument.Meter.Name, "MqttWire.Server", StringComparison.Ordinal))
+                    && string.Equals(instrument.Meter.Name, ServerMetrics.MeterName, StringComparison.Ordinal))
                 {
                     published.EnableMeasurementEvents(instrument);
                 }
