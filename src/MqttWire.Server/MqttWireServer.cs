@@ -389,6 +389,7 @@ public sealed class MqttWireServer
 
         if (sweepTimer is null)
         {
+            Metrics?.StopQueues();
             stopped.SetResult();
             return stopped.Task;
         }
@@ -404,8 +405,9 @@ public sealed class MqttWireServer
     }
 
     /// <summary>
-    /// The end of the stop: waits until no connection holds a slot, then disposes the sweep's timer and completes the
-    /// stop's task.
+    /// The end of the stop: waits until no connection holds a slot, then disposes the sweep's timer, sets the queues'
+    /// instruments to 0 for good (a sweep still running may finish after the dispose, and publishes nothing then), and
+    /// completes the stop's task.
     /// </summary>
     /// <param name="sweepTimer">
     /// The sweep's timer.
@@ -420,6 +422,7 @@ public sealed class MqttWireServer
     {
         await Registry.WhenEmptyAsync().ConfigureAwait(false);
         sweepTimer.Dispose();
+        Metrics?.StopQueues();
         stopped.SetResult();
     }
 
@@ -987,10 +990,22 @@ public sealed class MqttWireServer
     /// connection's check throws leaves it: a check does not throw, and should one all the same (a fault inside
     /// MqttWire), that connection is ended as a fault, logged with event 20, and the sweep goes on to the next. When
     /// it has walked every slot it records how long it took, in <see cref="LastSweepTicks"/>.
+    /// With metrics, it also measures the outgoing queues (the design of metrics, 6.4): it takes its number at its
+    /// start, asks once whether somebody listens, and if so adds up, without the connections' locks, what waits on
+    /// each connection that is still Active after its check (<see cref="MqttWireConnection.WaitingMessagesNow"/> and
+    /// <see cref="MqttWireConnection.QueuedBytesNow"/>, a figure below 0 counting as 0); a connection whose check threw
+    /// is not in the sums. At the end it publishes the sums, or that nobody listened, which
+    /// <see cref="ServerMetrics"/> keeps only if no later sweep has published already. Without a listener it reads
+    /// nothing more from a connection than without metrics.
     /// </summary>
     internal void Sweep()
     {
+        ServerMetrics? metrics = Metrics;
+        long sweep = metrics?.BeginSweep() ?? 0;
         long now = Time.GetTimestamp();
+        bool measuring = metrics is not null && metrics.MeasuresQueues;
+        long messages = 0;
+        long bytes = 0;
         ExpireAwaySessions(now);
         MqttWireConnection?[] slots = Registry.Slots;
         for (int i = 0; i < slots.Length; i++)
@@ -1004,6 +1019,11 @@ public sealed class MqttWireServer
             try
             {
                 connection.CheckDeadlines(now);
+                if (measuring && connection.StateNow == ConnectionState.Active)
+                {
+                    messages += connection.WaitingMessagesNow;
+                    bytes += Math.Max(0, connection.QueuedBytesNow);
+                }
             }
             catch (Exception exception)
             {
@@ -1012,6 +1032,19 @@ public sealed class MqttWireServer
         }
 
         Volatile.Write(ref _lastSweepTicks, Time.GetTimestamp() - now);
+        if (metrics is null)
+        {
+            return;
+        }
+
+        if (measuring)
+        {
+            metrics.PublishQueues(sweep, messages, bytes);
+        }
+        else
+        {
+            metrics.ForgetQueues(sweep);
+        }
     }
 
     /// <summary>

@@ -9,6 +9,16 @@ namespace MqttWire.Server;
 public sealed partial class MqttWireConnection
 {
     /// <summary>
+    /// Gets the number of deliveries that wait now (<see cref="_waiting"/>), 0 without a queue; for the sweep's sum of
+    /// the queues (the design of metrics, 6.4). Read without the send path's lock, so it is a hint, as
+    /// <see cref="QueuedBytesNow"/> is: a moment late, or the count of a queue another thread has just given back to
+    /// the pool. The reference is read once, since another thread may set it to <see langword="null"/> meanwhile; the
+    /// count is one <see cref="int"/>, read whole, which the queue only ever sets to 0 or more, so the figure is never
+    /// less than 0 and reading it never throws.
+    /// </summary>
+    internal int WaitingMessagesNow => Volatile.Read(ref _waiting)?.Count ?? 0;
+
+    /// <summary>
     /// Records the end of this connection in the server's metrics, once: called only by the call that won the move to
     /// Closing, after its log line and after what the close detached has gone back to its pools, and before the link
     /// is aborted or given its last packet; never under the send path's lock or the relief's, and never inside

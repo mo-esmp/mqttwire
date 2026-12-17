@@ -6,9 +6,9 @@ namespace MqttWire.Server.Internal;
 /// <summary>
 /// The server's meter and its instruments (the design of metrics, 5.1 and 5.2). The meter comes from the host's
 /// factory, which disposes it with the container; nothing here disposes it, and nothing static holds it or its
-/// instruments. The callbacks of the observable instruments read numbers the registry keeps and take no lock. The ends
-/// and the refusals are recorded by the connection that decided them (<see cref="MqttWireConnection"/>), outside its
-/// locks.
+/// instruments. The callbacks of the observable instruments read numbers the registry, the cells and the sweep keep,
+/// and take no lock. The ends and the refusals are recorded by the connection that decided them
+/// (<see cref="MqttWireConnection"/>), outside its locks.
 /// </summary>
 internal sealed class ServerMetrics
 {
@@ -71,6 +71,53 @@ internal sealed class ServerMetrics
     private readonly TrafficCells _traffic = TrafficCells.Create();
 
     /// <summary>
+    /// The messages that wait in the outgoing queues, which a collection reads from <see cref="_queuedMessages"/>.
+    /// </summary>
+    private readonly ObservableUpDownCounter<long> _queueLength;
+
+    /// <summary>
+    /// The bytes that wait in the outgoing queues, which a collection reads from <see cref="_queuedBytes"/>.
+    /// </summary>
+    private readonly ObservableUpDownCounter<long> _queueSize;
+
+    /// <summary>
+    /// Guards the changes of <see cref="_queuesSweep"/>, <see cref="_queuesStopped"/>, <see cref="_queuedMessages"/>
+    /// and <see cref="_queuedBytes"/> (the design of metrics, 6.4 and 7.3). Only <see cref="PublishQueues"/>,
+    /// <see cref="ForgetQueues"/> and <see cref="StopQueues"/> take it, for a few writes; no callback takes it.
+    /// </summary>
+    private readonly Lock _queuesGate = new();
+
+    /// <summary>
+    /// The number of the last sweep begun (<see cref="BeginSweep"/>); 0 before the first. Changed only with
+    /// <see cref="Interlocked"/>.
+    /// </summary>
+    private long _sweeps;
+
+    /// <summary>
+    /// The number of the sweep that changed the queues' numbers last, by publishing or forgetting; 0 before the first.
+    /// Guarded by <see cref="_queuesGate"/>.
+    /// </summary>
+    private long _queuesSweep;
+
+    /// <summary>
+    /// Whether the server has stopped (<see cref="StopQueues"/>), after which the queues' numbers stay 0. Guarded by
+    /// <see cref="_queuesGate"/>.
+    /// </summary>
+    private bool _queuesStopped;
+
+    /// <summary>
+    /// The messages that waited when the sweep reported last measured, or -1 for nothing measured. Written under
+    /// <see cref="_queuesGate"/> and read without it, with <see cref="Volatile"/>.
+    /// </summary>
+    private long _queuedMessages = -1;
+
+    /// <summary>
+    /// The bytes that waited when the sweep reported last measured, or -1 for nothing measured. Written under
+    /// <see cref="_queuesGate"/> and read without it, with <see cref="Volatile"/>.
+    /// </summary>
+    private long _queuedBytes = -1;
+
+    /// <summary>
     /// Creates the meter through the host's factory, and its instruments.
     /// </summary>
     /// <param name="factory">
@@ -120,12 +167,28 @@ internal sealed class ServerMetrics
             ObserveBytes,
             "By",
             "Bytes of MQTT packets received and sent");
+        _queueLength = Meter.CreateObservableUpDownCounter<long>(
+            "mqttwire.server.queue.length",
+            ObserveQueueLength,
+            "{message}",
+            "Messages waiting to be written, all connections together");
+        _queueSize = Meter.CreateObservableUpDownCounter<long>(
+            "mqttwire.server.queue.size",
+            ObserveQueueSize,
+            "By",
+            "Bytes waiting to be written, all connections together");
     }
 
     /// <summary>
     /// Gets the meter, which the host's factory made and disposes.
     /// </summary>
     public Meter Meter { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether somebody listens to either instrument of the queues now, so that the sweep
+    /// should sum what waits. The sweep asks once for each run.
+    /// </summary>
+    public bool MeasuresQueues => _queueLength.Enabled || _queueSize.Enabled;
 
     /// <summary>
     /// Records the end of an admitted connection: one value of <c>mqttwire.server.connection.duration</c>, in seconds,
@@ -233,6 +296,101 @@ internal sealed class ServerMetrics
     }
 
     /// <summary>
+    /// Numbers a sweep, at its start: what tells which of two sweeps that overlap began later, where the clock may
+    /// stand still between the two. It takes no lock and allocates nothing.
+    /// </summary>
+    /// <returns>
+    /// 1 for the first call, and one more for each later one, whatever the thread.
+    /// </returns>
+    public long BeginSweep() => Interlocked.Increment(ref _sweeps);
+
+    /// <summary>
+    /// Reports what a sweep found waiting in the outgoing queues of the Active connections. It changes nothing when a
+    /// sweep that began later has published or forgotten already, or when the server has stopped
+    /// (<see cref="StopQueues"/>); so what is reported is the newest sweep that has finished. It takes a small lock of
+    /// its own, which no callback takes, and allocates nothing.
+    /// </summary>
+    /// <param name="sweep">
+    /// The number <see cref="BeginSweep"/> gave the sweep.
+    /// </param>
+    /// <param name="messages">
+    /// The messages that wait, all connections together; 0 or more.
+    /// </param>
+    /// <param name="bytes">
+    /// The bytes that wait, all connections together; 0 or more.
+    /// </param>
+    public void PublishQueues(long sweep, long messages, long bytes)
+    {
+        lock (_queuesGate)
+        {
+            if (_queuesStopped || sweep <= _queuesSweep)
+            {
+                return;
+            }
+
+            _queuesSweep = sweep;
+            Volatile.Write(ref _queuedMessages, messages);
+            Volatile.Write(ref _queuedBytes, bytes);
+        }
+    }
+
+    /// <summary>
+    /// Reports that a sweep found nobody listening to the queues: the last sums are thrown away, and the instruments
+    /// report nothing until a sweep has measured again. It changes nothing when a sweep that began later has
+    /// published or forgotten already, or when the server has stopped (<see cref="StopQueues"/>). It takes the small
+    /// lock of <see cref="PublishQueues"/> and allocates nothing.
+    /// </summary>
+    /// <param name="sweep">
+    /// The number <see cref="BeginSweep"/> gave the sweep.
+    /// </param>
+    public void ForgetQueues(long sweep)
+    {
+        lock (_queuesGate)
+        {
+            if (_queuesStopped || sweep <= _queuesSweep)
+            {
+                return;
+            }
+
+            _queuesSweep = sweep;
+            Volatile.Write(ref _queuedMessages, -1);
+            Volatile.Write(ref _queuedBytes, -1);
+        }
+    }
+
+    /// <summary>
+    /// Reports that the server has stopped: the instruments of the queues report 0 and 0 from now on, whatever a sweep
+    /// that is still running publishes or forgets afterwards. Calling it again changes nothing.
+    /// </summary>
+    public void StopQueues()
+    {
+        lock (_queuesGate)
+        {
+            _queuesStopped = true;
+            Volatile.Write(ref _queuedMessages, 0);
+            Volatile.Write(ref _queuedBytes, 0);
+        }
+    }
+
+    /// <summary>
+    /// Gives the value of <c>mqttwire.server.queue.length</c> to a collection: the messages the newest finished sweep
+    /// found waiting, without a tag. It takes no lock; it allocates the one measurement, once for each collection.
+    /// </summary>
+    /// <returns>
+    /// The one measurement, or none while nothing is measured (a sweep found no listener, or none has run yet).
+    /// </returns>
+    private Measurement<long>[] ObserveQueueLength() => Observe(Volatile.Read(ref _queuedMessages));
+
+    /// <summary>
+    /// Gives the value of <c>mqttwire.server.queue.size</c> to a collection: the bytes the newest finished sweep found
+    /// waiting, without a tag. It takes no lock; it allocates the one measurement, once for each collection.
+    /// </summary>
+    /// <returns>
+    /// The one measurement, or none while nothing is measured (a sweep found no listener, or none has run yet).
+    /// </returns>
+    private Measurement<long>[] ObserveQueueSize() => Observe(Volatile.Read(ref _queuedBytes));
+
+    /// <summary>
     /// Gives the values of <c>mqttwire.server.messages</c> to a collection: the sums of the cells, received and sent,
     /// each with its prebuilt tags. It takes no lock; it allocates the two measurements and the copies of their tags,
     /// once for each collection, whatever the number of connections.
@@ -259,6 +417,17 @@ internal sealed class ServerMetrics
         new(_traffic.Sum(TrafficKind.ReceivedBytes), s_receiveTags),
         new(_traffic.Sum(TrafficKind.SentBytes), s_transmitTags),
     ];
+
+    /// <summary>
+    /// Makes the measurements of one number of the queues.
+    /// </summary>
+    /// <param name="value">
+    /// The number read, or -1 for nothing measured.
+    /// </param>
+    /// <returns>
+    /// One measurement of <paramref name="value"/> without a tag, or an empty array (not allocated) for -1.
+    /// </returns>
+    private static Measurement<long>[] Observe(long value) => value < 0 ? [] : [new(value)];
 
     /// <summary>
     /// Reads the version of the package from the assembly.

@@ -221,7 +221,7 @@ public sealed class HostingTests
         provider.Dispose();
 
         // Assert
-        before.ShouldBe(6);
+        before.ShouldBe(8);
         CountInstruments(factory).ShouldBe(0);
     }
 
