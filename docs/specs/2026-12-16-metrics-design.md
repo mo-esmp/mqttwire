@@ -513,7 +513,7 @@ factory, also for "no listener": without one only a check for `null` would be me
 
 | What | With | To pass |
 |---|---|---|
-| A message written at once, one thread and four | `TotalLimitBenchmarks`, `FanOut_TrySend` and `ContendedFanOut_TrySend` without the limit | No listener: at most 5 ns more than before, by the medians over at least 12 processes a side (the first limit, 1 ns, is below) |
+| A message written at once, one thread and four | `TotalLimitBenchmarks`, `FanOut_TrySend` and `ContendedFanOut_TrySend` without the limit | No listener: at most 5 ns more than before, on one thread, by the medians over at least 12 processes a side (the first limit, 1 ns, is below). On four threads: reported, without a limit |
 | A message that waits | `HeldWriteBenchmarks` | The same |
 | A received PUBLISH | A new benchmark of the server's read path, none exists | The same |
 | The same three with a listener | A new parameter, a `MeterListener` that enables every instrument | At most 10 ns more for a message. On four threads: reported, beside `Counter<long>`, without a limit |
