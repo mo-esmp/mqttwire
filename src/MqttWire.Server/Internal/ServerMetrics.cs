@@ -33,6 +33,18 @@ internal sealed class ServerMetrics
     };
 
     /// <summary>
+    /// The tags of a measurement of what was received, made once for the process and never changed.
+    /// </summary>
+    private static readonly KeyValuePair<string, object?>[] s_receiveTags =
+        [new(MetricTags.DirectionKey, MetricTags.Receive)];
+
+    /// <summary>
+    /// The tags of a measurement of what was sent, made once for the process and never changed.
+    /// </summary>
+    private static readonly KeyValuePair<string, object?>[] s_transmitTags =
+        [new(MetricTags.DirectionKey, MetricTags.Transmit)];
+
+    /// <summary>
     /// One value for each admitted connection, when its end is decided: how long it lasted.
     /// </summary>
     private readonly Histogram<double> _duration;
@@ -41,6 +53,22 @@ internal sealed class ServerMetrics
     /// One for each connection the server ended before its admission, but for a client that went.
     /// </summary>
     private readonly Counter<long> _refusals;
+
+    /// <summary>
+    /// The PUBLISH packets received and sent, which a collection reads from <see cref="_traffic"/>.
+    /// </summary>
+    private readonly ObservableCounter<long> _messages;
+
+    /// <summary>
+    /// The bytes of MQTT received and sent, which a collection reads from <see cref="_traffic"/>.
+    /// </summary>
+    private readonly ObservableCounter<long> _bytes;
+
+    /// <summary>
+    /// The counts of the messages and the bytes, one cell for each processor (the design of metrics, 7.2); added to
+    /// only while somebody listens to the instrument of the count.
+    /// </summary>
+    private readonly TrafficCells _traffic = TrafficCells.Create();
 
     /// <summary>
     /// Creates the meter through the host's factory, and its instruments.
@@ -82,6 +110,16 @@ internal sealed class ServerMetrics
             "mqttwire.server.connection.refusals",
             "{connection}",
             "Connections the server ended before they were admitted");
+        _messages = Meter.CreateObservableCounter<long>(
+            "mqttwire.server.messages",
+            ObserveMessages,
+            "{message}",
+            "PUBLISH packets received and sent");
+        _bytes = Meter.CreateObservableCounter<long>(
+            "mqttwire.server.network.io",
+            ObserveBytes,
+            "By",
+            "Bytes of MQTT packets received and sent");
     }
 
     /// <summary>
@@ -136,6 +174,91 @@ internal sealed class ServerMetrics
 
         _refusals.Add(1, refusal, new KeyValuePair<string, object?>(MetricTags.ReasonCodeKey, name));
     }
+
+    /// <summary>
+    /// Counts a PUBLISH received, decoded or skipped for its size, in <c>mqttwire.server.messages</c>. Without a
+    /// listener of that instrument it does nothing; with one it allocates nothing, takes no lock and runs no
+    /// listener's code.
+    /// </summary>
+    public void CountReceivedMessage()
+    {
+        if (_messages.Enabled)
+        {
+            _traffic.Add(TrafficKind.ReceivedMessages, 1);
+        }
+    }
+
+    /// <summary>
+    /// Counts the bytes one read of the link returned, in <c>mqttwire.server.network.io</c>. Without a listener of
+    /// that instrument it does nothing; with one it allocates nothing, takes no lock and runs no listener's code.
+    /// </summary>
+    /// <param name="count">
+    /// The number of bytes read; above 0.
+    /// </param>
+    public void CountReceivedBytes(int count)
+    {
+        if (_bytes.Enabled)
+        {
+            _traffic.Add(TrafficKind.ReceivedBytes, count);
+        }
+    }
+
+    /// <summary>
+    /// Counts a PUBLISH handed to the link, once however many pieces it is written in, in
+    /// <c>mqttwire.server.messages</c>. Without a listener of that instrument it does nothing; with one it allocates
+    /// nothing, takes no lock and runs no listener's code, so it may be called under the lock of a connection.
+    /// </summary>
+    public void CountSentMessage()
+    {
+        if (_messages.Enabled)
+        {
+            _traffic.Add(TrafficKind.SentMessages, 1);
+        }
+    }
+
+    /// <summary>
+    /// Counts the bytes of one piece handed to the link, in <c>mqttwire.server.network.io</c>, whether its write then
+    /// succeeds or not. Without a listener of that instrument it does nothing; with one it allocates nothing, takes no
+    /// lock and runs no listener's code.
+    /// </summary>
+    /// <param name="count">
+    /// The length of the piece.
+    /// </param>
+    public void CountSentBytes(int count)
+    {
+        if (_bytes.Enabled)
+        {
+            _traffic.Add(TrafficKind.SentBytes, count);
+        }
+    }
+
+    /// <summary>
+    /// Gives the values of <c>mqttwire.server.messages</c> to a collection: the sums of the cells, received and sent,
+    /// each with its prebuilt tags. It takes no lock; it allocates the two measurements and the copies of their tags,
+    /// once for each collection, whatever the number of connections.
+    /// </summary>
+    /// <returns>
+    /// The two measurements.
+    /// </returns>
+    private Measurement<long>[] ObserveMessages() =>
+    [
+        new(_traffic.Sum(TrafficKind.ReceivedMessages), s_receiveTags),
+        new(_traffic.Sum(TrafficKind.SentMessages), s_transmitTags),
+    ];
+
+    /// <summary>
+    /// Gives the values of <c>mqttwire.server.network.io</c> to a collection: the sums of the cells, received and
+    /// sent, each with its prebuilt tags. It takes no lock; it allocates the two measurements and the copies of their
+    /// tags, once for each collection, whatever the number of connections.
+    /// </summary>
+    /// <returns>
+    /// The two measurements.
+    /// </returns>
+    private Measurement<long>[] ObserveBytes() =>
+    [
+        new(_traffic.Sum(TrafficKind.ReceivedBytes), s_receiveTags),
+        new(_traffic.Sum(TrafficKind.SentBytes), s_transmitTags),
+    ];
 
     /// <summary>
     /// Reads the version of the package from the assembly.

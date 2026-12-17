@@ -24,6 +24,22 @@ internal static class MetricTags
     public const string ReasonCodeKey = "mqttwire.reason_code";
 
     /// <summary>
+    /// The key of the tag of <c>mqttwire.server.messages</c> and <c>mqttwire.server.network.io</c>: which way the
+    /// messages or the bytes went.
+    /// </summary>
+    public const string DirectionKey = "network.io.direction";
+
+    /// <summary>
+    /// The value of <c>network.io.direction</c> for what came from clients.
+    /// </summary>
+    public const string Receive = "receive";
+
+    /// <summary>
+    /// The value of <c>network.io.direction</c> for what went to clients.
+    /// </summary>
+    public const string Transmit = "transmit";
+
+    /// <summary>
     /// Gives the value of <c>mqttwire.close.reason</c> for a reason the host is told: the name of the reason in snake
     /// case. A value <see cref="MqttCloseReason"/> does not define, which no caller passes, is
     /// <c>connection_lost</c>, what a fault inside MqttWire is told as, so that a recording on the close path never

@@ -91,6 +91,9 @@ public sealed partial class MqttWireConnection
             return false;
         }
 
+        // Decoded: a message received, also when it is refused or repeated below (the design of metrics, 6.3).
+        _server.Metrics?.CountReceivedMessage();
+
         if (publish.HasTopicAlias)
         {
             // The server announces no Topic Alias Maximum, so any alias is invalid (design 6.7).

@@ -137,6 +137,7 @@ public sealed partial class MqttWireConnection
                 return 0;
             }
 
+            _server.Metrics?.CountReceivedBytes(read);
             _readBuffer.Advance(read);
             ConnectFrame frame = FrameConnect(out int length);
             if (frame != ConnectFrame.NeedMoreData)
@@ -251,6 +252,8 @@ public sealed partial class MqttWireConnection
                         return false;
                     }
 
+                    // Counted also while the connection is Closing: the bytes were read, though thrown away below.
+                    _server.Metrics?.CountReceivedBytes(read);
                     _readBuffer.Advance(read);
                 }
 
@@ -521,6 +524,8 @@ public sealed partial class MqttWireConnection
 
         if (_publishSkip.IsComplete)
         {
+            // Its last byte has been read: a message received, whatever its refusal leads to.
+            _server.Metrics?.CountReceivedMessage();
             MqttQoS qos = _publishSkip.QoS;
             ushort packetIdentifier = _publishSkip.PacketIdentifier;
             _publishSkip = default;

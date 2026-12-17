@@ -589,6 +589,7 @@ public sealed partial class MqttWireConnection
         }
 
         // From here the message is with the link: a fault after it ends the connection, and the message was taken.
+        _server.Metrics?.CountSentMessage();
         StartSending(piece, buffer, InlineWrites);
         return MqttSendResult.Taken;
     }
@@ -1128,6 +1129,8 @@ public sealed partial class MqttWireConnection
             IMqttLink link = RunningLink;
             while (true)
             {
+                // Every piece of every packet is handed to the link here and nowhere else (the design of metrics, 7.1).
+                _server.Metrics?.CountSentBytes(piece.Length);
                 ValueTask write = StartWrite(link, piece);
                 if (!write.IsCompleted)
                 {
@@ -1259,6 +1262,9 @@ public sealed partial class MqttWireConnection
                     piece = EncodeDelivery(delivery, packetIdentifier, dup: step == SendStep.Resend,
                         out byte[] encoded);
                     buffer = encoded;
+
+                    // Its first piece is handed to the link next, by the caller; its other pieces count no more.
+                    _server.Metrics?.CountSentMessage();
                     return true;
 
                 case SendStep.Release:
