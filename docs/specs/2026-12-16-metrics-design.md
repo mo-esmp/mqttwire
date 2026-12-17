@@ -518,7 +518,7 @@ factory, also for "no listener": without one only a check for `null` would be me
 | A received PUBLISH | A new benchmark of the server's read path, none exists | The same |
 | The same three with a listener | A new parameter, a `MeterListener` that enables every instrument | At most 10 ns more for a message. On four threads: reported, beside `Counter<long>`, without a limit |
 | `Counter<long>` in the server's path | A throwaway build, for the report | It shows whether section 3 holds outside its loop |
-| One sweep of 12,000 connections | `bench/MqttWire.Bench`, which times many sweeps in each process | No listener: no change. Listener: at most a tenth more |
+| One sweep of 12,000 connections | `bench/MqttWire.Bench`, which times many sweeps in each process | No listener: no change. Listener: at most 5 ns more for each connection, 60 us for the 12,000 (the first limit, a tenth, is below) |
 | An idle connection | `bench/MqttWire.Bench` | No change |
 
 Should a figure not pass, the design comes back to the owner with the number.
@@ -532,6 +532,13 @@ code stayed as it was. The owner set 5 ns after seeing these numbers. The figure
 spread too widely to decide anything; `Counter<long>` in the same path is what they are compared
 with. The report keeps the results that failed.
 
+**The limit of the sweep with a listener was changed the same day.** It was a tenth more. Timed many
+times in each process, a sweep of 12,000 connections took 0.12 ms before, the same without a
+listener, and 36 to 37 % more with one: about 43 us, or 3.6 ns for each connection, once every
+2 seconds. A tenth of so short a sweep is 1 ns for a connection, less than it takes to read the
+connection's state and its queue. The owner set 5 ns for each connection after seeing these numbers,
+with the code as it is.
+
 ## 10. Decided by the owner (2026-12-16)
 
 1. **Messages and bytes are counted per core,** not with ordinary counters (sections 3 and 4).
@@ -543,6 +550,8 @@ with. The report keeps the results that failed.
 5. **At most 5 ns more for a message when nobody listens,** in place of 1 ns, with the code as it
    is; four threads are reported without a limit (9.2). Decided on 2026-12-17, after the first
    measurements.
+6. **At most 5 ns more for each connection in a sweep when somebody listens,** in place of a tenth
+   more, with the code as it is (9.2). Decided on 2026-12-17, after the sweep was measured.
 
 ## 11. Proposed by Claude, approved by the owner (2026-12-16)
 
