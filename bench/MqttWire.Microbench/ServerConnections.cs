@@ -1,9 +1,11 @@
 ﻿using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using MqttWire.Link;
 using MqttWire.Server;
@@ -13,7 +15,10 @@ namespace MqttWire.Microbench;
 /// <summary>
 /// A started MqttWire server with connected connections that take every write at once and throw the bytes away, for
 /// the benchmarks of what a host does with a message: sending to them costs what the server's send path costs and
-/// nothing of a network. The server's clock never moves, so no deadline passes however long a run takes.
+/// nothing of a network. The server's clock never moves, so no deadline passes however long a run takes. The server
+/// always has a meter factory, .NET's own, as a host's has, so that what its metrics cost is measured and not a check
+/// for a server without them; with a listener, every instrument of that factory is enabled (the design of metrics,
+/// 9.2).
 /// </summary>
 internal sealed class ServerConnections
 {
@@ -33,6 +38,18 @@ internal sealed class ServerConnections
     private readonly List<IMqttLink> _links = [];
 
     /// <summary>
+    /// The container that holds .NET's meter factory, which disposes the server's meter with it in
+    /// <see cref="Close"/>.
+    /// </summary>
+    private readonly ServiceProvider _services;
+
+    /// <summary>
+    /// The listener that enables every instrument of the server's meter factory, or <see langword="null"/> when nobody
+    /// listens.
+    /// </summary>
+    private readonly MeterListener? _listener;
+
+    /// <summary>
     /// Creates and starts the server with the default options.
     /// </summary>
     public ServerConnections()
@@ -41,17 +58,29 @@ internal sealed class ServerConnections
     }
 
     /// <summary>
-    /// Creates and starts the server.
+    /// Creates and starts the server, with .NET's meter factory, and with a listener when asked.
     /// </summary>
     /// <param name="configure">
     /// Changes the default options, or <see langword="null"/> to keep them.
     /// </param>
-    public ServerConnections(Action<MqttWireServerOptions>? configure)
+    /// <param name="listens">
+    /// Whether a <see cref="MeterListener"/> enables every instrument of the server's meter factory, before the server
+    /// starts; its callbacks do nothing with what they are given. <see langword="false"/> for a server whose
+    /// instruments nobody listens to.
+    /// </param>
+    public ServerConnections(Action<MqttWireServerOptions>? configure, bool listens = false)
     {
         MqttWireServerOptions options = new();
         configure?.Invoke(options);
+        _services = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        IMeterFactory factory = _services.GetRequiredService<IMeterFactory>();
         _server = new MqttWireServer(_handler, options, NullLogger<MqttWireServer>.Instance,
-            new FrozenTimeProvider(), ArrayPool<byte>.Shared);
+            new FrozenTimeProvider(), ArrayPool<byte>.Shared, pools: null, factory);
+        if (listens)
+        {
+            _listener = Listen(factory);
+        }
+
         _server.Start();
     }
 
@@ -143,7 +172,7 @@ internal sealed class ServerConnections
     }
 
     /// <summary>
-    /// Ends every connection by aborting its link.
+    /// Ends every connection by aborting its link, then stops the listener and disposes the meter factory.
     /// </summary>
     public void Close()
     {
@@ -151,6 +180,38 @@ internal sealed class ServerConnections
         {
             link.Abort();
         }
+
+        _listener?.Dispose();
+        _services.Dispose();
+    }
+
+    /// <summary>
+    /// Starts a listener that enables every instrument of a meter factory, those published already and those to come,
+    /// and is given each measurement and does nothing with it.
+    /// </summary>
+    /// <param name="factory">
+    /// The meter factory, whose meters have it as their <see cref="Meter.Scope"/>.
+    /// </param>
+    /// <returns>
+    /// The listener, started; the caller disposes it.
+    /// </returns>
+    private static MeterListener Listen(IMeterFactory factory)
+    {
+        MeterListener listener = new()
+        {
+            InstrumentPublished = (instrument, published) =>
+            {
+                if (ReferenceEquals(instrument.Meter.Scope, factory))
+                {
+                    published.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<int>(static (_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<long>(static (_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<double>(static (_, _, _, _) => { });
+        listener.Start();
+        return listener;
     }
 
     /// <summary>
@@ -213,7 +274,9 @@ internal sealed class ServerConnections
 
     /// <summary>
     /// A handler that lets every client in, keeps the connections, and is never asked anything else: the benchmarks
-    /// call the tables themselves.
+    /// call the tables themselves. Every connection carries a counter of its own, its <see cref="PublishCounter"/>, as
+    /// its state: the handler counts what a connection received there, and never on a line that two connections
+    /// share.
     /// </summary>
     private sealed class AcceptAll : IMqttWireHandler
     {

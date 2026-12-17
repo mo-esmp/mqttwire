@@ -1,6 +1,7 @@
 ﻿using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Net;
 using System.Net.WebSockets;
@@ -99,10 +100,15 @@ internal static class ServerRole
     /// <param name="session">
     /// Whether the server keeps sessions, for up to an hour.
     /// </param>
+    /// <param name="metrics">
+    /// Whether a <see cref="MeterListener"/> enables every instrument of MqttWire's meter, the one the host's meter
+    /// factory made, before the server starts. ASP.NET Core's own instruments, which the same factory makes, are left
+    /// off, so that the figures differ from a run without it by what MqttWire's metrics cost alone.
+    /// </param>
     /// <returns>
     /// A task that completes when the host has stopped.
     /// </returns>
-    public static async Task RunAsync(int port, bool tls, bool session)
+    public static async Task RunAsync(int port, bool tls, bool session, bool metrics)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
 
@@ -124,6 +130,7 @@ internal static class ServerRole
         });
 
         WebApplication app = builder.Build();
+        using MeterListener? listener = metrics ? Listen(app.Services.GetRequiredService<IMeterFactory>()) : null;
         app.UseWebSockets();
         app.Map(FloorPath, HoldFloorConnectionAsync);
         app.Map(TrafficPath, HoldTrafficConnectionAsync);
@@ -140,6 +147,36 @@ internal static class ServerRole
             ?? throw new InvalidOperationException("The server is not listening on any address.");
         Console.WriteLine($"LISTENING {new Uri(address).Port.ToString(CultureInfo.InvariantCulture)}");
         await app.WaitForShutdownAsync();
+    }
+
+    /// <summary>
+    /// Starts a listener that enables every instrument of MqttWire's meter made by a meter factory, those published
+    /// already and those to come, and is given each measurement and does nothing with it.
+    /// </summary>
+    /// <param name="factory">
+    /// The host's meter factory, which MqttWire's meter has as its <see cref="Meter.Scope"/>.
+    /// </param>
+    /// <returns>
+    /// The listener, started; the caller disposes it.
+    /// </returns>
+    private static MeterListener Listen(IMeterFactory factory)
+    {
+        MeterListener listener = new()
+        {
+            InstrumentPublished = (instrument, published) =>
+            {
+                if (ReferenceEquals(instrument.Meter.Scope, factory)
+                    && string.Equals(instrument.Meter.Name, "MqttWire.Server", StringComparison.Ordinal))
+                {
+                    published.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<int>(static (_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<long>(static (_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<double>(static (_, _, _, _) => { });
+        listener.Start();
+        return listener;
     }
 
     /// <summary>

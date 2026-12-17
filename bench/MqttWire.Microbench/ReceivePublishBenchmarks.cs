@@ -69,7 +69,20 @@ public class ReceivePublishBenchmarks
     private byte[] _packets = null!;
 
     /// <summary>
-    /// Starts the server, connects the connections and builds the packets; checks that the handler is given every
+    /// The PUBLISH packets fed since the server started, by the checks and by every invocation, which
+    /// <see cref="Cleanup"/> compares with what the handler was given.
+    /// </summary>
+    private long _fed;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a listener enables every instrument of the server's meter (the design
+    /// of metrics, 9.2); without one the server has its meter and nobody listens.
+    /// </summary>
+    [Params(false, true)]
+    public bool Listener { get; set; }
+
+    /// <summary>
+    /// Starts the server, with or without the listener, connects the connections and builds the packets; checks that the handler is given every
     /// message of each benchmark, since a server that dropped them would pass for a fast one.
     /// </summary>
     /// <exception cref="InvalidOperationException">
@@ -92,7 +105,7 @@ public class ReceivePublishBenchmarks
             packet[4 + s_topic.Length] = 0x00;
         }
 
-        _server = new ServerConnections();
+        _server = new ServerConnections(configure: null, Listener);
         _server.Connect("receiver", out _link);
         _links = new FeedingLink[Connections];
         for (int i = 0; i < Connections; i++)
@@ -106,16 +119,32 @@ public class ReceivePublishBenchmarks
     }
 
     /// <summary>
-    /// Ends every connection.
+    /// Checks that the handler was given every PUBLISH fed, those of every invocation included, since a server that
+    /// stopped delivering during the run would pass for a fast one; then ends every connection.
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The handler was given a different number than was fed.
+    /// </exception>
     [GlobalCleanup]
-    public void Cleanup() => _server.Close();
+    public void Cleanup()
+    {
+        long received = _server.PublishesReceived;
+        _server.Close();
+        if (received != _fed)
+        {
+            throw new InvalidOperationException($"The handler was given {received} of {_fed} messages.");
+        }
+    }
 
     /// <summary>
     /// Feeds the batch to one connection in one feed.
     /// </summary>
     [Benchmark(Baseline = true, OperationsPerInvoke = Batch)]
-    public void Receive_PublishQoS0() => _link.Feed(_packets);
+    public void Receive_PublishQoS0()
+    {
+        _link.Feed(_packets);
+        _fed += Batch;
+    }
 
     /// <summary>
     /// Feeds the same packets to one connection one at a time.
@@ -127,13 +156,16 @@ public class ReceivePublishBenchmarks
         {
             _link.Feed(_packets.AsMemory(i * s_packetLength, s_packetLength));
         }
+
+        _fed += Batch;
     }
 
     /// <summary>
     /// Feeds from four threads at once, each <see cref="Rounds"/> times the batch to each of its 16 connections.
     /// </summary>
     [Benchmark(OperationsPerInvoke = Threads * Rounds * (Connections / Threads) * Batch)]
-    public void ContendedReceive_PublishQoS0() =>
+    public void ContendedReceive_PublishQoS0()
+    {
         Parallel.For(0, Threads, new ParallelOptions { MaxDegreeOfParallelism = Threads }, thread =>
         {
             int first = thread * (Connections / Threads);
@@ -145,6 +177,10 @@ public class ReceivePublishBenchmarks
                 }
             }
         });
+
+        // Counted on the calling thread once the four are done, not by each of them on one shared line.
+        _fed += Threads * Rounds * (Connections / Threads) * Batch;
+    }
 
     /// <summary>
     /// Runs a benchmark once and throws unless the handler was given the messages it fed.
@@ -161,8 +197,14 @@ public class ReceivePublishBenchmarks
     private void Check(Action benchmark, int expected)
     {
         long before = _server.PublishesReceived;
+        long fed = _fed;
         benchmark();
         long received = _server.PublishesReceived - before;
+        if (_fed - fed != expected)
+        {
+            throw new InvalidOperationException($"The benchmark counted {_fed - fed} messages fed, not {expected}.");
+        }
+
         if (received != expected)
         {
             throw new InvalidOperationException($"The handler was given {received} of {expected} messages.");
