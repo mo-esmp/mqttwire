@@ -203,7 +203,7 @@ public sealed class HostingTests
 
     /// <summary>
     /// Proves that disposing the container ends the server's instruments: a listener started afterwards is given
-    /// none from the container's meter factory, where one started before was given both.
+    /// none from the container's meter factory, where one started before was given all four.
     /// </summary>
     [Fact]
     public void Dispose_OfTheContainer_LeavesNoInstrument()
@@ -221,7 +221,7 @@ public sealed class HostingTests
         provider.Dispose();
 
         // Assert
-        before.ShouldBe(2);
+        before.ShouldBe(4);
         CountInstruments(factory).ShouldBe(0);
     }
 

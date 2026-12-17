@@ -234,10 +234,11 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// The second half of a close, outside every lock: logs the end, gives what the first half detached back to
     /// its pools (<see cref="ReleaseDetached"/>), not when the write in progress ends, so a write that never ends
-    /// holds no more than its own buffer, and then issues the abort the first half registered
-    /// (<see cref="FinishAbort"/>) or, when that half took the send path, hands the link the packet that carries the
-    /// reason code and the WebSocket close (<see cref="SendClosingPacket"/>). It never throws: a logging provider
-    /// that throws is swallowed by <see cref="LogEnd"/>, a pool or a link that throws is logged with event 20.
+    /// holds no more than its own buffer, records the end in the metrics (<see cref="RecordEnd"/>), and then issues
+    /// the abort the first half registered (<see cref="FinishAbort"/>) or, when that half took the send path, hands
+    /// the link the packet that carries the reason code and the WebSocket close (<see cref="SendClosingPacket"/>). It
+    /// never throws: a logging provider that throws is swallowed by <see cref="LogEnd"/>, a listener of the metrics by
+    /// <see cref="RecordEnd"/>, a pool or a link that throws is logged with event 20.
     /// </summary>
     /// <param name="pending">
     /// What <see cref="TryBeginClose"/> left, for this connection.
@@ -263,6 +264,7 @@ public sealed partial class MqttWireConnection
         Debug.Assert(ReferenceEquals(pending.Connection, this), "A close is finished by the connection that began it.");
         LogEnd(cause, code, payloadLength, method: null, exception: null);
         ReleaseDetached(pending.Waiting, pending.Control);
+        RecordEnd(pending.Left, cause, code);
         if (pending.WasWriting)
         {
             FinishAbort(pending.Aborted);
@@ -643,10 +645,10 @@ public sealed partial class MqttWireConnection
     /// blocks the calling thread and ignores the token. The run's thread is inside the host, so nothing of the
     /// connect phase can run: the connection is moved to Closing, only from Authenticating and only while the call
     /// is still out, with <see cref="CloseCause.ServerStopping"/> when the server is stopping and
-    /// <see cref="CloseCause.AuthenticationTimedOut"/> otherwise, its end is logged, and its link is aborted; no
-    /// CONNACK is written. The decision is made in a hold of the send path's lock, which the admission step takes
-    /// too: a call that comes back at this moment either finds the connection Closing and is refused, or came back
-    /// first, and then this does nothing and the connect phase ends the connection itself.
+    /// <see cref="CloseCause.AuthenticationTimedOut"/> otherwise, its end is logged and counted as a refusal, and its
+    /// link is aborted; no CONNACK is written. The decision is made in a hold of the send path's lock, which the
+    /// admission step takes too: a call that comes back at this moment either finds the connection Closing and is
+    /// refused, or came back first, and then this does nothing and the connect phase ends the connection itself.
     /// </summary>
     /// <remarks>
     /// What stays held until the host's call returns is what only the run can let go of: the connection's slot, the
@@ -670,8 +672,9 @@ public sealed partial class MqttWireConnection
         }
 
         // The connection was never admitted, so no OnClosed reports the reason.
-        LogEnd(cause, stopping ? MqttReasonCode.ServerShuttingDown : MqttReasonCode.ServerUnavailable,
-            payloadLength: 0, method: null, exception: null);
+        MqttReasonCode code = stopping ? MqttReasonCode.ServerShuttingDown : MqttReasonCode.ServerUnavailable;
+        LogEnd(cause, code, payloadLength: 0, method: null, exception: null);
+        RecordEnd(ConnectionState.Authenticating, cause, code);
         FinishAbort(aborted);
         if (stopping)
         {
@@ -707,10 +710,10 @@ public sealed partial class MqttWireConnection
 
     /// <summary>
     /// Ends a connection that has sent no complete CONNECT, at the connect deadline or when the server stops: moves
-    /// it to Closing, only from Accepted, logs the end and aborts the link. Nothing is handed to the link, and the
-    /// send path is not touched: nothing was ever written. The abort is registered in the hold that makes the move
-    /// (<see cref="BeginAbort"/>), so a run that ends meanwhile, because the peer closed, waits until the abort has
-    /// been issued.
+    /// it to Closing, only from Accepted, logs the end, counts it as a refusal with no reason code, and aborts the
+    /// link. Nothing is handed to the link, and the send path is not touched: nothing was ever written. The abort is
+    /// registered in the hold that makes the move (<see cref="BeginAbort"/>), so a run that ends meanwhile, because
+    /// the peer closed, waits until the abort has been issued.
     /// </summary>
     /// <param name="cause">
     /// Why the connection ends; no <see cref="IMqttWireHandler.OnClosed"/> reports it, since the connection was
@@ -735,13 +738,15 @@ public sealed partial class MqttWireConnection
 
         // The connection was never admitted, so no OnClosed reports the reason; the link failing is the end.
         LogEnd(cause, MqttReasonCode.Success, payloadLength: 0, method: null, exception: null);
+        RecordEnd(ConnectionState.Accepted, cause, MqttReasonCode.Success);
         FinishAbort(aborted);
         return true;
     }
 
     /// <summary>
     /// Ends a connection whose write has been with the link for <see cref="ServerLimits.WriteDeadline"/>: moves it
-    /// to Closing with <see cref="CloseCause.WriteTimedOut"/>, logs the end and aborts the link. No DISCONNECT is attempted:
+    /// to Closing with <see cref="CloseCause.WriteTimedOut"/>, logs the end, records it in the metrics once what
+    /// waited behind the write is back in its pools, and aborts the link. No DISCONNECT is attempted:
     /// a write is in progress, and it is the one that does not move. It acts only on the write whose stamp the sweep
     /// read: when that write has ended meanwhile, or the connection is closing already, nothing is done. Aborting
     /// releases nothing: the write ends with an error and returns its own buffer, and what waited behind it is
@@ -770,6 +775,7 @@ public sealed partial class MqttWireConnection
 
         LogEnd(CloseCause.WriteTimedOut, MqttReasonCode.Success, payloadLength: 0, method: null, exception: null);
         ReleaseDetached(waiting, control);
+        RecordEnd(ConnectionState.Active, CloseCause.WriteTimedOut, MqttReasonCode.Success);
         FinishAbort(aborted);
     }
 

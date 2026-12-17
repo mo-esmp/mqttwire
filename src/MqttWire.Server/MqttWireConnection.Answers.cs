@@ -195,7 +195,8 @@ public sealed partial class MqttWireConnection
     /// names <c>OnConnectAsync</c> and carries the exception; and CONNACK 0x83 is written in the success CONNACK's
     /// place, then the WebSocket close, with whatever waited dropped by the Closing step. When another close won the
     /// move first (it found the path taken and aborted the link), the exception is still logged and the path is given
-    /// up. A fault while the refusal is encoded ends the connection as any fault of the send path does.
+    /// up; only a call that won records the end in the metrics, after the log line (<see cref="RecordEnd"/>). A fault
+    /// while the refusal is encoded ends the connection as any fault of the send path does.
     /// </summary>
     /// <param name="exception">
     /// What the encoding of the success CONNACK threw.
@@ -220,6 +221,9 @@ public sealed partial class MqttWireConnection
             ContinueSending(returned: null, failed: false, InlineWrites);
             return;
         }
+
+        // The admission made the connection Active, and only a close moves it on: it was Active when this one won.
+        RecordEnd(ConnectionState.Active, CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError);
 
         byte[]? unsent = null;
         int length;

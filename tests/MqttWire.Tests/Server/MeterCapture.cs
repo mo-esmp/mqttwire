@@ -6,6 +6,8 @@ namespace MqttWire.Tests.Server;
 /// A started listener for the instruments of the meters one factory made, which keeps what they measure: what
 /// <c>Add</c> and <c>Record</c> give, pushed from any thread, and what the observable instruments give when
 /// <see cref="Collect"/> asks them. The meters of another factory, such as another server's, are not listened to.
+/// Instruments of <see cref="int"/>, <see cref="long"/> and <see cref="double"/> are captured; one of another type
+/// is listened to but nothing it measures is kept.
 /// </summary>
 internal sealed class MeterCapture : IDisposable
 {
@@ -62,9 +64,15 @@ internal sealed class MeterCapture : IDisposable
 
     /// <summary>
     /// Gets or sets what is called first in every callback of the listener, with the instrument that measured, or
-    /// <see langword="null"/> for nothing. A test uses it to block or throw where the server records.
+    /// <see langword="null"/> for nothing. A test uses it to block or throw where the server records. The callbacks
+    /// run on any thread, so it is read and written with <see cref="Volatile"/>: a callback that begins after the set
+    /// sees the new value.
     /// </summary>
-    public Action<Instrument>? Measuring { get; set; }
+    public Action<Instrument>? Measuring
+    {
+        get => Volatile.Read(ref field);
+        set => Volatile.Write(ref field, value);
+    }
 
     /// <summary>
     /// Lists what <c>Add</c> and <c>Record</c> gave so far.
@@ -139,7 +147,9 @@ internal sealed class MeterCapture : IDisposable
 }
 
 /// <summary>
-/// One measurement a <see cref="MeterCapture"/> kept.
+/// One measurement a <see cref="MeterCapture"/> kept. Its equality is the record's: <see cref="Tags"/> is compared by
+/// reference, so two measurements with the same tags in two dictionaries are not equal; a test compares the
+/// instrument, the value and the tags field by field instead.
 /// </summary>
 /// <param name="Instrument">
 /// The name of the instrument.

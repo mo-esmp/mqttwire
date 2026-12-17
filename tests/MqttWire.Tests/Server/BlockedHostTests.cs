@@ -146,9 +146,9 @@ public sealed class BlockedHostTests
     /// <summary>
     /// A host whose <c>OnConnectAsync</c> blocks the thread that calls it until the test releases it, and then
     /// accepts. The CONNECT is delivered on a thread of its own, because the server calls the host on the thread that
-    /// delivers.
+    /// delivers. Used by the tests of the metrics too.
     /// </summary>
-    private sealed class BlockedHost : IDisposable
+    internal sealed class BlockedHost : IDisposable
     {
         /// <summary>
         /// Set when the host's call has begun.
