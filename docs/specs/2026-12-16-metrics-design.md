@@ -11,7 +11,8 @@ the client. No public type or member is added; the names of section 5 are what a
 
 Status: written on 2026-12-16, before the change, and revised the same day after
 [its review](2026-12-16-metrics-design-review.md); section 14 says what was taken from it. The owner
-made the choices of section 10 and approved the design, with those of section 11, on 2026-12-16.
+made the choices of section 10 and approved the design, with those of section 11, on 2026-12-16. The
+limits of 9.2 were changed by the owner on 2026-12-17, after the first measurements (section 10).
 Nothing is built yet.
 
 ## 1. Intent
@@ -512,15 +513,24 @@ factory, also for "no listener": without one only a check for `null` would be me
 
 | What | With | To pass |
 |---|---|---|
-| A message written at once, one thread and four | `TotalLimitBenchmarks`, `FanOut_TrySend` and `ContendedFanOut_TrySend` without the limit | No listener: at most 1 ns more than before, once repeated with another filter |
+| A message written at once, one thread and four | `TotalLimitBenchmarks`, `FanOut_TrySend` and `ContendedFanOut_TrySend` without the limit | No listener: at most 5 ns more than before, by the medians over at least 12 processes a side (the first limit, 1 ns, is below) |
 | A message that waits | `HeldWriteBenchmarks` | The same |
 | A received PUBLISH | A new benchmark of the server's read path, none exists | The same |
-| The same three with a listener | A new parameter, a `MeterListener` that enables every instrument | At most 10 ns more for a message, and no more on four threads than on one |
+| The same three with a listener | A new parameter, a `MeterListener` that enables every instrument | At most 10 ns more for a message. On four threads: reported, beside `Counter<long>`, without a limit |
 | `Counter<long>` in the server's path | A throwaway build, for the report | It shows whether section 3 holds outside its loop |
-| One sweep of 12,000 connections | `bench/MqttWire.Bench` | No listener: no change. Listener: at most a tenth more |
+| One sweep of 12,000 connections | `bench/MqttWire.Bench`, which times many sweeps in each process | No listener: no change. Listener: at most a tenth more |
 | An idle connection | `bench/MqttWire.Bench` | No change |
 
 Should a figure not pass, the design comes back to the owner with the number.
+
+**Changed on 2026-12-17.** The limit without a listener was 1 ns, and the limit with one also asked
+for no more on four threads than on one. The first measurements did not pass: a message cost up to a
+few nanoseconds more where nobody listened, and the same code differed by up to 4.6 ns with the
+benchmarks it was run beside, so 1 ns could not be told from the noise of the machine. Counting out
+of line gave the same machine code, and a plain flag in place of `Enabled` did no better, so the
+code stayed as it was. The owner set 5 ns after seeing these numbers. The figures of four threads
+spread too widely to decide anything; `Counter<long>` in the same path is what they are compared
+with. The report keeps the results that failed.
 
 ## 10. Decided by the owner (2026-12-16)
 
@@ -530,6 +540,9 @@ Should a figure not pass, the design comes back to the owner with the number.
 3. **The server only, for now** (section 8).
 4. **Ends are recorded in place, like their log line,** and a slow listener may delay the server by
    the time it takes (7.3). Decided after the review.
+5. **At most 5 ns more for a message when nobody listens,** in place of 1 ns, with the code as it
+   is; four threads are reported without a limit (9.2). Decided on 2026-12-17, after the first
+   measurements.
 
 ## 11. Proposed by Claude, approved by the owner (2026-12-16)
 
