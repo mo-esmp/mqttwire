@@ -50,21 +50,36 @@ internal static class ServerRole
     public const int BurstPayloadBytes = 256;
 
     /// <summary>
-    /// How many sweeps <c>/time-sweeps</c> runs before those it times, so that the sweep's code has been compiled
+    /// How many sweeps <c>/time-sweeps</c> runs before its first block, so that the sweep's code has been compiled
     /// to its final tier.
     /// </summary>
-    public const int WarmUpSweeps = 100;
+    public const int WarmUpSweeps = 500;
 
     /// <summary>
-    /// How many sweeps <c>/time-sweeps</c> times.
+    /// How many blocks of sweeps <c>/time-sweeps</c> times, spread over about 25 seconds of the state.
     /// </summary>
-    public const int TimedSweeps = 300;
+    public const int SweepBlocks = 20;
 
     /// <summary>
-    /// The pause between two sweeps of <c>/time-sweeps</c>, in milliseconds; the timer's resolution makes it a
-    /// little longer.
+    /// How many sweeps a block times, back to back.
     /// </summary>
-    private const int SweepPauseMilliseconds = 20;
+    public const int BlockSweeps = 1_000;
+
+    /// <summary>
+    /// How many sweeps <c>/time-sweeps</c> times in all.
+    /// </summary>
+    public const int TimedSweeps = SweepBlocks * BlockSweeps;
+
+    /// <summary>
+    /// How many sweeps run untimed at the start of each block, so that its timed sweeps find the connections warm in
+    /// the caches of the core again after the pause.
+    /// </summary>
+    private const int BlockWarmUpSweeps = 200;
+
+    /// <summary>
+    /// The pause between two blocks, in milliseconds.
+    /// </summary>
+    private const int BlockPauseMilliseconds = 1_000;
 
     /// <summary>
     /// How long <c>/time-sweeps</c> waits after it has held back the timer, so that a sweep of the timer that had
@@ -469,21 +484,37 @@ internal static class ServerRole
 
     /// <summary>
     /// Times MqttWire's sweep: holds back the server's timer, waits for a sweep of the timer that had begun to end,
-    /// runs <see cref="WarmUpSweeps"/> sweeps and then <see cref="TimedSweeps"/> more, each followed by a pause of
-    /// about <see cref="SweepPauseMilliseconds"/>, and reads <see cref="MqttWireServer.LastSweepTicks"/> after each
-    /// timed one. Then it starts the timer again with its own interval.
+    /// runs <see cref="WarmUpSweeps"/> sweeps, and then <see cref="SweepBlocks"/> blocks about
+    /// <see cref="BlockPauseMilliseconds"/> apart. A block runs <see cref="BlockWarmUpSweeps"/> sweeps and then times
+    /// <see cref="BlockSweeps"/> more, back to back, reading <see cref="MqttWireServer.LastSweepTicks"/> after each.
+    /// Then it starts the timer again with its own interval.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// With the timer held back, nothing else writes <see cref="MqttWireServer.LastSweepTicks"/>, so every figure is
     /// one of these sweeps, and no sweep of the timer runs beside them. The connections' deadlines are still kept:
-    /// each of these sweeps does what the timer's would, more often. The sweeps run on the thread of the request,
-    /// which blocks for about ten seconds.
+    /// each of these sweeps does what the timer's would, more often. The sweeps run on the thread of the request.
+    /// </para>
+    /// <para>
+    /// Back to back, each sweep finds the connections and the code warm in the caches of its core. That is not how
+    /// the timer's sweep runs, every two seconds on a core that has done other work since, which the last sweep of
+    /// the timer (<c>/sweep</c>) still shows. It is the stricter test of what a change adds to a sweep: the same
+    /// added work is a larger share of a warm sweep than of a cold one. Sweeps spaced apart, each on a cold core,
+    /// spread from a fraction of a millisecond to several within one process, too widely to show a change of a few
+    /// percent.
+    /// </para>
+    /// <para>
+    /// The figure is the median of the blocks' medians. 2,000 sweeps of 12,000 connections back to back take a quarter
+    /// of a second, so that one disturbance of the machine could move their median; spread over the state in blocks,
+    /// a disturbed block is outvoted by the others. The sweeps are timed at the large count only.
+    /// </para>
     /// </remarks>
     /// <param name="server">
     /// MqttWire's server.
     /// </param>
     /// <returns>
-    /// The median and the range of the timed sweeps, and what this thread allocated while it ran them.
+    /// The median of the blocks' medians, the median and the range of all the timed sweeps, and what this thread
+    /// allocated while it ran them.
     /// </returns>
     /// <exception cref="InvalidOperationException">
     /// The server has no sweep timer: it was not started, or this build keeps the timer under another name.
@@ -492,6 +523,7 @@ internal static class ServerRole
     {
         ITimer timer = GetSweepTimer(server);
         long[] ticks = new long[TimedSweeps];
+        double[] blockMedians = new double[SweepBlocks];
         timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         try
         {
@@ -499,29 +531,66 @@ internal static class ServerRole
             for (int i = 0; i < WarmUpSweeps; i++)
             {
                 server.Sweep();
-                Thread.Sleep(SweepPauseMilliseconds);
             }
 
             long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < ticks.Length; i++)
+            for (int block = 0; block < SweepBlocks; block++)
             {
-                server.Sweep();
-                ticks[i] = server.LastSweepTicks;
-                Thread.Sleep(SweepPauseMilliseconds);
+                if (block > 0)
+                {
+                    Thread.Sleep(BlockPauseMilliseconds);
+                }
+
+                for (int i = 0; i < BlockWarmUpSweeps; i++)
+                {
+                    server.Sweep();
+                }
+
+                Span<long> timed = ticks.AsSpan(block * BlockSweeps, BlockSweeps);
+                for (int i = 0; i < timed.Length; i++)
+                {
+                    server.Sweep();
+                    timed[i] = server.LastSweepTicks;
+                }
             }
 
+            // Read before any sorting: the first sort of a type creates its comparer once.
             long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+            for (int block = 0; block < SweepBlocks; block++)
+            {
+                Span<long> timed = ticks.AsSpan(block * BlockSweeps, BlockSweeps);
+                timed.Sort();
+                blockMedians[block] = Median(timed);
+            }
             Array.Sort(ticks);
-            int middle = ticks.Length / 2;
-            double medianTicks = ticks.Length % 2 == 1 ? ticks[middle] : (ticks[middle - 1] + ticks[middle]) / 2.0;
+            Array.Sort(blockMedians);
             double microsecondsPerTick = 1_000_000.0 / TimeProvider.System.TimestampFrequency;
-            return new SweepTimes(ticks.Length, medianTicks * microsecondsPerTick, ticks[0] * microsecondsPerTick,
-                ticks[^1] * microsecondsPerTick, allocated);
+            int middle = blockMedians.Length / 2;
+            double medianOfBlocks = blockMedians.Length % 2 == 1
+                ? blockMedians[middle]
+                : (blockMedians[middle - 1] + blockMedians[middle]) / 2.0;
+            return new SweepTimes(ticks.Length, medianOfBlocks * microsecondsPerTick, Median(ticks) * microsecondsPerTick,
+                ticks[0] * microsecondsPerTick, ticks[^1] * microsecondsPerTick, allocated);
         }
         finally
         {
             timer.Change(ServerLimits.SweepInterval, ServerLimits.SweepInterval);
         }
+    }
+
+    /// <summary>
+    /// Gets the median of sorted timestamps.
+    /// </summary>
+    /// <param name="sorted">
+    /// The timestamps, sorted, at least one.
+    /// </param>
+    /// <returns>
+    /// The one in the middle; of an even count, the mean of the two in the middle.
+    /// </returns>
+    private static double Median(ReadOnlySpan<long> sorted)
+    {
+        int middle = sorted.Length / 2;
+        return sorted.Length % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2.0;
     }
 
     /// <summary>

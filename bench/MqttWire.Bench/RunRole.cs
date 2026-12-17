@@ -92,7 +92,8 @@ internal static class RunRole
         Measurement[] trafficSmall = await MeasureTargetAsync(ServerRole.TrafficPath, smallCount, tls, session, metrics, dumps: null);
         Measurement[] trafficLarge = await MeasureTargetAsync(ServerRole.TrafficPath, largeCount, tls, session, metrics, dumps: null);
         Measurement[] small = await MeasureTargetAsync(ServerRole.MqttPath, smallCount, tls, session, metrics, dumps);
-        Measurement[] large = await MeasureTargetAsync(ServerRole.MqttPath, largeCount, tls, session, metrics, dumps);
+        // The sweeps are timed at the large count, the one the report gives.
+        Measurement[] large = await MeasureTargetAsync(ServerRole.MqttPath, largeCount, tls, session, metrics, dumps, timeSweeps: true);
 
         string report = Figures.Report(smallCount, largeCount,
             new State("Floor, idle", floorSmall, floorLarge),
@@ -137,6 +138,9 @@ internal static class RunRole
     /// A folder for heap dumps of the server after its idle and its after-activity measurement, or
     /// <see langword="null"/> for none.
     /// </param>
+    /// <param name="timeSweeps">
+    /// Whether to time many sweeps of MqttWire's server, idle and after activity; only for MqttWire's endpoint.
+    /// </param>
     /// <returns>
     /// For the floor, one measurement: idle. For the traffic floor, two: idle and after activity. For MqttWire,
     /// three: idle, after activity, and after churn.
@@ -146,7 +150,7 @@ internal static class RunRole
     /// or something else happened than the benchmark expects.
     /// </exception>
     private static async Task<Measurement[]> MeasureTargetAsync(string path, int count, bool tls, bool session, bool metrics,
-        string? dumps)
+        string? dumps, bool timeSweeps = false)
     {
         EndpointKind kind = path switch
         {
@@ -172,8 +176,7 @@ internal static class RunRole
 
             await clients.OpenAsync(count);
             Log($"{target}, {count:N0}: connected.");
-            bool mqtt = kind == EndpointKind.Mqtt;
-            List<Measurement> measurements = [await MeasureAsync(http, clients, count, $"{target}, {count:N0}, idle", timeSweeps: mqtt)];
+            List<Measurement> measurements = [await MeasureAsync(http, clients, count, $"{target}, {count:N0}, idle", timeSweeps: timeSweeps)];
             await DumpAsync(server, dumps, string.Create(CultureInfo.InvariantCulture, $"idle-{count}"));
             if (kind == EndpointKind.Traffic)
             {
@@ -195,7 +198,7 @@ internal static class RunRole
                     response.EnsureSuccessStatusCode();
                     return await response.Content.ReadFromJsonAsync<int>();
                 });
-                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity", timeSweeps: true));
+                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity", timeSweeps: timeSweeps));
                 await DumpAsync(server, dumps, string.Create(CultureInfo.InvariantCulture, $"after-activity-{count}"));
 
                 await clients.CloseAsync();
@@ -295,7 +298,7 @@ internal static class RunRole
         response.EnsureSuccessStatusCode();
         SweepTimes sweeps = await response.Content.ReadFromJsonAsync<SweepTimes>();
         Log(string.Create(CultureInfo.InvariantCulture,
-            $"{what}: {sweeps.Count} timed sweeps after {ServerRole.WarmUpSweeps}: median {sweeps.MedianMicroseconds:F1} µs, range {sweeps.MinMicroseconds:F1} to {sweeps.MaxMicroseconds:F1} µs, {sweeps.AllocatedBytes} bytes allocated."));
+            $"{what}: {sweeps.Count} timed sweeps after {ServerRole.WarmUpSweeps}, in {ServerRole.SweepBlocks} blocks: median of the blocks {sweeps.MedianMicroseconds:F1} µs, of all {sweeps.MedianOfAllMicroseconds:F1} µs, range {sweeps.MinMicroseconds:F1} to {sweeps.MaxMicroseconds:F1} µs, {sweeps.AllocatedBytes} bytes allocated."));
         return previous with { Sweeps = sweeps };
     }
 

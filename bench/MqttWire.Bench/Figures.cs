@@ -36,14 +36,18 @@ internal readonly record struct Measurement(
     SweepTimes? Sweeps = null);
 
 /// <summary>
-/// What the <c>server</c> role reports at <c>/time-sweeps</c>: how long MqttWire's sweep took, run many times in a
-/// row with the timer's own sweep held back.
+/// What the <c>server</c> role reports at <c>/time-sweeps</c>: how long MqttWire's sweep took, run many times in
+/// blocks of sweeps back to back, with the timer's own sweep held back.
 /// </summary>
 /// <param name="Count">
 /// How many sweeps were timed, after those that warmed up.
 /// </param>
 /// <param name="MedianMicroseconds">
-/// The median of their <c>LastSweepTicks</c>, in microseconds; of an even count, the mean of the two in the middle.
+/// The figure of the process: the median of the medians of the blocks the sweeps were timed in, each the median of
+/// its sweeps' <c>LastSweepTicks</c>, in microseconds; of an even count, the mean of the two in the middle.
+/// </param>
+/// <param name="MedianOfAllMicroseconds">
+/// The median of all the timed sweeps together, in microseconds.
 /// </param>
 /// <param name="MinMicroseconds">
 /// The shortest, in microseconds.
@@ -52,12 +56,13 @@ internal readonly record struct Measurement(
 /// The longest, in microseconds.
 /// </param>
 /// <param name="AllocatedBytes">
-/// What the thread that ran the timed sweeps allocated while it ran them, the pauses between them included. 0 shows
-/// that the sweeps left nothing on the heap that a later measurement could find.
+/// What the thread that ran the timed sweeps allocated while it ran them. 0 shows that the sweeps left nothing on
+/// the heap that a later measurement could find.
 /// </param>
 internal readonly record struct SweepTimes(
     int Count,
     double MedianMicroseconds,
+    double MedianOfAllMicroseconds,
     double MinMicroseconds,
     double MaxMicroseconds,
     long AllocatedBytes);
@@ -243,7 +248,7 @@ internal static class Figures
         report.AppendLine(culture,
             $"- The same traffic on a bare endpoint: the traffic floor's slope after activity is {trafficActivityLine.PerConnection - trafficIdleLine.PerConnection:N0} bytes from its idle slope. Against the traffic floor in the same state, MqttWire is {idleLine.PerConnection - trafficIdleLine.PerConnection:N0} bytes per connection above it idle and {activityLine.PerConnection - trafficActivityLine.PerConnection:N0} after activity.");
         report.AppendLine(culture,
-            $"- One sweep at {largeCount:N0} connections, the median of the sweeps timed in a row: {DescribeSweeps(idle.Large.Sweeps)} idle, {DescribeSweeps(afterActivity.Large.Sweeps)} after activity. The last sweep of the timer alone, one sample: {idle.Large.LastSweepMicroseconds:N0} µs idle, {afterActivity.Large.LastSweepMicroseconds:N0} µs after activity.");
+            $"- One sweep at {largeCount:N0} connections, the median of the medians of blocks of sweeps timed back to back: {DescribeSweeps(idle.Large.Sweeps)} idle, {DescribeSweeps(afterActivity.Large.Sweeps)} after activity. The last sweep of the timer alone, one sample: {idle.Large.LastSweepMicroseconds:N0} µs idle, {afterActivity.Large.LastSweepMicroseconds:N0} µs after activity.");
         double idleAbove = idleLine.PerConnection - floorLine.PerConnection;
         if (!floor.Settled || !idle.Settled)
         {
@@ -283,7 +288,7 @@ internal static class Figures
     private static string DescribeSweeps(SweepTimes? sweeps) =>
         sweeps is { } timed
             ? string.Create(CultureInfo.InvariantCulture,
-                $"{timed.MedianMicroseconds:N0} µs (range {timed.MinMicroseconds:N0} to {timed.MaxMicroseconds:N0}, {timed.Count:N0} sweeps)")
+                $"{timed.MedianMicroseconds:N0} µs (all together {timed.MedianOfAllMicroseconds:N0}, range {timed.MinMicroseconds:N0} to {timed.MaxMicroseconds:N0}, {timed.Count:N0} sweeps)")
             : "not timed";
 
     /// <summary>
