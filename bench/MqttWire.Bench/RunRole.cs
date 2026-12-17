@@ -172,7 +172,8 @@ internal static class RunRole
 
             await clients.OpenAsync(count);
             Log($"{target}, {count:N0}: connected.");
-            List<Measurement> measurements = [await MeasureAsync(http, clients, count, $"{target}, {count:N0}, idle")];
+            bool mqtt = kind == EndpointKind.Mqtt;
+            List<Measurement> measurements = [await MeasureAsync(http, clients, count, $"{target}, {count:N0}, idle", timeSweeps: mqtt)];
             await DumpAsync(server, dumps, string.Create(CultureInfo.InvariantCulture, $"idle-{count}"));
             if (kind == EndpointKind.Traffic)
             {
@@ -182,7 +183,7 @@ internal static class RunRole
                     response.EnsureSuccessStatusCode();
                     return await response.Content.ReadFromJsonAsync<int>();
                 });
-                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity"));
+                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity", timeSweeps: false));
             }
 
             if (kind == EndpointKind.Mqtt)
@@ -194,14 +195,14 @@ internal static class RunRole
                     response.EnsureSuccessStatusCode();
                     return await response.Content.ReadFromJsonAsync<int>();
                 });
-                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity"));
+                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity", timeSweeps: true));
                 await DumpAsync(server, dumps, string.Create(CultureInfo.InvariantCulture, $"after-activity-{count}"));
 
                 await clients.CloseAsync();
                 await WaitForNoConnectionAsync(http);
                 await WaitForPortsAsync(count);
                 await clients.OpenAsync(count);
-                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after churn"));
+                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after churn", timeSweeps: false));
             }
 
             return [.. measurements];
@@ -223,8 +224,13 @@ internal static class RunRole
     /// <summary>
     /// Measures the server in its present state: pings the connections so that none is dropped as silent, leaves
     /// the server quiet for two sweeps, reads how long the last of them took, then reads the server's measurement
-    /// until two in a row agree.
+    /// until two in a row agree. Then, if asked, it times many sweeps (<c>/time-sweeps</c>).
     /// </summary>
+    /// <remarks>
+    /// The sweeps are timed after the heap of this state has been measured, so they cannot change it. They allocate
+    /// nothing, which the server checks and this method logs; what the request itself allocates is garbage by the time
+    /// the next state is measured, after two full collections.
+    /// </remarks>
     /// <param name="http">
     /// The client for the server's endpoints.
     /// </param>
@@ -237,13 +243,17 @@ internal static class RunRole
     /// <param name="what">
     /// What is measured, for the log.
     /// </param>
+    /// <param name="timeSweeps">
+    /// Whether to time many sweeps after the heap has been measured.
+    /// </param>
     /// <returns>
-    /// The last measurement.
+    /// The last measurement, with the timed sweeps when there are any.
     /// </returns>
     /// <exception cref="InvalidOperationException">
     /// The server does not hold exactly <paramref name="count"/> connections.
     /// </exception>
-    private static async Task<Measurement> MeasureAsync(HttpClient http, IdleClients clients, int count, string what)
+    private static async Task<Measurement> MeasureAsync(HttpClient http, IdleClients clients, int count, string what,
+        bool timeSweeps)
     {
         await clients.PingAsync();
         await Task.Delay(s_quiet);
@@ -276,7 +286,17 @@ internal static class RunRole
 
         Log($"{what}: {previous.LiveManagedBytes:N0} live managed bytes, working set {previous.WorkingSetBytes:N0}, "
             + $"last sweep {previous.LastSweepMicroseconds:N0} µs{(settled ? string.Empty : " (the heap was still moving)")}.");
-        return previous;
+        if (!timeSweeps)
+        {
+            return previous;
+        }
+
+        using HttpResponseMessage response = await http.PostAsync("/time-sweeps", content: null);
+        response.EnsureSuccessStatusCode();
+        SweepTimes sweeps = await response.Content.ReadFromJsonAsync<SweepTimes>();
+        Log(string.Create(CultureInfo.InvariantCulture,
+            $"{what}: {sweeps.Count} timed sweeps after {ServerRole.WarmUpSweeps}: median {sweeps.MedianMicroseconds:F1} µs, range {sweeps.MinMicroseconds:F1} to {sweeps.MaxMicroseconds:F1} µs, {sweeps.AllocatedBytes} bytes allocated."));
+        return previous with { Sweeps = sweeps };
     }
 
     /// <summary>

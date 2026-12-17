@@ -5,11 +5,13 @@ using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Net;
 using System.Net.WebSockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using MqttWire.Server;
+using MqttWire.Server.Internal;
 
 namespace MqttWire.Bench;
 
@@ -46,6 +48,29 @@ internal static class ServerRole
     /// The payload size of a burst's messages, in bytes.
     /// </summary>
     public const int BurstPayloadBytes = 256;
+
+    /// <summary>
+    /// How many sweeps <c>/time-sweeps</c> runs before those it times, so that the sweep's code has been compiled
+    /// to its final tier.
+    /// </summary>
+    public const int WarmUpSweeps = 100;
+
+    /// <summary>
+    /// How many sweeps <c>/time-sweeps</c> times.
+    /// </summary>
+    public const int TimedSweeps = 300;
+
+    /// <summary>
+    /// The pause between two sweeps of <c>/time-sweeps</c>, in milliseconds; the timer's resolution makes it a
+    /// little longer.
+    /// </summary>
+    private const int SweepPauseMilliseconds = 20;
+
+    /// <summary>
+    /// How long <c>/time-sweeps</c> waits after it has held back the timer, so that a sweep of the timer that had
+    /// already begun ends first: far longer than one sweep of the counts the benchmark holds.
+    /// </summary>
+    private const int TimerSweepEndMilliseconds = 1_000;
 
     /// <summary>
     /// The size of the buffer the floor reads a message into, when a client sends one; the benchmark's clients
@@ -138,6 +163,7 @@ internal static class ServerRole
         app.MapGet("/connections", (MqttWireServer server) => CountConnections(server));
         app.MapGet("/sweep", (MqttWireServer server) => GetLastSweepMicroseconds(server));
         app.MapGet("/measure", (MqttWireServer server) => Measure(server));
+        app.MapPost("/time-sweeps", (MqttWireServer server) => TimeSweeps(server));
         app.MapPost("/burst", (int count, MqttWireServer server) => Burst(count, server));
         app.MapPost("/traffic-burst", TrafficBurstAsync);
 
@@ -440,6 +466,80 @@ internal static class ServerRole
     /// </returns>
     private static double GetLastSweepMicroseconds(MqttWireServer server) =>
         server.LastSweepTicks * 1_000_000.0 / TimeProvider.System.TimestampFrequency;
+
+    /// <summary>
+    /// Times MqttWire's sweep: holds back the server's timer, waits for a sweep of the timer that had begun to end,
+    /// runs <see cref="WarmUpSweeps"/> sweeps and then <see cref="TimedSweeps"/> more, each followed by a pause of
+    /// about <see cref="SweepPauseMilliseconds"/>, and reads <see cref="MqttWireServer.LastSweepTicks"/> after each
+    /// timed one. Then it starts the timer again with its own interval.
+    /// </summary>
+    /// <remarks>
+    /// With the timer held back, nothing else writes <see cref="MqttWireServer.LastSweepTicks"/>, so every figure is
+    /// one of these sweeps, and no sweep of the timer runs beside them. The connections' deadlines are still kept:
+    /// each of these sweeps does what the timer's would, more often. The sweeps run on the thread of the request,
+    /// which blocks for about ten seconds.
+    /// </remarks>
+    /// <param name="server">
+    /// MqttWire's server.
+    /// </param>
+    /// <returns>
+    /// The median and the range of the timed sweeps, and what this thread allocated while it ran them.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server has no sweep timer: it was not started, or this build keeps the timer under another name.
+    /// </exception>
+    private static SweepTimes TimeSweeps(MqttWireServer server)
+    {
+        ITimer timer = GetSweepTimer(server);
+        long[] ticks = new long[TimedSweeps];
+        timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        try
+        {
+            Thread.Sleep(TimerSweepEndMilliseconds);
+            for (int i = 0; i < WarmUpSweeps; i++)
+            {
+                server.Sweep();
+                Thread.Sleep(SweepPauseMilliseconds);
+            }
+
+            long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < ticks.Length; i++)
+            {
+                server.Sweep();
+                ticks[i] = server.LastSweepTicks;
+                Thread.Sleep(SweepPauseMilliseconds);
+            }
+
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+            Array.Sort(ticks);
+            int middle = ticks.Length / 2;
+            double medianTicks = ticks.Length % 2 == 1 ? ticks[middle] : (ticks[middle - 1] + ticks[middle]) / 2.0;
+            double microsecondsPerTick = 1_000_000.0 / TimeProvider.System.TimestampFrequency;
+            return new SweepTimes(ticks.Length, medianTicks * microsecondsPerTick, ticks[0] * microsecondsPerTick,
+                ticks[^1] * microsecondsPerTick, allocated);
+        }
+        finally
+        {
+            timer.Change(ServerLimits.SweepInterval, ServerLimits.SweepInterval);
+        }
+    }
+
+    /// <summary>
+    /// Gets the timer that runs a server's sweep, from its private field: the benchmark holds it back while it times
+    /// sweeps of its own, and the server has no other way to do so.
+    /// </summary>
+    /// <param name="server">
+    /// MqttWire's server, started.
+    /// </param>
+    /// <returns>
+    /// The timer.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server has no such field, or it holds no timer.
+    /// </exception>
+    private static ITimer GetSweepTimer(MqttWireServer server) =>
+        typeof(MqttWireServer).GetField("_sweepTimer", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(server) as ITimer
+            ?? throw new InvalidOperationException("The server has no sweep timer to hold back.");
 
     /// <summary>
     /// Sends every connection <c>b0</c> to <c>b&lt;count − 1&gt;</c> a burst: <see cref="BurstMessages"/> messages
