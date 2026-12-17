@@ -310,7 +310,7 @@ public sealed class EndMetricsTests
 
     /// <summary>
     /// Proves that a client that resumes its session while its old link is still open has the old link recorded as
-    /// taken over, once, and nothing for the new one while it is open.
+    /// taken over, once, and nothing for the new one while it is open. The host's call for the new link is waited for.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -326,6 +326,17 @@ public sealed class EndMetricsTests
         first.Deliver(ConnectWithSession(cleanStart: true, expiry: 60));
         first.TakeWritten().ShouldBe(ServerPackets.ConnAck);
 
+        // The new link tells the host after its CONNACK is with the link, on the thread that resumed the session: the
+        // written CONNACK does not order that call before the assertions, so the test waits for the call itself.
+        TaskCompletionSource resumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Handler.Closed = (_, reason) =>
+        {
+            if (reason == MqttCloseReason.SessionResumed)
+            {
+                resumed.TrySetResult();
+            }
+        };
+
         // Act
         TestConnection second = harness.Accept();
         second.Deliver(ConnectWithSession(cleanStart: false, expiry: 60));
@@ -333,6 +344,7 @@ public sealed class EndMetricsTests
         first.Link.EndFromPeer();
         await first.RunEnded();
         await second.Link.WhenWrittenAsync(1);
+        await resumed.Task.Within("OnClosed with SessionResumed");
 
         // Assert
         writtenToFirst.ShouldBe(ServerPackets.Disconnect(MqttReasonCode.SessionTakenOver));
@@ -344,7 +356,8 @@ public sealed class EndMetricsTests
     /// Proves the last row of 6.2: a client that comes back while its old link is open, and whose session expires
     /// before it could resume, has both links recorded: the old one as taken over, the new one with the session's
     /// reason, <c>session_expired</c>, which the host is told for both connection objects. The sweep that expires the
-    /// session runs as soon as the session is away, before the new link can take it.
+    /// session runs as soon as the session is away, before the new link can take it; the report for the first
+    /// connection object, which the thread pool makes, is waited for.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -359,8 +372,20 @@ public sealed class EndMetricsTests
         TestConnection first = harness.Accept();
         first.Deliver(ConnectWithSession(cleanStart: true, expiry: 1));
         first.TakeWritten().ShouldBe(ServerPackets.ConnAck);
-        ServerSession session = first.Connection.ShouldNotBeNull().Session.ShouldNotBeNull();
+        MqttWireConnection handle = first.Connection.ShouldNotBeNull();
+        ServerSession session = handle.Session.ShouldNotBeNull();
         ConnectionRegistry registry = harness.Server.Registry;
+
+        // The session's end is reported for the first connection object from a work item of the thread pool, after
+        // the sweep that ends it: nothing else orders that report before the assertions, so the test waits for it.
+        TaskCompletionSource reported = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Handler.Closed = (closed, _) =>
+        {
+            if (ReferenceEquals(closed, handle))
+            {
+                reported.TrySetResult();
+            }
+        };
         TestConnection second = harness.Accept();
         second.Deliver(ConnectWithSession(cleanStart: false, expiry: 1));
         int swept = 0;
@@ -382,6 +407,7 @@ public sealed class EndMetricsTests
         first.Link.EndFromPeer();
         await first.RunEnded();
         await second.RunEnded();
+        await reported.Task.Within("OnClosed of the expired session's first connection object");
 
         // Assert
         Volatile.Read(ref swept).ShouldBe(1);
@@ -490,14 +516,18 @@ public sealed class EndMetricsTests
                 return;
             }
 
-            ThreadPool.UnsafeQueueUserWorkItem(
-                state =>
-                {
-                    count = harness.Server.ConnectionCount;
-                    found = harness.Server.TryGetConnection("c1", out _);
-                    answered.Set();
-                },
-                state: null);
+            // A thread of its own, not one of the pool, which a loaded run can keep busy: only a lock the recording
+            // thread holds can keep the answer from coming.
+            Thread asking = new(() =>
+            {
+                count = harness.Server.ConnectionCount;
+                found = harness.Server.TryGetConnection("c1", out _);
+                answered.Set();
+            })
+            {
+                IsBackground = true,
+            };
+            asking.Start();
 
             // Bounded, so that an answer that waits for a lock the recording thread holds fails the test.
             inTime = answered.Wait(BoundedWaits.Limit);
