@@ -80,7 +80,7 @@ public sealed class IdleCostTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void Connect_TwoThousandIdleConnections_KeepAtMost768BytesEach(bool metered)
+    public async Task Connect_TwoThousandIdleConnections_KeepAtMost768BytesEach(bool metered)
     {
         // Arrange
         List<long> figures = [];
@@ -89,7 +89,7 @@ public sealed class IdleCostTests
         // Act
         for (int attempt = 0; attempt < MaxAttempts && smallest > MaxBytesPerConnection; attempt++)
         {
-            long perConnection = MeasureBytesPerConnection(afterActivity: false, metered);
+            long perConnection = await MeasureBytesPerConnectionAsync(afterActivity: false, metered);
             figures.Add(perConnection);
             smallest = Math.Min(smallest, perConnection);
         }
@@ -130,7 +130,7 @@ public sealed class IdleCostTests
     /// keep, which is fixed, is not counted as the connections'; the next test bounds it.
     /// </summary>
     [Fact]
-    public void Activity_TwoThousandConnectionsHoldABurstAtOnceThenQuiet_KeepAtMost768BytesEach()
+    public async Task Activity_TwoThousandConnectionsHoldABurstAtOnceThenQuiet_KeepAtMost768BytesEach()
     {
         // Arrange
         List<long> figures = [];
@@ -139,7 +139,7 @@ public sealed class IdleCostTests
         // Act
         for (int attempt = 0; attempt < MaxAttempts && smallest > MaxBytesPerConnection; attempt++)
         {
-            long perConnection = MeasureBytesPerConnection(afterActivity: true);
+            long perConnection = await MeasureBytesPerConnectionAsync(afterActivity: true);
             figures.Add(perConnection);
             smallest = Math.Min(smallest, perConnection);
         }
@@ -228,7 +228,7 @@ public sealed class IdleCostTests
     /// The bytes per connection beyond the scaffolding; at least the true cost, more when something else allocated
     /// between the readings.
     /// </returns>
-    private static long MeasureBytesPerConnection(bool afterActivity, bool metered = false)
+    private static async Task<long> MeasureBytesPerConnectionAsync(bool afterActivity, bool metered = false)
     {
         using TestMeterFactory? meters = metered ? new TestMeterFactory() : null;
         using MeterCapture? capture = meters is null ? null : new MeterCapture(meters);
@@ -284,6 +284,7 @@ public sealed class IdleCostTests
         // above, each brings a set of its own (harness.Connect creates the link, the context and the test
         // connection). So the last step added 2,000 sets and 2,000 connections, and the first measured 2,000 sets.
         long scaffoldingBytes = scaffoldingAlone - empty;
+        await harness.StopAsync();
         return (withConnected - scaffoldingAlone - scaffoldingBytes) / Count;
     }
 

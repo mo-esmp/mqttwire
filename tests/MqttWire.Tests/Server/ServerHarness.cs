@@ -283,6 +283,21 @@ internal sealed class ServerHarness
     }
 
     /// <summary>
+    /// Stops the server and waits, within the bound of <see cref="BoundedWaits"/>, until it has ended every connection
+    /// it holds, with the clock moved past the close deadline so that no connection waits for a peer that does not
+    /// answer. A test calls it so that it leaves no connection open behind it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the server has stopped, and fails if the stop does not complete within the bound.
+    /// </returns>
+    public async Task StopAsync()
+    {
+        Task stop = Server.StopAsync();
+        Advance(ServerLimits.CloseDeadline);
+        await stop.Within("The server's stop");
+    }
+
+    /// <summary>
     /// Notes the client's window from bytes a test delivers to a connection that start with a whole CONNECT: the
     /// client's Receive Maximum or 256, whichever is smaller (design 6.6, "Deliveries at QoS 1 or 2", item 3). Only a
     /// window below 256 is kept, and only the first one for a connection, so a connection without one costs nothing

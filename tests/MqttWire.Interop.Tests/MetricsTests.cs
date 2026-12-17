@@ -109,7 +109,8 @@ public sealed class MetricsTests
         List<Recorded> before = recorder.Collect();
         using HttpClient http = new();
 
-        // Act
+        // Act: the 400 goes out only once the endpoint has returned, so a count the endpoint made would be there
+        // before the client sees the response, and the collection after it would have it.
         using HttpResponseMessage response =
             await http.GetAsync(new Uri(host.BaseUri, "/mqtt")).WaitAsync(s_failSafe);
         List<Recorded> after = recorder.Collect();

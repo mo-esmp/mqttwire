@@ -485,6 +485,7 @@ public sealed class ServerStressTests
             && (string?)refusal.Tags["mqttwire.refusal.reason"] == "refused_by_host"
             && (string?)refusal.Tags["mqttwire.reason_code"] == "not_authorized");
         pushed.Count.ShouldBe(harness.Handler.Admitted.Count + refused);
+        await harness.StopAsync();
     }
 
     /// <summary>
