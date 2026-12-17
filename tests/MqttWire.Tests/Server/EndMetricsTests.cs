@@ -309,6 +309,46 @@ public sealed class EndMetricsTests
     }
 
     /// <summary>
+    /// Proves the row of 6.2 for an away session that expires: it adds no value to the histogram, though the host is
+    /// told of its end; the only value is the one its link added when it dropped.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task End_AwaySessionExpires_AddsNoDuration()
+    {
+        // Arrange
+        using TestMeterFactory meters = new();
+        ServerHarness harness = CreateWithSessions(meters);
+        using MeterCapture capture = new(meters);
+        TaskCompletionSource expired = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Handler.Closed = (_, reason) =>
+        {
+            if (reason == MqttCloseReason.SessionExpired)
+            {
+                expired.TrySetResult();
+            }
+        };
+        TestConnection connection = harness.Accept();
+        connection.Deliver(ConnectWithSession(cleanStart: true, expiry: 60));
+        connection.TakeWritten().ShouldBe(ServerPackets.ConnAck);
+        connection.Link.EndFromPeer();
+        await connection.RunEnded();
+        List<string> whileAway = ReasonsOf(capture);
+
+        // Act
+        harness.Advance(TimeSpan.FromSeconds(61));
+        await expired.Task.Within("OnClosed of the expired session");
+
+        // Assert
+        whileAway.ShouldBe(["connection_lost"]);
+        harness.ClosedCalls().ShouldBe(["OnClosed c1 SessionExpired"]);
+        harness.Server.TryGetConnection("c1", out _).ShouldBeFalse();
+        ReasonsOf(capture).ShouldBe(["connection_lost"]);
+    }
+
+    /// <summary>
     /// Proves that a client that resumes its session while its old link is still open has the old link recorded as
     /// taken over, once, and nothing for the new one while it is open. The host's call for the new link is waited for.
     /// </summary>
@@ -492,8 +532,8 @@ public sealed class EndMetricsTests
 
     /// <summary>
     /// Proves that the end is recorded where no lock of the server is held: a listener that asks the server, from
-    /// another thread, for its number of connections and for the connection of the client id gets its answers, and
-    /// the run ends.
+    /// another thread, for its number of connections and for the connection of the client id, and sends to the
+    /// closing connection, which takes its send path's lock, gets its answers, and the run ends.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -508,7 +548,10 @@ public sealed class EndMetricsTests
         using ManualResetEventSlim answered = new();
         int count = -1;
         bool found = false;
+        MqttSendResult? sent = null;
         bool inTime = false;
+        TestConnection connection = harness.Connect();
+        MqttWireConnection server = connection.Connection.ShouldNotBeNull();
         capture.Measuring = instrument =>
         {
             if (instrument.Name != Duration)
@@ -522,6 +565,7 @@ public sealed class EndMetricsTests
             {
                 count = harness.Server.ConnectionCount;
                 found = harness.Server.TryGetConnection("c1", out _);
+                sent = server.TrySend(ServerHarness.Topic, "hi"u8.ToArray(), MqttQoS.AtMostOnce);
                 answered.Set();
             })
             {
@@ -532,7 +576,6 @@ public sealed class EndMetricsTests
             // Bounded, so that an answer that waits for a lock the recording thread holds fails the test.
             inTime = answered.Wait(BoundedWaits.Limit);
         };
-        TestConnection connection = harness.Connect();
 
         // Act
         connection.Deliver(ClientPackets.Disconnect);
@@ -542,6 +585,7 @@ public sealed class EndMetricsTests
         inTime.ShouldBeTrue("The server did not answer the listener.");
         count.ShouldBe(1);
         found.ShouldBeTrue();
+        sent.ShouldBe(MqttSendResult.NotOpen);
         DurationsOf(capture).ShouldHaveSingleItem();
     }
 

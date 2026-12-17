@@ -138,9 +138,9 @@ public sealed class QueueMetricsTests
     }
 
     /// <summary>
-    /// Proves that a connection that a sweep closes for its keep-alive leaves the sums in that very sweep, though its
-    /// held write still keeps it in its slot and its session keeps its queue until its run ends, and that it was
-    /// counted before.
+    /// Proves that a connection that a sweep closes for its keep-alive is out of the sums the sweeps report from then
+    /// on, though its held write still keeps it in its slot and its session keeps its queue until its run ends, and
+    /// that it was counted before.
     /// </summary>
     [Fact]
     public void Queues_ClosedConnection_LeavesThem()
@@ -179,15 +179,17 @@ public sealed class QueueMetricsTests
         // Arrange
         using TestMeterFactory meters = new();
         ServerHarness harness = ServerHarness.Create(meters: meters);
-        MeterCapture first = new(meters);
         TestConnection connection = harness.Connect();
         connection.Link.HoldWrites();
         SendQoS0(connection.Connection.ShouldNotBeNull(), count: 3);
-        Sweep(harness);
-        (double, double) measured = Queues(first);
+        (double, double) measured;
+        using (MeterCapture first = new(meters))
+        {
+            Sweep(harness);
+            measured = Queues(first);
+        }
 
-        // Act
-        first.Dispose();
+        // Act: the first listener has stopped.
         Sweep(harness);
         using MeterCapture second = new(meters);
         List<Measured> beforeTheNextSweep = second.Collect();
@@ -266,14 +268,15 @@ public sealed class QueueMetricsTests
         ServerHarness harness = ServerHarness.Create(meters: meters);
         using MeterCapture capture = new(meters);
         ServerMetrics metrics = harness.Server.Metrics.ShouldNotBeNull();
-        long running = metrics.BeginSweep();
         metrics.PublishQueues(metrics.BeginSweep(), messages: 5, bytes: 500);
+        long running = metrics.BeginSweep();
         (double, double) beforeTheStop = Queues(capture);
 
         // Act
         await harness.Server.StopAsync().Within("The server's stop");
         (double, double) atTheStop = Queues(capture);
         metrics.PublishQueues(running, messages: 9, bytes: 900);
+        (double, double) afterTheRunningSweep = Queues(capture);
         metrics.PublishQueues(metrics.BeginSweep(), messages: 7, bytes: 700);
         harness.Server.Sweep();
         metrics.ForgetQueues(metrics.BeginSweep());
@@ -282,6 +285,7 @@ public sealed class QueueMetricsTests
         // Assert
         beforeTheStop.ShouldBe((5, 500));
         atTheStop.ShouldBe((0, 0));
+        afterTheRunningSweep.ShouldBe((0, 0));
         afterTheStop.ShouldBe((0, 0));
     }
 

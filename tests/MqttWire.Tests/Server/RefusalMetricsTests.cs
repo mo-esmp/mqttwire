@@ -47,9 +47,10 @@ public sealed class RefusalMetricsTests
 
     /// <summary>
     /// Proves that each row of the table of 5.3 is counted once, with its two tags, and that a refusal with no code
-    /// of <c>0x80</c> or above has no code tag at all: one scenario for each row, three for <c>server_stopping</c>
-    /// (before any CONNECT, while the host decides, and the host's own refusal during the stop) and two for
-    /// <c>server_fault</c> (the run and the send path).
+    /// of <c>0x80</c> or above has no code tag at all: one scenario for each row, two for <c>protocol_error</c> (a
+    /// first packet that is no CONNECT, and a CONNECT of MQTT 3.1.1, which MqttWire's own checks refuse), three for
+    /// <c>server_stopping</c> (before any CONNECT, while the host decides, and the host's own refusal during the stop)
+    /// and two for <c>server_fault</c> (the run and the send path).
     /// </summary>
     /// <param name="scenario">
     /// How the connection is refused.
@@ -74,6 +75,7 @@ public sealed class RefusalMetricsTests
     [InlineData("malformedFirstPacket", "malformed_packet", "malformed_packet")]
     [InlineData("malformedAnswer", "malformed_packet", "malformed_packet")]
     [InlineData("notAConnect", "protocol_error", "protocol_error")]
+    [InlineData("unsupportedVersion", "protocol_error", "unsupported_protocol_version")]
     [InlineData("closedByHost", "closed_by_host", "administrative_action")]
     [InlineData("stoppingBeforeConnect", "server_stopping", null)]
     [InlineData("stoppingWhileHostDecides", "server_stopping", "server_shutting_down")]
@@ -456,6 +458,10 @@ public sealed class RefusalMetricsTests
 
             case "notAConnect":
                 connection.Deliver(ClientPackets.PingReq);
+                break;
+
+            case "unsupportedVersion":
+                connection.Deliver(ServerPackets.ConnectVersion4);
                 break;
 
             case "closedByHost":

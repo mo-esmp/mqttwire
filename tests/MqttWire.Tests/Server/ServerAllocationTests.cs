@@ -1,5 +1,6 @@
 ﻿using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Reflection;
 using MqttWire.Server;
 using MqttWire.Server.Internal;
@@ -14,7 +15,9 @@ namespace MqttWire.Tests.Server;
 /// receiving PINGREQ and PUBLISH at QoS 0, 1 and 2 with their answers, <c>TrySend</c> at QoS 0, a QoS 1 exchange, a
 /// large payload written in pieces, deliveries and answers that wait behind a held write, a delivery that waits for
 /// the client's window, the same sends over a link that leaves every write pending, the sweep over a thousand
-/// connections, and a router's publishes, retained messages and subscribes. Each test runs its work
+/// connections, and a router's publishes, retained messages and subscribes. The paths that count a metric are measured
+/// also on a server with a meter factory, with and without a listener (the design of metrics, 9.1 item 8), as are the
+/// recording of an end and of a refusal, and a collection. Each test runs its work
 /// <see cref="Iterations"/> times as a warm-up, so that every buffer, pool and queue has reached its size and the JIT
 /// has done its work, then measures <see cref="Iterations"/> more as the difference of two readings of the allocated
 /// bytes of the current thread.
@@ -57,6 +60,19 @@ public sealed class ServerAllocationTests
     /// The number of connections the sweep walks.
     /// </summary>
     private const int Connections = 1_000;
+
+    /// <summary>
+    /// The most rounds in which <see cref="Collect_OneConnectionOrAThousand_AllocatesTheSame"/> measures the
+    /// collections of its two servers.
+    /// </summary>
+    private const int MaxCollectRounds = 5;
+
+    /// <summary>
+    /// The number of measurements one collection of every instrument of the server gives: one each for the open
+    /// connections, the away sessions and the two of the queues, and two each, received and sent, for the messages
+    /// and the bytes.
+    /// </summary>
+    private const int MeasurementsPerCollection = 8;
 
     /// <summary>
     /// The payload of the large delivery, written in pieces from the host's memory.
@@ -114,13 +130,24 @@ public sealed class ServerAllocationTests
 
     /// <summary>
     /// Proves receiving a QoS 0 PUBLISH and handing it to the host's <c>OnPublish</c> allocates nothing in an
-    /// optimized build: the packet is decoded in place in the pooled read buffer, and nothing is written back.
+    /// optimized build: the packet is decoded in place in the pooled read buffer, and nothing is written back; nor
+    /// does counting it and its bytes, with or without a listener.
     /// </summary>
-    [Fact]
-    public void Receive_PublishQoS0ToTheHost_AllocatesNothing()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Receive_PublishQoS0ToTheHost_AllocatesNothing(bool metered, bool listening)
     {
         // Arrange
-        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        using MetricsSetup metrics = new(metered, listening);
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null, meters: metrics.Factory);
         int messages = 0;
         harness.Handler.Publish = (_, in _) =>
         {
@@ -207,13 +234,24 @@ public sealed class ServerAllocationTests
 
     /// <summary>
     /// Proves a QoS 0 <c>TrySend</c> on a socket that takes every write at once allocates nothing in an optimized
-    /// build: the caller encodes the PUBLISH into a pooled buffer, writes it, and returns the buffer before it returns.
+    /// build: the caller encodes the PUBLISH into a pooled buffer, writes it, and returns the buffer before it returns;
+    /// nor does counting it and its bytes, with or without a listener.
     /// </summary>
-    [Fact]
-    public void TrySend_QoS0OnAnOpenSocket_AllocatesNothing()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TrySend_QoS0OnAnOpenSocket_AllocatesNothing(bool metered, bool listening)
     {
         // Arrange
-        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        using MetricsSetup metrics = new(metered, listening);
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null, meters: metrics.Factory);
         MemoryLink link = connection.Link;
         SendEach(server, s_hi, MqttQoS.AtMostOnce);
         link.TakeWritten();
@@ -260,13 +298,24 @@ public sealed class ServerAllocationTests
     /// Proves a delivery of 200,000 bytes, written as a header and then in pieces of at most 64 KiB straight from the
     /// host's memory, with every write completing at once, allocates nothing in an optimized build: the header's
     /// buffer is pooled and no copy of the payload is made. The first delivery's bytes are checked whole; the link
-    /// then only counts the writes, five for each delivery.
+    /// then only counts the writes, five for each delivery. Counting the message once and the bytes of each piece
+    /// allocates nothing either, with or without a listener.
     /// </summary>
-    [Fact]
-    public void TrySend_LargePayloadInPieces_AllocatesNothing()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TrySend_LargePayloadInPieces_AllocatesNothing(bool metered, bool listening)
     {
         // Arrange
-        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        using MetricsSetup metrics = new(metered, listening);
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null, meters: metrics.Factory);
         MemoryLink link = connection.Link;
         byte[] payload = ServerPackets.Letters('x', LargePayloadLength);
         server.TrySend(ServerHarness.Topic, payload, MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
@@ -291,13 +340,23 @@ public sealed class ServerAllocationTests
     /// exists: the queue of waiting deliveries comes from the server's pool and goes back to it when it has been
     /// drained, so adding to it allocates nothing. Each hold of 50 deliveries is started and released outside the
     /// measurement, since the link gives the write it holds a task of its own; the 1,000 measured sends are the sum
-    /// of the measurements of each hold.
+    /// of the measurements of each hold. With a meter factory, with or without a listener, it is the same.
     /// </summary>
-    [Fact]
-    public void TrySend_BehindAHeldWrite_AllocatesNothingOnceTheQueueExists()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TrySend_BehindAHeldWrite_AllocatesNothingOnceTheQueueExists(bool metered, bool listening)
     {
         // Arrange
-        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        using MetricsSetup metrics = new(metered, listening);
+        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null, meters: metrics.Factory);
         MemoryLink link = connection.Link;
         byte[] expected = Repeat(ClientPackets.PublishQoS0, (DeliveriesPerHold + 1) * (Iterations / DeliveriesPerHold));
         SendBehindHeldWrites(connection, server);
@@ -520,13 +579,24 @@ public sealed class ServerAllocationTests
 
     /// <summary>
     /// Proves that the sweep over a thousand idle connections allocates nothing in an optimized build: it walks the
-    /// slots without a lock and finds no deadline passed.
+    /// slots without a lock and finds no deadline passed. With a listener it also sums what waits in the queues and
+    /// publishes the sums, which allocates nothing either.
     /// </summary>
-    [Fact]
-    public void Sweep_ThousandIdleConnections_AllocatesNothing()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Sweep_ThousandIdleConnections_AllocatesNothing(bool metered, bool listening)
     {
         // Arrange
-        ServerHarness harness = ConnectMany(holdRecords: false);
+        using MetricsSetup metrics = new(metered, listening);
+        ServerHarness harness = ConnectMany(holdRecords: false, metrics.Factory);
         SweepEach(harness);
 
         // Act
@@ -560,6 +630,103 @@ public sealed class ServerAllocationTests
         AssertNothingAllocated(after - before);
         harness.Server.ConnectionCount.ShouldBe(Connections);
         harness.Handler.Admitted.ShouldAllBe(static connection => connection.GetCounts().DeliveryRecords == 1);
+    }
+
+    /// <summary>
+    /// Proves that recording the end of a connection with a listener allocates nothing in an optimized build, for
+    /// every cause in turn: its one tag is a string that exists, passed alone and not in an array. The listener is
+    /// given every value.
+    /// </summary>
+    [Fact]
+    public void RecordEnd_WithAListener_AllocatesNothing()
+    {
+        // Arrange
+        using MetricsSetup metrics = new(metered: true, listening: true);
+        ServerMetrics recorder = ServerHarness.Create(meters: metrics.Factory).Server.Metrics.ShouldNotBeNull();
+        CloseCause[] causes = Enum.GetValues<CloseCause>();
+        RecordEndEach(recorder, causes);
+        long measuredBefore = metrics.Measurements;
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        RecordEndEach(recorder, causes);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        (metrics.Measurements - measuredBefore).ShouldBe(Iterations);
+    }
+
+    /// <summary>
+    /// Proves that counting a refusal with a listener allocates nothing in an optimized build, for every cause in
+    /// turn: with a code MQTT defines, which adds its tag; with a code below <c>0x80</c>, which leaves the tag out;
+    /// and with <c>0xF0</c>, which MQTT does not define and is tagged <c>_OTHER</c>. The two tags are passed one by
+    /// one, not in an array. The listener is given every count.
+    /// </summary>
+    /// <param name="code">
+    /// The reason code of the refusals.
+    /// </param>
+    [Theory]
+    [InlineData((byte)MqttReasonCode.BadUserNameOrPassword)]
+    [InlineData((byte)MqttReasonCode.Success)]
+    [InlineData((byte)0xF0)]
+    public void RecordRefusal_WithAListener_AllocatesNothing(byte code)
+    {
+        // Arrange
+        using MetricsSetup metrics = new(metered: true, listening: true);
+        ServerMetrics recorder = ServerHarness.Create(meters: metrics.Factory).Server.Metrics.ShouldNotBeNull();
+        CloseCause[] causes = Enum.GetValues<CloseCause>();
+        RecordRefusalEach(recorder, causes, (MqttReasonCode)code);
+        long measuredBefore = metrics.Measurements;
+
+        // Act
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        RecordRefusalEach(recorder, causes, (MqttReasonCode)code);
+        long after = GC.GetAllocatedBytesForCurrentThread();
+
+        // Assert
+        AssertNothingAllocated(after - before);
+        (metrics.Measurements - measuredBefore).ShouldBe(Iterations);
+    }
+
+    /// <summary>
+    /// Proves that a collection of every instrument allocates as much with a thousand connections as with one: each
+    /// callback reads numbers the server keeps, and none walks the connections. A collection does allocate, the
+    /// measurements the callbacks give, and that is the same whatever the number of connections. Two servers, one with
+    /// a connection and one with a thousand, each with a listener of its own, are measured in turn, so that both run
+    /// the same code: a round in which the JIT replaces the instruments' code between the two measurements is measured
+    /// again, up to <see cref="MaxCollectRounds"/> rounds, while an amount that grew with the connections would differ
+    /// in every round. Each collection gives eight measurements, the queues' included, which a sweep has measured.
+    /// </summary>
+    [Fact]
+    public void Collect_OneConnectionOrAThousand_AllocatesTheSame()
+    {
+        // Arrange
+        using MetricsSetup oneMetrics = new(metered: true, listening: true);
+        using MetricsSetup manyMetrics = new(metered: true, listening: true);
+        ServerHarness one = ServerHarness.Create(pool: ArrayPool<byte>.Shared, meters: oneMetrics.Factory);
+        one.Handler.RecordsCalls = false;
+        one.Connect("c0");
+        one.Server.Sweep();
+        ServerHarness many = ConnectMany(holdRecords: false, manyMetrics.Factory);
+        many.Server.Sweep();
+        oneMetrics.CollectEach();
+        manyMetrics.CollectEach();
+        List<(long One, long Many)> rounds = [];
+
+        // Act
+        for (int round = 0; round < MaxCollectRounds && (rounds.Count == 0 || rounds[^1].One != rounds[^1].Many);
+            round++)
+        {
+            rounds.Add((MeasureCollections(oneMetrics), MeasureCollections(manyMetrics)));
+        }
+
+        // Assert
+        rounds[^1].Many.ShouldBe(rounds[^1].One,
+            $"Bytes of {Iterations} collections with one connection and with a thousand, by round: "
+            + string.Join(", ", rounds));
+        one.Server.ConnectionCount.ShouldBe(1);
+        many.Server.ConnectionCount.ShouldBe(Connections);
     }
 
     /// <summary>
@@ -1535,13 +1702,16 @@ public sealed class ServerAllocationTests
     /// <param name="configure">
     /// Changes the default options, or <see langword="null"/> to keep them.
     /// </param>
+    /// <param name="meters">
+    /// The factory of the server's meter, or <see langword="null"/> for a server without metrics.
+    /// </param>
     /// <returns>
     /// The harness, the connection, and the server's side of it.
     /// </returns>
     private static (ServerHarness Harness, TestConnection Connection, MqttWireConnection Server) Connect(byte[]? connect,
-        Action<MqttWireServerOptions>? configure = null)
+        Action<MqttWireServerOptions>? configure = null, IMeterFactory? meters = null)
     {
-        ServerHarness harness = ServerHarness.Create(configure, pool: ArrayPool<byte>.Shared);
+        ServerHarness harness = ServerHarness.Create(configure, pool: ArrayPool<byte>.Shared, meters: meters);
         harness.Handler.RecordsCalls = false;
         TestConnection connection = harness.Connect(connect: connect);
         return (harness, connection, connection.Connection.ShouldNotBeNull());
@@ -1554,12 +1724,15 @@ public sealed class ServerAllocationTests
     /// <param name="holdRecords">
     /// Whether each connection is left holding an exchange record.
     /// </param>
+    /// <param name="meters">
+    /// The factory of the server's meter, or <see langword="null"/> for a server without metrics.
+    /// </param>
     /// <returns>
     /// The harness.
     /// </returns>
-    private static ServerHarness ConnectMany(bool holdRecords)
+    private static ServerHarness ConnectMany(bool holdRecords, IMeterFactory? meters = null)
     {
-        ServerHarness harness = ServerHarness.Create(pool: ArrayPool<byte>.Shared);
+        ServerHarness harness = ServerHarness.Create(pool: ArrayPool<byte>.Shared, meters: meters);
         harness.Handler.RecordsCalls = false;
         for (int i = 0; i < Connections; i++)
         {
@@ -1865,6 +2038,63 @@ public sealed class ServerAllocationTests
     }
 
     /// <summary>
+    /// Records <see cref="Iterations"/> ends, each with the next cause of a list and a duration of its own.
+    /// </summary>
+    /// <param name="recorder">
+    /// The server's metrics.
+    /// </param>
+    /// <param name="causes">
+    /// The causes, taken in turn.
+    /// </param>
+    private static void RecordEndEach(ServerMetrics recorder, CloseCause[] causes)
+    {
+        for (int i = 0; i < Iterations; i++)
+        {
+            recorder.RecordEnd(causes[i % causes.Length], TimeSpan.FromMilliseconds(i));
+        }
+    }
+
+    /// <summary>
+    /// Counts <see cref="Iterations"/> refusals, each with the next cause of a list.
+    /// </summary>
+    /// <param name="recorder">
+    /// The server's metrics.
+    /// </param>
+    /// <param name="causes">
+    /// The causes, taken in turn.
+    /// </param>
+    /// <param name="code">
+    /// The reason code of every refusal.
+    /// </param>
+    private static void RecordRefusalEach(ServerMetrics recorder, CloseCause[] causes, MqttReasonCode code)
+    {
+        for (int i = 0; i < Iterations; i++)
+        {
+            recorder.RecordRefusal(causes[i % causes.Length], code);
+        }
+    }
+
+    /// <summary>
+    /// Measures <see cref="Iterations"/> collections of every instrument a listener listens to, and asserts that each
+    /// gave every measurement.
+    /// </summary>
+    /// <param name="metrics">
+    /// The metrics of one server, with a listener.
+    /// </param>
+    /// <returns>
+    /// The bytes the collections allocated, together.
+    /// </returns>
+    private static long MeasureCollections(MetricsSetup metrics)
+    {
+        long measured = metrics.Measurements;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        metrics.CollectEach();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        (metrics.Measurements - measured).ShouldBe(MeasurementsPerCollection * Iterations);
+        return allocated;
+    }
+
+    /// <summary>
     /// Builds the PUBACK with success of every identifier from 1 on.
     /// </summary>
     /// <param name="count">
@@ -1911,5 +2141,111 @@ public sealed class ServerAllocationTests
         }
 
         return bytes;
+    }
+
+    /// <summary>
+    /// The metrics of a server under test: a meter factory or none, and a started listener of every instrument of
+    /// that factory's meters or none, whose callbacks only count the measurements, on the thread that measures. A
+    /// <see cref="MeterCapture"/> would keep each measurement, which allocates. Disposing it stops the listener and
+    /// disposes the factory's meters.
+    /// </summary>
+    private sealed class MetricsSetup : IDisposable
+    {
+        /// <summary>
+        /// The factory, or <see langword="null"/> for a server without metrics.
+        /// </summary>
+        private readonly TestMeterFactory? _factory;
+
+        /// <summary>
+        /// The listener, or <see langword="null"/> for none.
+        /// </summary>
+        private readonly MeterListener? _listener;
+
+        /// <summary>
+        /// The measurements the listener was given so far; changed only with <see cref="Interlocked"/>.
+        /// </summary>
+        private long _measurements;
+
+        /// <summary>
+        /// Creates the factory and starts the listener, as asked.
+        /// </summary>
+        /// <param name="metered">
+        /// Whether there is a factory.
+        /// </param>
+        /// <param name="listening">
+        /// Whether a listener listens to the factory's meters; only with a factory.
+        /// </param>
+        /// <exception cref="ArgumentException">
+        /// A listener is asked for without a factory.
+        /// </exception>
+        public MetricsSetup(bool metered, bool listening)
+        {
+            if (listening && !metered)
+            {
+                throw new ArgumentException("A listener needs a meter factory.", nameof(listening));
+            }
+
+            if (!metered)
+            {
+                return;
+            }
+
+            TestMeterFactory factory = new();
+            _factory = factory;
+            if (!listening)
+            {
+                return;
+            }
+
+            _listener = new MeterListener
+            {
+                InstrumentPublished = (instrument, listener) =>
+                {
+                    if (ReferenceEquals(instrument.Meter.Scope, factory))
+                    {
+                        listener.EnableMeasurementEvents(instrument);
+                    }
+                },
+            };
+            _listener.SetMeasurementEventCallback<int>((_, _, _, _) => Interlocked.Increment(ref _measurements));
+            _listener.SetMeasurementEventCallback<long>((_, _, _, _) => Interlocked.Increment(ref _measurements));
+            _listener.SetMeasurementEventCallback<double>((_, _, _, _) => Interlocked.Increment(ref _measurements));
+            _listener.Start();
+        }
+
+        /// <summary>
+        /// Gets the factory to give the server, or <see langword="null"/> for none.
+        /// </summary>
+        public IMeterFactory? Factory => _factory;
+
+        /// <summary>
+        /// Gets the number of measurements the listener was given so far; 0 without a listener.
+        /// </summary>
+        public long Measurements => Interlocked.Read(ref _measurements);
+
+        /// <summary>
+        /// Asks every observable instrument listened to for its values, <see cref="Iterations"/> times, on this
+        /// thread.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// There is no listener.
+        /// </exception>
+        public void CollectEach()
+        {
+            MeterListener listener = _listener ?? throw new InvalidOperationException("Nothing listens.");
+            for (int i = 0; i < Iterations; i++)
+            {
+                listener.RecordObservableInstruments();
+            }
+        }
+
+        /// <summary>
+        /// Stops the listener and disposes the factory's meters.
+        /// </summary>
+        public void Dispose()
+        {
+            _listener?.Dispose();
+            _factory?.Dispose();
+        }
     }
 }
