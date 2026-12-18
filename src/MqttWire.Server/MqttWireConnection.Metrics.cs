@@ -21,7 +21,8 @@ public sealed partial class MqttWireConnection
     /// <summary>
     /// Records the end of this connection in the server's metrics, once: called only by the call that won the move to
     /// Closing, after its log line and after what the close detached has gone back to its pools, and before the link
-    /// is aborted or given its last packet; never under the send path's lock or the relief's, and never inside
+    /// is aborted or given its last packet; never under the send path's lock or the relief's (it may be under the
+    /// registry's lock in one case: a host that closes a connection inside its own <c>OnAdmit</c>), and never inside
     /// <see cref="LogEnd"/>, which runs a second time for an end that has an exception to log. From Active it records
     /// how long the connection lasted (<see cref="ConnectedFor"/>); from an earlier state it counts a refusal, except
     /// when it was the client that went (<see cref="CloseCause.ConnectionLost"/>,

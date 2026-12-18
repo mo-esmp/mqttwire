@@ -68,6 +68,7 @@ internal static class MetricTags
         MqttCloseReason.ClosedByHost => "closed_by_host",
         MqttCloseReason.HandlerThrew => "handler_threw",
         MqttCloseReason.ServerStopping => "server_stopping",
+        // Never recorded: no link ends with this cause. It is mapped only so that the switch covers the enum.
         MqttCloseReason.SessionResumed => "session_resumed",
         MqttCloseReason.SessionExpired => "session_expired",
         _ => "connection_lost",

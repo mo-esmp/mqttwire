@@ -55,7 +55,8 @@ internal sealed class TrafficCells
     /// </exception>
     public TrafficCells(int cells)
     {
-        if (cells > MaxCells || !BitOperations.IsPow2(cells))
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(cells, MaxCells);
+        if (!BitOperations.IsPow2(cells))
         {
             throw new ArgumentOutOfRangeException(nameof(cells), cells,
                 "The number of cells must be a power of two from 1 to 64.");

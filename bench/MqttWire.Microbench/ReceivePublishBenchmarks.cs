@@ -160,6 +160,8 @@ public class ReceivePublishBenchmarks
 
     /// <summary>
     /// Feeds from four threads at once, each <see cref="Rounds"/> times the batch to each of its 16 connections.
+    /// <see cref="Parallel.For(int, int, ParallelOptions, Action{int})"/> allocates once for each invocation; divided
+    /// by the 16,384 operations of an invocation, that shows as "-" in the allocated column.
     /// </summary>
     [Benchmark(OperationsPerInvoke = Threads * Rounds * (Connections / Threads) * Batch)]
     public void ContendedReceive_PublishQoS0()

@@ -1,4 +1,5 @@
-﻿using MqttWire.Server.Internal;
+﻿using System.Numerics;
+using MqttWire.Server.Internal;
 
 namespace MqttWire.Tests.Server;
 
@@ -97,7 +98,7 @@ public sealed class TrafficCellsTests
     public void Create_ForThisMachine_IsAPowerOfTwoUpTo64()
     {
         // Arrange
-        int expected = (int)Math.Min(64, System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Environment.ProcessorCount));
+        int expected = (int)Math.Min(64, BitOperations.RoundUpToPowerOf2((uint)Environment.ProcessorCount));
 
         // Act
         TrafficCells cells = TrafficCells.Create();
@@ -105,7 +106,7 @@ public sealed class TrafficCellsTests
 
         // Assert
         cells.Count.ShouldBe(expected);
-        System.Numerics.BitOperations.IsPow2(cells.Count).ShouldBeTrue();
+        BitOperations.IsPow2(cells.Count).ShouldBeTrue();
         cells.Count.ShouldBeInRange(1, 64);
         cells.Sum(TrafficKind.SentBytes).ShouldBe(7);
     }

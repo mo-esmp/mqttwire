@@ -204,9 +204,10 @@ public sealed partial class MqttWireConnection
     private void RefuseUnencodableConnAck(ArgumentException exception)
     {
         bool won;
+        ConnectionState left;
         lock (_sendLock)
         {
-            won = TryEnterClosing(CloseCause.HandlerThrew, out _);
+            won = TryEnterClosing(CloseCause.HandlerThrew, out left);
             if (won)
             {
                 // The send path stays this caller's: the refusal, then the WebSocket close, are written through it.
@@ -223,7 +224,7 @@ public sealed partial class MqttWireConnection
         }
 
         // The admission made the connection Active, and only a close moves it on: it was Active when this one won.
-        RecordEnd(ConnectionState.Active, CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError);
+        RecordEnd(left, CloseCause.HandlerThrew, MqttReasonCode.ImplementationSpecificError);
 
         byte[]? unsent = null;
         int length;

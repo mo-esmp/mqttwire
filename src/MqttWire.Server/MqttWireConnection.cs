@@ -411,7 +411,8 @@ public sealed partial class MqttWireConnection
     /// neither taken out by the connect phase, whose host has answered, nor replaced by the mark of a cancellation
     /// (<see cref="s_hostCallCancelled"/>). It may change at any moment after it is read. Seen
     /// <see langword="false"/> while a <see cref="CancelAuthentication"/> that read the source has not made its
-    /// exchange yet, it tells that the connect phase took the source out, so that exchange is sure to lose.
+    /// exchange yet, it tells that the connect phase took the source out, so that exchange is sure to lose. Only the
+    /// tests read it.
     /// </summary>
     internal bool HoldsAuthenticationSourceNow =>
         Volatile.Read(ref _authentication) is { } source && !ReferenceEquals(source, s_hostCallCancelled);

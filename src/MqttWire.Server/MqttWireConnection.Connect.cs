@@ -445,7 +445,8 @@ public sealed partial class MqttWireConnection
                 ReleaseAuthentication();
 
                 // A cancellation that won its exchange left its own time, and the answer came through before the token
-                // was cancelled: the CONNECT's time is put back before the admission, which nothing writes after.
+                // was cancelled: the CONNECT's time is put back before the admission, which nothing writes after. The
+                // write is unconditional on purpose: when no cancellation won, it writes the value already there.
                 Volatile.Write(ref _stateEnteredAt, connected);
                 return EndAuthentication(request, result) ? result : null;
             }

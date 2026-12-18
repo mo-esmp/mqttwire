@@ -392,8 +392,8 @@ internal sealed class ServerMetrics
 
     /// <summary>
     /// Gives the values of <c>mqttwire.server.messages</c> to a collection: the sums of the cells, received and sent,
-    /// each with its prebuilt tags. It takes no lock; it allocates the two measurements and the copies of their tags,
-    /// once for each collection, whatever the number of connections.
+    /// each with its prebuilt tags. It takes no lock; it allocates one array of the two measurements and the copies of
+    /// their tags, once for each collection, whatever the number of connections.
     /// </summary>
     /// <returns>
     /// The two measurements.
@@ -406,8 +406,8 @@ internal sealed class ServerMetrics
 
     /// <summary>
     /// Gives the values of <c>mqttwire.server.network.io</c> to a collection: the sums of the cells, received and
-    /// sent, each with its prebuilt tags. It takes no lock; it allocates the two measurements and the copies of their
-    /// tags, once for each collection, whatever the number of connections.
+    /// sent, each with its prebuilt tags. It takes no lock; it allocates one array of the two measurements and the
+    /// copies of their tags, once for each collection, whatever the number of connections.
     /// </summary>
     /// <returns>
     /// The two measurements.

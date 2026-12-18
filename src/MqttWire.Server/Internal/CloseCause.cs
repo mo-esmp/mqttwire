@@ -2,7 +2,7 @@
 
 /// <summary>
 /// Why a connection ended, as the server records it for its log (design 6.12): every member of
-/// <see cref="MqttCloseReason"/> with the same value, and nine ends the public enum does not name. Four of them end
+/// <see cref="MqttCloseReason"/> with the same value, and nine ends the public enum does not name. Five of them end
 /// a connection that was never admitted, so no <see cref="IMqttWireHandler.OnClosed"/> reports them; a fault of the
 /// send path or of the run is reported as <see cref="MqttCloseReason.ConnectionLost"/>, and an eviction for the
 /// server's total as <see cref="MqttCloseReason.OutgoingLimitPassed"/>. It is narrowed to <see cref="MqttCloseReason"/> only where

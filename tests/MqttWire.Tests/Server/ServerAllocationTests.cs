@@ -2193,7 +2193,9 @@ public sealed class ServerAllocationTests
     /// counted as allocated. In <see cref="Receive_PublishReadingEveryProperty_AllocatesNothing"/> the jump came once
     /// in a run of 1,000 deliveries and was the context's remainder to the byte: 8,184 bytes on a fresh context, 64 to
     /// 80 on one filled up to its end. A cost for each call is in every round and is still seen, multiplied by the
-    /// rounds; an allocation made in only some of the rounds, such as one made once, is not.
+    /// rounds; an allocation made in only some of the rounds, such as one made once, is not. The growth of a list or a
+    /// table falls in one round and is not seen here either; the heap test of <c>ServerBufferTests</c> is what catches
+    /// accumulation.
     /// </remarks>
     /// <param name="round">
     /// The work of one round, given the round's number from 0; <see cref="RoundIterations"/> iterations.

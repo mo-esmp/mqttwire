@@ -99,7 +99,7 @@ public sealed class ServerMetricsTests
         (double, double) dropped = ActiveAndAway(capture);
         TestConnection second = harness.Accept();
         second.Deliver(ConnectWithSession(cleanStart: false));
-        second.TakeWritten();
+        byte[] resumedConnAck = second.TakeWritten();
         (double, double) resumed = ActiveAndAway(capture);
         second.Link.EndFromPeer();
         await second.RunEnded();
@@ -111,9 +111,41 @@ public sealed class ServerMetricsTests
         // Assert
         connected.ShouldBe((1, 0));
         dropped.ShouldBe((0, 1));
+        resumedConnAck[2].ShouldBe((byte)0x01, "The CONNACK's Session Present flag: the session was resumed.");
         resumed.ShouldBe((1, 0));
         droppedAgain.ShouldBe((0, 1));
         ended.ShouldBe((0, 0));
+    }
+
+    /// <summary>
+    /// Proves that a stopped server reports no open connection and no away session, though one session was away and
+    /// one connection open when the stop began.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task Collect_AfterTheStopWithASessionAway_ReportsZeroForBoth()
+    {
+        // Arrange
+        using TestMeterFactory meters = new();
+        ServerHarness harness = ServerHarness.Create(
+            static options => options.MaxSessionExpiryInterval = TimeSpan.FromHours(1), meters: meters);
+        using MeterCapture capture = new(meters);
+        TestConnection away = harness.Accept();
+        away.Deliver(ConnectWithSession(cleanStart: true));
+        away.Link.EndFromPeer();
+        await away.RunEnded();
+        harness.Connect("c2");
+        (double, double) beforeTheStop = ActiveAndAway(capture);
+
+        // Act
+        await harness.StopAsync();
+        (double, double) afterTheStop = ActiveAndAway(capture);
+
+        // Assert
+        beforeTheStop.ShouldBe((1, 1));
+        afterTheStop.ShouldBe((0, 0));
     }
 
     /// <summary>

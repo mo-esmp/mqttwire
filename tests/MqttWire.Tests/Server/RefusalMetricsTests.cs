@@ -49,8 +49,10 @@ public sealed class RefusalMetricsTests
     /// Proves that each row of the table of 5.3 is counted once, with its two tags, and that a refusal with no code
     /// of <c>0x80</c> or above has no code tag at all: one scenario for each row, two for <c>protocol_error</c> (a
     /// first packet that is no CONNECT, and a CONNECT of MQTT 3.1.1, which MqttWire's own checks refuse), three for
-    /// <c>server_stopping</c> (before any CONNECT, while the host decides, and the host's own refusal during the stop)
-    /// and two for <c>server_fault</c> (the run and the send path).
+    /// <c>server_stopping</c> (before any CONNECT, while the host decides, and the host's own refusal in
+    /// <c>OnAdmit</c> during the stop), one more for <c>refused_by_host</c> (the host's refusal in
+    /// <c>OnConnectAsync</c> during the stop, which stays the host's) and two for <c>server_fault</c> (the run and the
+    /// send path).
     /// </summary>
     /// <param name="scenario">
     /// How the connection is refused.
@@ -80,6 +82,7 @@ public sealed class RefusalMetricsTests
     [InlineData("stoppingBeforeConnect", "server_stopping", null)]
     [InlineData("stoppingWhileHostDecides", "server_stopping", "server_shutting_down")]
     [InlineData("stoppingHostRefuses", "server_stopping", "not_authorized")]
+    [InlineData("stoppingConnectRefuses", "refused_by_host", "not_authorized")]
     [InlineData("runFaulted", "server_fault", null)]
     [InlineData("sendPathFaulted", "server_fault", null)]
     public async Task Refusal_EachReason_IsCountedOnceWithItsTags(string scenario, string reason, string? code)
@@ -489,6 +492,16 @@ public sealed class RefusalMetricsTests
                 {
                     stop = harness.Server.StopAsync();
                     return MqttAdmitResult.Refuse(MqttReasonCode.NotAuthorized);
+                };
+                connection.Deliver(ServerPackets.Connect);
+                break;
+
+            case "stoppingConnectRefuses":
+                // The stop begins inside OnConnectAsync; the host's refusal still comes through, so it stays the host's.
+                harness.Handler.Connect = (_, _) =>
+                {
+                    stop = harness.Server.StopAsync();
+                    return ValueTask.FromResult(MqttConnectResult.Refuse(MqttReasonCode.NotAuthorized));
                 };
                 connection.Deliver(ServerPackets.Connect);
                 break;

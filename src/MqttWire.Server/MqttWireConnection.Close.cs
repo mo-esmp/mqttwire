@@ -953,7 +953,7 @@ public sealed partial class MqttWireConnection
                 return;
             }
 
-            long entered = _stateEnteredAt;
+            long entered = Volatile.Read(ref _stateEnteredAt);
             Volatile.Write(ref _stateEnteredAt, _server.Time.GetTimestamp());
             if (!ReferenceEquals(Interlocked.CompareExchange(ref _authentication, s_hostCallCancelled, source), source))
             {

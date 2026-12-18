@@ -222,15 +222,16 @@ public sealed class QueueMetricsTests
         (long, long) forgettingSweeps = (forgetting.BeginSweep(), forgetting.BeginSweep());
 
         // Act
-        publishing.PublishQueues(2, messages: 0, bytes: 0);
+        publishing.PublishQueues(2, messages: 3, bytes: 300);
         publishing.PublishQueues(1, messages: 9, bytes: 900);
+        publishing.ForgetQueues(1);
         forgetting.ForgetQueues(2);
         forgetting.PublishQueues(1, messages: 9, bytes: 900);
 
         // Assert
         publishingSweeps.ShouldBe((1, 2));
         forgettingSweeps.ShouldBe((1, 2));
-        Queues(publishedCapture).ShouldBe((0, 0));
+        Queues(publishedCapture).ShouldBe((3, 300));
         forgottenCapture.Collect().ShouldNotContain(static m => m.Instrument == Length || m.Instrument == Size);
     }
 
