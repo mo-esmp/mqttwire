@@ -1172,8 +1172,7 @@ public sealed class MqttWireServer
 
                 session.TakeParked(out waiting, out _, out records);
                 session.TryEnd(cause);
-                Registry.RemoveAwayLocked(session);
-                Registry.RemoveFromTableLocked(session.Handle);
+                Registry.EndAwayLocked(session);
                 Registry.AddReportLocked();
             }
         }

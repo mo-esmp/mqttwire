@@ -31,7 +31,7 @@
 3. **The cells are one flat `long[]`,** 20 `long`s (160 bytes) for each cell: four counts and 128 bytes of padding. This is the layout of 7.2 without `unsafe` or `StructLayout`.
 4. **Bytes are counted whenever a read returns more than 0,** in Closing too, where the bytes are thrown away (6.3: "what each read of the link returned"). The one exception is the late answer to a challenge.
 5. **"Nothing measured" is -1** in the two queue fields, and the instruments' callbacks then return no measurement.
-6. **A moment in which `active` is one too high is accepted:** when an away session ends, the registry's away list and its table change one after the other under the lock, and a lock-free read can fall between them.
+6. ~~**A moment in which `active` is one too high is accepted.**~~ Reversed by the review of the pull request (2026-12-18): when an away session ends, the registry's away list and its table now change together and the counts are written once (`ConnectionRegistry.EndAwayLocked`), so a lock-free read never sees it open; design 6.2 says its end changes only `away`.
 7. **A clock that throws while a close is stamped leaves that end uncounted,** as it leaves it unlogged today.
 
 ## Review Focus

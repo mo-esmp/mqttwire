@@ -1,5 +1,6 @@
 ﻿using System.Buffers;
 using System.Buffers.Binary;
+using System.Text;
 using MqttWire.Codec;
 using MqttWire.Server;
 using MqttWire.Server.Internal;
@@ -83,6 +84,12 @@ public sealed class ServerStressTests
     /// The host refuses every connection whose CONNECT is this many after the last one it refused.
     /// </summary>
     private const int RefuseEvery = 5;
+
+    /// <summary>
+    /// The number of away sessions that expire in one sweep in
+    /// <see cref="Metrics_CollectedWhileManySessionsExpire_NeverCountAnOpenConnection"/>.
+    /// </summary>
+    private const int ExpiringSessions = 5_000;
 
     /// <summary>
     /// Proves that eight threads calling <c>TrySend</c> at once on one connection, 5,000 QoS 0 messages each, while a
@@ -487,6 +494,91 @@ public sealed class ServerStressTests
         pushed.Count.ShouldBe(harness.Handler.Admitted.Count + refused);
         await harness.StopAsync();
     }
+
+    /// <summary>
+    /// Proves that an away session that ends is never counted as an open connection (the design of metrics, 6.2: its
+    /// end changes only <c>session.away</c>): 5,000 sessions are parked, their links all ended, and a second thread
+    /// collects the meter without pause while one sweep ends them all at their expiry. No collection finds an open
+    /// connection, and once every session has ended none is open and none away. The away list and the table used to be
+    /// left one after the other, each change published, so a collection between the two found one open connection.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task Metrics_CollectedWhileManySessionsExpire_NeverCountAnOpenConnection()
+    {
+        // Arrange
+        using TestMeterFactory meters = new();
+        using MeterCapture capture = new(meters);
+        ServerHarness harness = ServerHarness.Create(
+            static options => options.MaxSessionExpiryInterval = TimeSpan.FromHours(1), meters: meters);
+        harness.Handler.RecordsCalls = false;
+        int expired = 0;
+        TaskCompletionSource allExpired = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Handler.Closed = (_, reason) =>
+        {
+            if (reason == MqttCloseReason.SessionExpired && Interlocked.Increment(ref expired) == ExpiringSessions)
+            {
+                allExpired.TrySetResult();
+            }
+        };
+        for (int i = 0; i < ExpiringSessions; i++)
+        {
+            TestConnection connection = harness.Accept();
+            connection.Deliver(ServerPackets.BuildConnect(flags: 0x02, properties: [0x11, 0x00, 0x00, 0x00, 0x03],
+                payload: ServerPackets.Field(Encoding.UTF8.GetBytes($"c{i}"))));
+            connection.Link.EndFromPeer();
+            await connection.RunEnded();
+        }
+
+        (double Active, double Away) parked = ActiveAndAway(capture.Collect());
+        int ready = 0;
+        bool stop = false;
+        int collections = 0;
+        int open = 0;
+        Thread collector = new(() =>
+        {
+            Gate.Wait(ref ready, 2);
+            while (!Volatile.Read(ref stop))
+            {
+                collections++;
+                if (ActiveAndAway(capture.Collect()).Active != 0)
+                {
+                    open++;
+                }
+            }
+        });
+        collector.Start();
+
+        // Act
+        Gate.Wait(ref ready, 2);
+        harness.Advance(TimeSpan.FromSeconds(4));
+        await allExpired.Task.Within("OnClosed of every expired session");
+        Volatile.Write(ref stop, value: true);
+        collector.JoinWithin("The collecting thread");
+        (double Active, double Away) ended = ActiveAndAway(capture.Collect());
+
+        // Assert
+        parked.ShouldBe((0, ExpiringSessions));
+        collections.ShouldBeGreaterThan(0);
+        open.ShouldBe(0, $"Collections that found an open connection, of {collections}.");
+        ended.ShouldBe((0, 0));
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Gives the open connections and the away sessions from one collection.
+    /// </summary>
+    /// <param name="collected">
+    /// What the collection gave.
+    /// </param>
+    /// <returns>
+    /// The two values, open connections first.
+    /// </returns>
+    private static (double Active, double Away) ActiveAndAway(List<Measured> collected) =>
+        (collected.Single(static measured => measured.Instrument == "mqttwire.server.connection.active").Value,
+            collected.Single(static measured => measured.Instrument == "mqttwire.server.session.away").Value);
 
     /// <summary>
     /// Runs the eight senders against one connection, with a ninth thread that holds and releases the link's writes
