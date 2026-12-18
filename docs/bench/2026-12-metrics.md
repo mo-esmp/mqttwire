@@ -13,8 +13,8 @@ given here beside the limits that replaced them.
 |---|---|---|---|
 | No listener, a message on one thread: **at most 1 ns more** (the first limit) | Up to +2.68 ns (12 processes a side) | Section 4 | **Missed**: 3 of 8 cases failed the rule fixed before the run |
 | No listener, a message on one thread: **at most 5 ns more** (set by the owner after seeing the above, [10.5](../specs/2026-12-16-metrics-design.md#10-decided-by-the-owner-2026-12-16)) | +0.06 to +2.68 ns | Section 4 | **Passes**, all 8 cases |
-| A listener, a message on one thread: at most 10 ns more | +2.06 to +8.17 ns | Section 5 | **Passes**, all 8 cases |
-| Four threads, with and without a listener | Reported, no limit | Sections 4 and 5 | Not decided: the intervals are 10 to 30 ns wide |
+| A listener, a message on one thread: at most 10 ns more | +2.13 to +9.87 ns (4264379, 12 processes a side). `FanOut_TrySend` on .NET 10: +9.87, 0.13 ns under the limit | [+7.13, +10.12] for that case, reaching over 10 ns; the rest within [+2.00, +9.27] | **Passes**, all 8 cases; the .NET 10 `FanOut_TrySend` narrowly |
+| Four threads, with and without a listener | Reported, no limit | Sections 4 and 5 | Not decided: the intervals are 3.6 to 30 ns wide, and every one holds 0 |
 | One sweep of 12,000, no listener: no change (at most 5 % more) | ×0.996 and ×0.999 | [0.957, 1.005] and [0.992, 1.004] | **Passes** |
 | One sweep of 12,000, a listener: **at most a tenth more** (the first limit) | ×1.370 and ×1.359 | [1.320, 1.379] and [1.350, 1.376] | **Missed** |
 | One sweep of 12,000, a listener: **at most 5 ns more for each connection, 60 µs** (set by the owner after seeing the above, [10.6](../specs/2026-12-16-metrics-design.md#10-decided-by-the-owner-2026-12-16)) | +43.4 µs (3.62 ns) and +41.6 µs (3.46 ns) | [+39.0, +44.4] and [+40.6, +43.4] µs | **Passes** |
@@ -24,16 +24,22 @@ given here beside the limits that replaced them.
 The sweep's figures are .NET 10 then .NET 11. Every interval is a bootstrap 95 % percentile interval:
 10,000 resamples, the processes of each side resampled by themselves, seed 9.
 
-- **The code measured is d7580f9's**, for every figure: no product code changed after it. The no-listener
-  figures of 1 and 5 ns are d7580f9's own. The listener's figures, the four threads and the idle connection
-  of Task 9b came from a copy with the counting out of line, `[MethodImpl(MethodImplOptions.NoInlining)]`
-  on `TrafficCells.Add`. That copy compiled to the same tier-1 code as d7580f9 in every hot method, to
-  within 8 bytes, so its figures stand for the code as it is. Measured beside d7580f9 in the same rounds,
-  the copy still differed from it by up to 2.4 ns (section 4): that much is the noise of this machine.
+- **The product code measured is d7580f9's**: no product code changed after it. The no-listener figures of
+  1 and 5 ns are d7580f9's own. The listener's figures of section 5, the four threads with a listener and the
+  idle connection of Task 9b came from a copy with the counting out of line,
+  `[MethodImpl(MethodImplOptions.NoInlining)]` on `TrafficCells.Add`. That copy compiled to the same tier-1
+  code as d7580f9 in every hot method, to within 8 bytes, **without a listener**: that is where the two were
+  shown equal. With a listener the counting runs, and the JIT may inline `Add` in d7580f9, which the copy
+  forbids; that was not looked at. So the copy's listener figures describe the copy, not the code that ships.
+  Measured beside d7580f9 in the same rounds without a listener, the copy still differed from it by up to
+  2.4 ns (section 4): that much is the noise of this machine.
 - **Without a listener a message costs up to a few nanoseconds.** Each count adds a check of five dependent
   loads and two branches, about 70 bytes of code to its method.
-- **With a listener, 2 to 8 ns for a message on one thread,** most on `Receive_OnePublishPerRead`, which
-  counts a read's bytes and its message.
+- **With a listener, 2.1 to 9.9 ns for a message on one thread** (run L, the code that ships). All 8 cases
+  pass 10 ns, but `FanOut_TrySend` on .NET 10 only just: +9.87 ns, 0.13 ns under the limit, with an
+  interval of [+7.13, +10.12] that reaches over it; `HeldWrite.Pooled_TrySend` on .NET 10 is +8.83. A pass
+  this narrow shows that the limit was met in this run, not that there is room under it. On .NET 11 the
+  same two cases cost +5.01 and +4.61. The copy with the counting out of line had cost 2 to 8 ns.
 - **A sweep of 12,000 connections takes about 0.12 ms back to back,** the same without a listener, and about
   42 µs more with one. That is 3.5 ns for each connection, once every 2 seconds.
 - **`Counter<long>`, with OpenTelemetry 1.20.1 listening,** costs 133 to 188 ns more for a message on four
@@ -52,7 +58,11 @@ Release builds. All on 2026-12-17.
 
 **The commits.** "Before" is 99ff9ce, the branch before any metrics, with `ReceivePublishBenchmarks`
 (Task 1). "After" is d7580f9, the metrics and the benchmarks' listener (Task 9); the commits after it change
-only the idle benchmark (1e1d536, 8cb1c71) and documents. For the sweep, "before" is 99ff9ce with the
+only the benchmarks (1e1d536, 8cb1c71, 4264379) and documents. Up to run L, after's two
+`ReceivePublishBenchmarks` cases on one thread had one more statement in their timed body than before's: an
+add of 64 to a field for each batch of 64 messages, which 4264379 took out. Run L has it out on both sides:
+before is 99ff9ce with a patch, not committed, that gives `ReceivePublishBenchmarks` after's shape (the same
+timed bodies, the same checks outside them, no listener). For the sweep, "before" is 99ff9ce with the
 change of 1e1d536 and 8cb1c71 to `bench/MqttWire.Bench` applied and not committed, and "after" is 8cb1c71.
 Each side was built and run from a detached worktree of its own outside the repository, with the command
 run from inside it.
@@ -72,21 +82,54 @@ is a median over processes, run in turns, one process of each side at a time, wi
 | Sweep (8cb1c71) | 18:40 to 21:10 | The idle benchmark: before, after, after with `--metrics`; 8 rounds | 8 a side and runtime |
 | `Counter<long>`, no-op listener | 21:11 to 22:26 | The cells against `Counter<long>`, with the benchmarks' `MeterListener` | 12 a side and case |
 | `Counter<long>`, OpenTelemetry | 22:39 to 23:15 | The same with OpenTelemetry 1.20.1 as the listener | 6 a side and case |
+| L (4264379) | 23:38 to 01:02 | Before (with the patch above) and 4264379 with the listener, the one-thread cases; two filters | 12 a side and case |
 
 Every process that was started is counted; none failed, and none was left out. Before and after each run a
-snapshot of the processor took 10 seconds: the median was 3 to 5 % of the 10 processors. The busiest one
-was taken in the sweep's eighth round, at 58.8 %, after the run of "before" on .NET 10, the slowest
-process of that side (140 µs). It is kept. Nothing was built or tested beside a run.
+snapshot of the processor took 10 seconds: 519 snapshots up to run L, with a median of 4.3 % of the 10
+processors; run L's 96 had a median of 2.8 % and a highest of 13.7 %, none with a compiler or a test host.
+Up to run L, 18 were over 25 % or showed a compiler or a test host with CPU time:
 
-The commands, from inside each worktree:
+| When | Snapshot | What it touches |
+|---|---|---|
+| 21:48:42 | 79.3 %, with a C# compiler (csc) at 37.6 CPU seconds in the 10 s | After round 6 of the no-op listener run (K), whose last process, the cells', had ended 11 s before; the compile may have begun during it |
+| 21:48:54 | 50.4 % | Before round 7 of K, the cells' process |
+| 21:10:54 | 58.8 % | After round 8 of the sweep, "before" on .NET 10, the slowest process of that side (140.4 µs) |
+| 16:34 to 16:43 | 32.9 to 54.3 %, VBCSCompiler at 5.1 CPU seconds in the last | The spaced sweeps' one round (section 3), 7 snapshots, dropped with that method |
+| 17:29, 17:34 | 27.5 and 32.4 % | Two pilots of the sweep's method, "after" only |
+| 18:10 | 8.0 %, VBCSCompiler at 0.7 CPU seconds | A pilot of the sweep's method |
+| 11:02 to 12:44 | 26.6 to 45.5 % | 5 of the 96 runs of the second run (step C) |
+
+The compile of 21:48 was another program's on this machine: none of this work built anything then, and its
+source is not known. Without rounds 6 and 7 of K (10 processes a side), the cells' `FanOut_TrySend` median is
+50.53 and 45.61 ns, and `Counter<long>` minus the cells −8.75 ns [−10.72, −7.62] and −2.37 [−5.42, +2.99]
+on one thread for `FanOut_TrySend`, −0.87 [−1.89, −0.37] and −1.79 [−2.53, −1.43] for `Receive_PublishQoS0`;
+on four threads +2.44 [−23.96, +21.28] and +5.78 [−21.24, +25.20] for `ContendedFanOut_TrySend`, −1.45
+[−11.44, +12.58] and +1.59 [−10.81, +10.16] for `ContendedReceive_PublishQoS0`. Only the .NET 11
+`FanOut_TrySend` interval changes in kind: with every round it lay below 0, without the two it holds 0.
+Without round 8 of the sweep (7 processes a side), before's idle median on .NET 10 is 117.4 µs, the ratio without a listener 0.995
+[0.961, 1.002] and with one 1.369 [1.325, 1.378], the difference +43.3 µs [+39.4, +44.3]: the verdicts stand.
+All the runs and their figures are kept.
+
+The commands, from inside each worktree, each microbenchmark with `-c Release -f net10.0 --project
+bench/MqttWire.Microbench -- --both-runtimes --filter <filters>`:
+
+| Run | Filters | Job |
+|---|---|---|
+| First | `*TotalLimitBenchmarks*FanOut*` `*HeldWriteBenchmarks.Pooled_TrySend` `*ReceivePublishBenchmarks*` | Default |
+| Second, filter 1 (odd rounds) | `*TotalLimitBenchmarks.FanOut_TrySend(TotalLimit: False, Listener: False)` `*HeldWriteBenchmarks.Pooled_TrySend(Listener: False)` `*ReceivePublishBenchmarks.Receive_PublishQoS0(Listener: False)` `*ReceivePublishBenchmarks.Receive_OnePublishPerRead(Listener: False)`; before without the `Listener: False` | `--warmupCount 8 --iterationCount 10` |
+| Second, filter 2 (even rounds) | The same, one class to an invocation: the first; the second; the last two | The same |
+| Listener (step D) | The copy: `*TotalLimitBenchmarks.FanOut_TrySend(TotalLimit: False, *` `*HeldWriteBenchmarks.Pooled_TrySend(*` `*ReceivePublishBenchmarks.Receive_PublishQoS0(*` `*ReceivePublishBenchmarks.Receive_OnePublishPerRead(*` `*TotalLimitBenchmarks.ContendedFanOut_TrySend(TotalLimit: False, *` `*ReceivePublishBenchmarks.ContendedReceive_PublishQoS0(*`; before: the first four without `, *` and `(*` | The same |
+| K and OpenTelemetry | `*TotalLimitBenchmarks.FanOut_TrySend(TotalLimit: False, Listener: True)` `*TotalLimitBenchmarks.ContendedFanOut_TrySend(TotalLimit: False, Listener: True)` `*ReceivePublishBenchmarks.Receive_PublishQoS0(Listener: True)` `*ReceivePublishBenchmarks.ContendedReceive_PublishQoS0(Listener: True)` | The same |
+| L, filters 1 and 2 | As the second run's, with `Listener: True` on after's side | The same |
+
+The idle benchmark:
 
 ```
-dotnet run -c Release -f net10.0 --project bench/MqttWire.Microbench -- --both-runtimes --filter "*TotalLimitBenchmarks.FanOut_TrySend(TotalLimit: False, *" "*HeldWriteBenchmarks.Pooled_TrySend(*" "*ReceivePublishBenchmarks.Receive_PublishQoS0(*" "*ReceivePublishBenchmarks.Receive_OnePublishPerRead(*" --warmupCount 8 --iterationCount 10
 dotnet run -c Release -f net10.0 --project bench/MqttWire.Bench -- run --large 12000
 dotnet run -c Release -f net10.0 --project bench/MqttWire.Bench -- run --large 12000 --metrics
 ```
 
-and the same two of `MqttWire.Bench` with `-f net11.0`.
+and the same two with `-f net11.0`.
 
 **The units.** Every microbenchmark divides its time by the messages. The contended ones,
 `ContendedFanOut_TrySend` and `ContendedReceive_PublishQoS0`, run four threads at once and divide the
@@ -146,11 +189,21 @@ against before were up to +2.34 ns (`FanOut_TrySend`, .NET 10) and +1.83 (`Recei
 | `FanOut_TrySend`, no limit | .NET 10 | 40.08 | 40.78 | +0.70 [+0.05, +1.01] | pass | pass |
 | | .NET 11 | 40.92 | 40.98 | +0.06 [−1.57, +0.81] | pass | pass |
 
-ns per message, medians over 12 processes. Under 1 ns is the verdict of the rule fixed before the run (it
-judged each filter's median by itself; the fails were by up to 1.9 and 6.8 ns in one filter). Under 5 ns is
+ns per message, medians over 12 processes. Under 1 ns is the verdict of the rule fixed before the run, which
+judged each filter's median by itself (6 processes a side); the filters of the three that failed:
+
+| Case | Runtime | Filter 1: d7580f9 − before | Over 1 ns by | Filter 2: d7580f9 − before | Over 1 ns by |
+|---|---|---|---|---|---|
+| `HeldWrite.Pooled_TrySend` | .NET 11 | +1.16 | 0.16 | +1.93 | 0.93 |
+| `Receive_OnePublishPerRead` | .NET 10 | +0.67 | | +3.23 | 2.23 |
+| | .NET 11 | +0.30 | | +6.83 | 5.83 |
+
+No case failed by its slow processes (Fisher's p 0.158 and above). Under 5 ns is
 the limit the owner set afterwards ([9.2](../specs/2026-12-16-metrics-design.md#92-measurement)): the
 median over all processes of a side. Every case passes it, and it is the stated rule; the upper ends of
-two intervals pass 5 ns, which the rule does not ask about.
+two intervals go over 5 ns, which the rule does not ask about. In this run d7580f9's two
+`ReceivePublishBenchmarks` cases had one statement more in their timed body than before's: a field's add
+of 64 for each batch of 64 messages (section 2). Their differences include it.
 
 - **The copy with the counting out of line** ran in the same rounds: its median differences from before were
   0.00 to +0.97 ns, and it differed from d7580f9 by up to 2.41 ns (`Receive_OnePublishPerRead`, .NET 11), with
@@ -169,7 +222,42 @@ two intervals pass 5 ns, which the rule does not ask about.
 ## 5. A listener: a message
 
 The listener is a `MeterListener` that enables every instrument of the server's meter and does nothing
-with a measurement. The copy, 12 processes, against before, 6:
+with a measurement.
+
+**The code that ships, run L.** The rule was written to the run's notes at 23:37:22, before its first
+process: by the medians over the 12 processes, at most 10 ns more than before passes, more fails; the
+bootstrap interval is given, and where it reaches over 10 ns the row says so; no rounds are added
+afterwards. After is 4264379 with the listener (`Listener: True`). Before is 99ff9ce with a patch, not
+committed, that gives `ReceivePublishBenchmarks` the shape of 4264379's: the same timed bodies and the same
+checks outside them. 12 rounds: odd rounds ran the four cases in one invocation (filter 1), even rounds
+each class in its own invocation, the sides interleaved class by class (filter 2); before went first in
+rounds 1, 2, 5, 6, 9 and 10, after in the others. 192 processes, none missing, every case 0 B allocated.
+
+| Case | Runtime | Before | 4264379, listener | Difference | 95 % interval | Verdict |
+|---|---|---|---|---|---|---|
+| `HeldWrite.Pooled_TrySend` | .NET 10 | 46.30 | 55.14 | +8.83 | [+6.56, +9.27] | Passes |
+| | .NET 11 | 45.92 | 50.53 | +4.61 | [+4.39, +4.81] | Passes |
+| `Receive_OnePublishPerRead` | .NET 10 | 57.50 | 65.06 | +7.56 | [+7.11, +8.19] | Passes |
+| | .NET 11 | 53.92 | 60.47 | +6.55 | [+5.75, +7.02] | Passes |
+| `Receive_PublishQoS0` | .NET 10 | 20.27 | 22.57 | +2.30 | [+2.08, +2.37] | Passes |
+| | .NET 11 | 20.09 | 22.23 | +2.13 | [+2.00, +2.41] | Passes |
+| `FanOut_TrySend`, no limit | .NET 10 | 39.99 | 49.86 | +9.87, 0.13 under the limit | [+7.13, +10.12]: **reaches over 10 ns** | Passes, narrowly |
+| | .NET 11 | 40.16 | 45.16 | +5.01 | [+4.67, +5.22] | Passes |
+
+ns per message, medians over 12 processes. Every case passes the rule. Two .NET 10 cases are near the
+limit, and their after side is in two groups: `FanOut_TrySend` had 3 processes at 44.6 to 44.8 ns, 8 at
+49.4 to 50.6 and one at 56.40; `HeldWrite.Pooled_TrySend` 3 at 50.4 to 51.0, 8 at 54.9 to 56.1 and one
+at 63.38. Before's processes on those cases lay within 39.5 to 40.4 and 46.0 to 49.8. The median falls in
+the larger group, so the difference is that group's; the cause of the two groups is not shown. On .NET 11
+the same two cases cost +5.01 and +4.61, without two such groups (one process of `FanOut_TrySend` at
+57.69). A pass this narrow shows that the limit was met in this run, not that there is room under it. The
+difference by each filter alone (6 processes a side) is within 0.41 ns of the other filter's in every case;
+for `FanOut_TrySend` on .NET 10 it is +9.71 and +9.86.
+
+**The copy with the counting out of line,** step D: 12 processes against before's 6. These figures describe
+the copy: it was shown to compile like d7580f9 only without a listener (section 1). d7580f9 itself, with
+the listener, ran `FanOut_TrySend` on .NET 10 at a median of 49.47 ns in the first run and 50.44 in K,
+against the copy's 43.89 here and before's 40.08 to 40.26 in the second run and here.
 
 | Case | .NET 10 | .NET 11 |
 |---|---|---|
@@ -178,8 +266,10 @@ with a measurement. The copy, 12 processes, against before, 6:
 | `Receive_PublishQoS0` | +2.06 [+1.42, +3.01] | +2.75 [+1.92, +3.46] |
 | `FanOut_TrySend`, no limit | +3.63 [+2.19, +4.95] | +4.14 [−1.38, +8.52] |
 
-ns per message, listener minus before, medians. All pass 10 ns; the first run gave +2.47 to +9.12 for
-d7580f9 itself, 6 pairs.
+ns per message, the copy with the listener minus before, medians: the copy's. Against run L's differences
+they are 5.73 and 6.24 ns lower on .NET 10 for `HeldWrite.Pooled_TrySend` and `FanOut_TrySend`, and from
+0.87 ns lower to 1.62 higher in the other six. The first run gave +2.47 to +9.12 for d7580f9 itself, 6
+pairs. The verdict on the limit is run L's.
 
 **Four threads.** What the listener costs a message on its own thread, listener minus no listener, both of
 the copy, 12 processes each; against the same on one thread:
@@ -224,7 +314,7 @@ listener missed a tenth on both runtimes. The owner then set 5 ns for each conne
 listener was −0.5 µs [−5.2, +0.6] and −0.1 µs [−0.9, +0.5] idle. With a listener the sweep reads each Active
 connection's state, its waiting messages and its queued bytes: about 3.5 ns more for a connection.
 
-The process medians ranged 116.2 to 140.4 µs for before on .NET 10 (the 140.4 is the busy round's), 115.0
+The process medians ranged 116.2 to 140.4 µs for before on .NET 10 (the 140.4 is round 8's, section 2), 115.0
 to 119.7 after, 160.3 to 162.0 with `--metrics`; on .NET 11 113.5 to 117.2, 114.8 to 116.0 and 156.2 to 166.1.
 
 **An idle connection,** bytes above the floor (the benchmark's row "1. MqttWire, idle"), medians:
@@ -238,9 +328,16 @@ to 119.7 after, 160.3 to 162.0 with `--metrics`; on .NET 11 113.5 to 117.2, 114.
 | | Task 9b, 3 runs | 695 (556 to 698) | 664 (661 to 742) | 666 (659 to 667) |
 | | Spaced sweeps, 1 run | 600 | 636 | 660 |
 
-After minus before over the 8 runs: −14 bytes [−34, +1] and −56 [−124, +70]; with `--metrics` +5 [−26, +16]
-and −66 [−123, +56]. Over all 12 runs of each side: −13 [−26, −2], +8 [−25, +16], −34 [−76, +72] and −38
-[−78, +68]. No growth is shown, as the design expects: the metrics add nothing to a connection. The idle
+The differences from before, bytes:
+
+| Runtime | Runs | After − before | With `--metrics` − before |
+|---|---|---|---|
+| .NET 10 | The sweep's 8 | −14 [−34, +1] | +5 [−26, +16] |
+| | All 12 of each side | −13 [−26, −2] | +8 [−25, +16] |
+| .NET 11 | The sweep's 8 | −56 [−124, +70] | −66 [−123, +56] |
+| | All 12 of each side | −34 [−76, +72] | −38 [−78, +68] |
+
+No growth is shown, as the design expects: the metrics add nothing to a connection. The idle
 target of the benchmark, floor + 1,024 bytes, was met in every run.
 
 ## 8. `Counter<long>` in the server's path
@@ -274,8 +371,9 @@ whole interval of a contended case is above 0, does not hold when it is below 0.
 | `Receive_PublishQoS0`, one thread | +16.97 [+15.28, +18.89] | +17.51 [+16.28, +18.47] | |
 | `ContendedReceive_PublishQoS0`, four threads | +133.00 [+126.24, +152.66] | +139.89 [+132.80, +155.28] | holds |
 
-The cells cost about the same under both listeners: 22.2 to 23.4 ns for `Receive_PublishQoS0`, 45.0 to 50.4
-for `FanOut_TrySend`. With OpenTelemetry, `Counter<long>` took 67.8 to 68.2 ns a figure for
+The cells, d7580f9 with a listener, took 22.2 to 23.4 ns for `Receive_PublishQoS0` under the two
+listeners, and 45.0 to 50.4 for `FanOut_TrySend`: 50.44 under the no-op listener on .NET 10, about 10 ns
+above before's 40.1 to 40.3 without one (section 5). With OpenTelemetry, `Counter<long>` took 67.8 to 68.2 ns a figure for
 `ContendedFanOut_TrySend` against 21.2 to 21.9 for the cells.
 
 **What each run shows.** Section 3's loop, two `Counter<long>` with OpenTelemetry listening, cost 287 to
@@ -302,7 +400,9 @@ bytes, and B 2, 3, 100 and 1,736 bytes: each its own. The same on .NET 10 and .N
 - **The listener's cost on four threads against before,** and whether it is more than on one thread
   (section 5); and the no-listener medians of `ContendedFanOut_TrySend`, +8.0 and +5.9 ns for a message on
   its thread, above 5 ns and undecided, from 6 processes a side (section 4).
-- **The cause of the jumps between processes** (section 6), and of the 4.6 ns that the filter moves a case.
+- **The cause of the jumps between processes** (section 6), of the 4.6 ns that the filter moves a case, and
+  of the two groups of processes in run L on .NET 10 (section 5).
+- **Room under the listener's limit** on .NET 10: `FanOut_TrySend` passed by 0.13 ns (section 5).
 - **OpenTelemetry's cost** beyond one version and one exporter, or with more tags; and `Counter<long>` with a
   listener that aggregates in another way.
 - **The cold sweep.** The sweep was judged warm; the timer's own sweep, once every 2 seconds on a cold
