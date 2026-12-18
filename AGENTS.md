@@ -19,6 +19,7 @@ where a message goes. [The design](docs/specs/2026-11-19-mqttwire-design.md) is 
 | `samples/GroupChat` | Shared topics through the host and `MqttTopicRouter`, with a Blazor WebAssembly client. |
 | `docs/specs`, `docs/plans`, `docs/bench` | Designs and their reviews, implementation plans, measurement reports. |
 | `docs/mqtt-support.md`, `docs/roadmap.md` | The part of MQTT 5 that is implemented, with its limits and deadlines; the releases and the order of work. |
+| `docs/metrics.md` | The server's metrics: the meter, the instruments, their tags with every value, and when each counts. |
 | `assets` | The package icon (`icon.svg`, and the `icon.png` packed into both packages). |
 | `.github` | CI (`workflows/ci.yml`, with the `publish` job on `v*` tags), Dependabot and the issue templates. |
 
@@ -112,6 +113,7 @@ Follow `.editorconfig`; these supplement it:
 * Keep these in step with the code in the same pull request:
   * `CHANGELOG.md`: an entry under the newest heading, by package, for every change a user can see. The newest heading is the next release; if its tag has been pushed, start a new heading above it with the next version.
   * `docs/mqtt-support.md`: packets, properties, limits and deadlines, whenever protocol behaviour changes.
+  * `docs/metrics.md`: the instruments, their tags and values, and when each counts, whenever the server's metrics change.
   * `README.md`: whenever usage changes.
 
 ## Branches, Commits & Pull Requests

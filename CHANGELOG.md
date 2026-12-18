@@ -10,6 +10,35 @@ both packages to nuget.org. CI refuses a tag that does not name the newest headi
 tag is pushed, the next change starts a new heading above it. A heading's date, where it has
 one, is the day the release was tagged; nuget.org and the tag also record it.
 
+## 0.1.0-preview.7
+
+### MqttWire.Server
+
+- **Metrics** (#39): the server reports through `System.Diagnostics.Metrics`, with one meter,
+  `MqttWire.Server`, whose version is the package's. A host adds it by name, for example with
+  OpenTelemetry's `AddMeter("MqttWire.Server")`. Its eight instruments:
+  `mqttwire.server.connection.active` and `mqttwire.server.session.away`, the connections open
+  and the sessions kept for clients that are away; `mqttwire.server.connection.duration`, how
+  long each admitted connection lasted, tagged with `mqttwire.close.reason`, whose count is the
+  number of ends; `mqttwire.server.connection.refusals`, the connections ended before their
+  admission, tagged with `mqttwire.refusal.reason` and `mqttwire.reason_code`;
+  `mqttwire.server.messages` and `mqttwire.server.network.io`, the PUBLISH packets and the bytes
+  of MQTT received and sent, tagged with `network.io.direction`; and
+  `mqttwire.server.queue.length` and `mqttwire.server.queue.size`, what waits to be written, all
+  connections together, measured by the sweep every 2 seconds. Every tag's value comes from a
+  fixed list: no client id, topic, user name, address or reason string is ever a tag.
+- **The names of the instruments, their tags and the tags' values are a contract** from this
+  release: renaming one is a breaking change, and will be listed here as such.
+- **`AddMqttWireServer` registers .NET's meter factory** (`AddMetrics()`) when the host has
+  none; one the host registered stays. The meter comes from it and is disposed with the
+  container.
+- Nothing is counted until somebody listens. With a listener, the messages and bytes are
+  counted per processor, so that cores sending to different connections seldom wait for each
+  other; an idle connection costs what it cost. A listener must be fast and must not block, and
+  one that throws when an instrument is published stops the host from starting.
+  ([the page](docs/metrics.md), [the design](docs/specs/2026-12-16-metrics-design.md),
+  [the measurement](docs/bench/2026-12-metrics.md)).
+
 ## 0.1.0-preview.6 (2026-12-15)
 
 ### MqttWire

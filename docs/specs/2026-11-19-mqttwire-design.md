@@ -19,7 +19,8 @@ Amended by [the client writes its answers when it runs out of input](2026-11-24-
 [subscription identifiers](2026-12-12-subscription-identifiers-design.md) (3, 6.2, 6.3, 6.4, 6.6,
 6.7, 6.8, 6.9, 6.13, 6.14) and
 [enhanced authentication](2026-12-13-enhanced-authentication-design.md) (3, 6.2, 6.3, 6.4, 6.6,
-6.7, 6.8, 6.9, 6.11, 6.12, 6.13).
+6.7, 6.8, 6.9, 6.11, 6.12, 6.13) and
+[metrics of the server](2026-12-16-metrics-design.md) (3, 6.6, 6.12, 6.13, 6.14).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.
@@ -100,8 +101,14 @@ Non-goals:
 - A raw TCP endpoint, MQTT 3.x.
 - Own WebSocket framing. .NET's WebSocket is used; the design keeps the other way open (6.5).
 - .NET Standard 2.1 and Unity. Postponed by the owner until Unity 7.
-- Metrics. The log tells why a connection ended (6.12). Since #40 the server caps, when the host
-  sets them, the connections it admits and the bytes waiting for all of them
+- **Metrics of the client,** and numbers for one client, one topic or one session. The server
+  has metrics since #39 ([their design](2026-12-16-metrics-design.md)): one meter,
+  `MqttWire.Server`, from the host's `IMeterFactory`, with eight instruments for the open
+  connections, the away sessions, the ends and the refusals, the messages and bytes in and out,
+  and what waits in the outgoing queues. No tag holds a client id, a topic, a user name, an
+  address or a reason string. The log still tells why a connection ended (6.12), finer than the
+  metrics. Since #40 the server caps, when the host sets them, the connections it admits and
+  the bytes waiting for all of them
   ([the limits across connections](2026-12-07-limits-across-connections-design.md)); how fast
   clients connect is left to ASP.NET Core's rate limiter, and Kestrel has its own cap on open
   WebSockets.
@@ -666,6 +673,16 @@ sweep after it passes**, which is up to 2 seconds, plus the time one sweep takes
 is no timer per connection, and no cancellation source except the short-lived one of the
 Authenticating state.
 
+**The sweep also measures the outgoing queues for the metrics**
+([their design](2026-12-16-metrics-design.md), 6.4). It asks once for each run whether somebody
+listens to `mqttwire.server.queue.length` or `mqttwire.server.queue.size`. When somebody does,
+it adds up, after each connection's check, the deliveries that wait and the bytes queued
+(`QueuedBytesNow`, less than 0 counting as 0) of every connection that is still Active, without
+the connections' locks, and reports the sums; when nobody does, it reads nothing more and the
+instruments report nothing. Two sweeps can overlap, so each is numbered at its start, and only
+one that began later than the one reported last replaces it. An end the sweep decides at a
+deadline is recorded in the metrics on its thread, beside its log line (6.12).
+
 | Deadline | Length | What happens |
 |---|---|---|
 | Connect | 10 s from accept until a complete CONNECT has arrived | abort |
@@ -694,6 +711,19 @@ into pieces.
   cancelled would leave a host that waits on it waiting for ever. The causes are told apart in this order: the request was aborted (nothing
   is written); the server is stopping (CONNACK `0x8B`); otherwise the deadline passed (CONNACK
   `0x88`).
+- **The time a state was entered stays exact** ([the metrics' design](2026-12-16-metrics-design.md),
+  6.1), since the duration of a connection runs from the moment its CONNECT passed MqttWire's
+  checks. The cancellation at the deadline or at the stop stamps its own time, from which the
+  sweep measures how long the host's call stays out. It reads the cancellation source, writes
+  that stamp and takes the source in one hold of the send path's lock, and when the host's
+  answer took the source first it puts the CONNECT's time back before the lock is released. The
+  admission step takes the same lock after the connect phase has taken the source out, so it
+  never passes while a losing cancellation's stamp is in the field. When the cancellation wins
+  and the host's answer still comes through before the token is cancelled, the connect phase
+  writes the CONNECT's time back a second time, after the source is out and before the
+  admission. Either way the admission finds the CONNECT's time, and nothing writes the stamp
+  after it. The work item that cancels the token is queued after the lock is released. Which
+  side wins, and what happens then, did not change.
 - If it does not answer in time, the socket is closed and MqttWire lets go of the connection.
   **A handler that ignores cancellation keeps running; MqttWire cannot stop it.** What it still
   holds is the request it was given, not the connection.
@@ -1545,6 +1575,19 @@ written by the code that caught the exception, even when its own close lost the 
 (for example "closed by the host" followed by "handler threw", or "the connection was lost"
 followed by event 21, which `OnClosed` receives as a lost connection).
 
+**The metrics** ([their design](2026-12-16-metrics-design.md), 6.1 and 7.3) record each end
+once, by the same winner of the move to Closing, after its log line and never inside the code
+that writes it, which runs a second time for an end that has an exception to log. The end of an
+admitted connection is one value of `mqttwire.server.connection.duration`, with its
+`MqttCloseReason`; an end before the admission is one refusal, unless it was the client that
+went (events 17 and 18). The metrics are coarser than the log, as `OnClosed` is: an eviction for
+the server's total (event 24) is `outgoing_limit_passed`, and a fault inside MqttWire (events 20
+and 21) is `connection_lost`, or `server_fault` before the admission. **A run that ends with an
+exception that is not a broken link's** closes with a cause of its own (`RunFaulted`), so that
+a bug before the admission is not counted as a client that went. Nothing else changes for it:
+it is written as event 18, then 21, reported to `OnClosed` and sent to the peer as a lost
+connection, and keeps a session as a lost connection does.
+
 ### 6.13 Tests
 
 1. **Codec:**
@@ -1661,6 +1704,14 @@ followed by event 21, which `OnClosed` receives as a lost connection).
    client's handler; `TrySend`, the router and the client write them; they count against the
    limits; and all of it against MQTTnet and MQTT.js. They are in
    [their design](2026-12-03-publish-properties-design.md), section 9.
+   **Metrics of the server:** every end and every refusal with its tags, and every row of the
+   tables of when each counts, sessions included; the duration when the authentication deadline
+   meets the host's answer, in both orders; exact sums of messages and bytes, also from many
+   threads while another collects; the queues, an older sweep and the stop; the meter from the
+   host's factory, and two servers kept apart by scope; a listener that throws or is held; that
+   recording and the paths of a message allocate nothing, with a listener and without; that no
+   tag holds anything but the values of the lists; and a host over Kestrel. They are in
+   [their design](2026-12-16-metrics-design.md), section 9.1.
 9. **The client in a browser:** the sample is run once in Blazor WebAssembly by hand.
 
 ### 6.14 Measurement and the memory target
@@ -1743,6 +1794,19 @@ measured in [their report](../bench/2026-12-publish-properties.md).
 no field, a waiting delivery stays 40 bytes and a member of a route 16, since the identifier
 takes bits that were free in each. What they cost on the way through is measured in
 [their report](../bench/2026-12-subscription-identifiers.md).
+
+**Metrics of the server** ([their design](2026-12-16-metrics-design.md), 9.2) add nothing to an
+idle connection either: `MqttWireConnection` gets no field, and the counts of messages and bytes
+are kept in one cell for each processor, about 3 KB for a server on 10 processors and 10 KB at
+most, whatever the number of connections. The benchmark takes `--metrics`, a listener in the
+server's process that enables every instrument, and it now times many sweeps in each process in
+place of the timer's last one, which spread from 0.6 to 7.3 ms for one build: 500 sweeps to warm
+up, then 20 blocks of 1,000 back to back, 1 second apart, each after 200 that are not timed; a
+process's figure is the median of its blocks' medians, beside the timer's last sweep, which is
+still reported. Measured on 2026-12-17
+([the report](../bench/2026-12-metrics.md)): an idle connection showed no change, a sweep of
+12,000 idle connections took about 0.12 ms back to back, the same without a listener, and about
+42 µs more with one, 3.5 ns for each connection.
 
 ### 6.15 Documentation, versions, maintenance
 

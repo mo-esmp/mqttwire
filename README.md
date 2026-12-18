@@ -122,6 +122,7 @@ in its dependency.
 ## Documentation
 
 - [The server](https://github.com/mo-esmp/mqttwire/blob/main/docs/server.md): the handler, registration, options, properties, subscription identifiers, sessions and enhanced authentication
+- [Metrics of the server](https://github.com/mo-esmp/mqttwire/blob/main/docs/metrics.md): turning them on, the instruments and their tags, and how to read them
 - [Routing with MqttTopicRouter](https://github.com/mo-esmp/mqttwire/blob/main/docs/router.md): routing between clients, shared subscriptions and retained messages
 - [The client](https://github.com/mo-esmp/mqttwire/blob/main/docs/client.md): connecting, publishing, sessions, authenticating with a challenge, the reconnecting client and Blazor WebAssembly
 - [MQTT 5 support](https://github.com/mo-esmp/mqttwire/blob/main/docs/mqtt-support.md): what happens to every packet and property, with the limits and deadlines
@@ -142,7 +143,6 @@ in its dependency.
 - No Will messages, topic aliases or WebSocket compression, and no re-authentication on a live
   connection.
 - No raw TCP endpoint and no MQTT 3.x: MQTT 5 over WebSockets only.
-- No metrics. The log says why each connection ended.
 
 The full list is in
 [docs/mqtt-support.md](https://github.com/mo-esmp/mqttwire/blob/main/docs/mqtt-support.md).

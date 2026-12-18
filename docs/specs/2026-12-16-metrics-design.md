@@ -13,7 +13,12 @@ Status: written on 2026-12-16, before the change, and revised the same day after
 [its review](2026-12-16-metrics-design-review.md); section 14 says what was taken from it. The owner
 made the choices of section 10 and approved the design, with those of section 11, on 2026-12-16. The
 limits of 9.2 were changed by the owner on 2026-12-17, after the first measurements (section 10).
-Nothing is built yet.
+Built on 2026-12-16 and 2026-12-17 on the branch of #39, and measured in
+[the report](../bench/2026-12-metrics.md). Where the code had to say more than this document
+did, the section now says how: the second write of the CONNECT's time (6.1), a refusal by the
+host during the stop and the values for a cause or a reason that cannot occur (5.3), and the
+bytes of an answer to a challenge that comes too late (6.3). The page for users is
+[`docs/metrics.md`](../metrics.md).
 
 ## 1. Intent
 
@@ -203,12 +208,15 @@ user name, an address and a reason string are never a tag.**
 - `session_expired` is the sixteenth, and rare: only a client that was about to resume its session
   as it expired ends with it (6.2). `SessionResumed` never appears: it is not the end of a
   connection.
+- A value `MqttCloseReason` does not define, which no caller passes, gives `connection_lost`, what
+  a fault inside MqttWire is told as, so that a recording on the close path never throws and
+  never leaves the list.
 
 **`mqttwire.refusal.reason`** says who refused, and why:
 
 | Value | When | `mqttwire.reason_code` |
 |---|---|---|
-| `refused_by_host` | `OnConnectAsync` or `OnAdmit` refused | the host's |
+| `refused_by_host` | `OnConnectAsync` refused, also during the stop; `OnAdmit` refused while the server was not stopping | the host's |
 | `connection_limit_reached` | the server held `MaxConnections` | `quota_exceeded` |
 | `authentication_timed_out` | `OnConnectAsync` did not answer in time | `server_unavailable` |
 | `authentication_exchange_timed_out` | the client did not answer a challenge in time, or did not take it | `protocol_error` |
@@ -217,8 +225,16 @@ user name, an address and a reason string are never a tag.**
 | `malformed_packet` | the first packet, or an answer to a challenge, was malformed | `malformed_packet` |
 | `protocol_error` | the first packet was no CONNECT, MqttWire's own checks refused it (6.6, step 3), or an exchange got a packet it does not allow | the code of that check |
 | `closed_by_host` | the host closed the connection from inside its own `OnAdmit` | the code given to `Close`, when it is an error |
-| `server_stopping` | the server was stopping | `server_shutting_down`; none when no CONNECT had arrived; the host's own when the host refused during the stop |
+| `server_stopping` | the server was stopping | `server_shutting_down`; none when no CONNECT had arrived; the host's own when `OnAdmit` refused during the stop |
 | `server_fault` | a fault inside MqttWire (events 20 and 21) | none |
+
+- **Only a refusal from `OnAdmit` during the stop is `server_stopping`.** The admission step tells
+  a refusal during the stop by the server's state when the answer comes, as the log does
+  (event 16). A refusal from `OnConnectAsync` is `refused_by_host` whenever it comes, as its log
+  line (event 3) is: the code that ends the connection then does not look at the stop.
+- **`server_fault` is also the value for any other cause,** one that cannot end a connection
+  before its admission. Meeting one there would be a fault inside MqttWire, and the value stays
+  in the list and the close path free of a throw.
 
 **`mqttwire.reason_code`** is the code the CONNACK carried, or would have carried where none could
 be written: the name of the `MqttReasonCode` in snake case (`not_authorized`,
@@ -302,6 +318,14 @@ the same lock after the source is gone, so no write can follow the admission, an
 exact. The work item for the thread pool is queued after the lock is released, as today without
 one. Which side wins, and what happens then, does not change.
 
+**The CONNECT's time is written back a second time.** The cancellation can win the exchange and
+the host's answer still come through before the work item has cancelled the token: the connect
+phase then has a final answer, while the field holds the cancellation's stamp. So
+`AuthenticateAsync` keeps the CONNECT's time in a local, and when the host's answer is final
+(not a challenge) it writes that time to `_stateEnteredAt` again, after it has taken the source,
+or the cancellation's mark, out of its field and before the admission. Either way the admission
+finds the CONNECT's time.
+
 ### 6.2 Connections with a session
 
 A connection here is a WebSocket from its admission to its end, whatever becomes of its session
@@ -339,9 +363,13 @@ turn comes. One that expires while it waits, or is dropped when its connection c
 **Received bytes** are what each read of the link returned, **sent bytes** the pieces handed to it,
 every packet included: CONNECT, CONNACK, acknowledgements and pings, also of connections that are
 refused. They are bytes of MQTT. WebSocket frames and TLS come on top. A write that fails or is
-aborted has been counted. **Bytes that nobody takes are not received:** when an authentication
-exchange runs out of time, the read that was waiting for the client's answer may still end with
-bytes, which the server throws away (`TryAwaitClientAsync`), and those do not count.
+aborted has been counted. **Every read that returns bytes counts, but for one: the read for an
+answer to a challenge that the exchange stopped waiting for.** When an authentication exchange
+runs out of time, or the server stops during it, while a read for the client's answer is
+pending, the server gives that read up and lets it end, and its bytes, if any, are thrown away
+untaken (`TryAwaitClientAsync`); those do not count. A read for an answer that completes at
+once counts, even when the deadline has passed and its answer is not handed to the host; so do
+the bytes read while a connection is closing, which are thrown away too.
 
 Counting starts when somebody listens, and stops when nobody does. The sums go on from where they
 were, so a rate is right and the total since the start of the process is not promised.
@@ -381,7 +409,7 @@ Rules for the builder. The names of types are proposals.
 | `Internal/ServerMetrics.cs`, new | The meter, the instruments, the tags' strings; `MqttWireServer` holds it, or `null` without a factory |
 | `Internal/TrafficCells.cs`, new | The cells of 7.2 |
 | An end | The five places that move a connection to Closing and log it: `FinishClose`, which has the state left in `PendingClose.Left`; `AbortStalledWrite` and the winner of `RefuseUnencodableConnAck`, always Active; `EndUnanswered` and `AbortFromAccepted`, never admitted |
-| The `CloseCause` of a bug (6.1) | `RunCoreAsync` closes with it. It is `ConnectionLost` in `TryNarrow`, `KeepsSession`, `EncodeClosingPacket` and the lines of `LogEnd` (18, then 21). Its value comes after `SessionExpired`, up to which `TryNarrow` converts by number |
+| The `CloseCause` of a bug (6.1) | `RunFaulted`: `RunCoreAsync` closes with it. It is `ConnectionLost` in `TryNarrow`, `KeepsSession`, `EncodeClosingPacket` and the lines of `LogEnd` (18, then 21). Its value comes after `SessionExpired`, up to which `TryNarrow` converts by number |
 | The start of the duration | `CancelAuthentication` (6.1) |
 | Received bytes | The three callers of `link.ReadAsync`: `ReadConnectAsync`, `HandleAvailableAsync`, `ReadForAnswerAsync` |
 | Received messages | `HandlePublish` after the decoding; `FeedSkip` when a skip is complete |
