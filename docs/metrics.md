@@ -29,6 +29,12 @@ app.MapMqttWire("/mqtt");
 app.Run();
 ```
 
+> **Two hosts in one process?** Then this example is not enough: OpenTelemetry selects the meter by
+> its name, so each host's provider exports both hosts' numbers. Every observable instrument, the
+> messages, bytes, connections and queues among them, then shows one host's value for both, and
+> the ends and refusals are added up over both hosts. Add the view of
+> [two hosts in one process](#two-hosts-in-one-process) before you export.
+
 - **The meter comes from the host's `IMeterFactory`.** `AddMqttWireServer` registers .NET's
   meter factory when the host has none, and keeps the host's when it has one. The factory
   disposes the meter with the container. The meter's version is the package's.
