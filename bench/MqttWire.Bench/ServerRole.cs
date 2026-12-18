@@ -1,14 +1,17 @@
 ﻿using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Net;
 using System.Net.WebSockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using MqttWire.Server;
+using MqttWire.Server.Internal;
 
 namespace MqttWire.Bench;
 
@@ -45,6 +48,44 @@ internal static class ServerRole
     /// The payload size of a burst's messages, in bytes.
     /// </summary>
     public const int BurstPayloadBytes = 256;
+
+    /// <summary>
+    /// How many sweeps <c>/time-sweeps</c> runs before its first block, so that the sweep's code has been compiled
+    /// to its final tier.
+    /// </summary>
+    public const int WarmUpSweeps = 500;
+
+    /// <summary>
+    /// How many blocks of sweeps <c>/time-sweeps</c> times, spread over about 25 seconds of the state.
+    /// </summary>
+    public const int SweepBlocks = 20;
+
+    /// <summary>
+    /// How many sweeps a block times, back to back.
+    /// </summary>
+    public const int BlockSweeps = 1_000;
+
+    /// <summary>
+    /// How many sweeps <c>/time-sweeps</c> times in all.
+    /// </summary>
+    public const int TimedSweeps = SweepBlocks * BlockSweeps;
+
+    /// <summary>
+    /// How many sweeps run untimed at the start of each block, so that its timed sweeps find the connections warm in
+    /// the caches of the core again after the pause.
+    /// </summary>
+    private const int BlockWarmUpSweeps = 200;
+
+    /// <summary>
+    /// The pause between two blocks, in milliseconds.
+    /// </summary>
+    private const int BlockPauseMilliseconds = 1_000;
+
+    /// <summary>
+    /// How long <c>/time-sweeps</c> waits after it has held back the timer, so that a sweep of the timer that had
+    /// already begun ends first: far longer than one sweep of the counts the benchmark holds.
+    /// </summary>
+    private const int TimerSweepEndMilliseconds = 1_000;
 
     /// <summary>
     /// The size of the buffer the floor reads a message into, when a client sends one; the benchmark's clients
@@ -99,10 +140,15 @@ internal static class ServerRole
     /// <param name="session">
     /// Whether the server keeps sessions, for up to an hour.
     /// </param>
+    /// <param name="metrics">
+    /// Whether a <see cref="MeterListener"/> enables every instrument of MqttWire's meter, the one the host's meter
+    /// factory made, before the server starts. ASP.NET Core's own instruments, which the same factory makes, are left
+    /// off, so that the figures differ from a run without it by what MqttWire's metrics cost alone.
+    /// </param>
     /// <returns>
     /// A task that completes when the host has stopped.
     /// </returns>
-    public static async Task RunAsync(int port, bool tls, bool session)
+    public static async Task RunAsync(int port, bool tls, bool session, bool metrics)
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();
 
@@ -124,6 +170,7 @@ internal static class ServerRole
         });
 
         WebApplication app = builder.Build();
+        using MeterListener? listener = metrics ? Listen(app.Services.GetRequiredService<IMeterFactory>()) : null;
         app.UseWebSockets();
         app.Map(FloorPath, HoldFloorConnectionAsync);
         app.Map(TrafficPath, HoldTrafficConnectionAsync);
@@ -131,6 +178,7 @@ internal static class ServerRole
         app.MapGet("/connections", (MqttWireServer server) => CountConnections(server));
         app.MapGet("/sweep", (MqttWireServer server) => GetLastSweepMicroseconds(server));
         app.MapGet("/measure", (MqttWireServer server) => Measure(server));
+        app.MapPost("/time-sweeps", (MqttWireServer server) => TimeSweeps(server));
         app.MapPost("/burst", (int count, MqttWireServer server) => Burst(count, server));
         app.MapPost("/traffic-burst", TrafficBurstAsync);
 
@@ -140,6 +188,36 @@ internal static class ServerRole
             ?? throw new InvalidOperationException("The server is not listening on any address.");
         Console.WriteLine($"LISTENING {new Uri(address).Port.ToString(CultureInfo.InvariantCulture)}");
         await app.WaitForShutdownAsync();
+    }
+
+    /// <summary>
+    /// Starts a listener that enables every instrument of MqttWire's meter made by a meter factory, those published
+    /// already and those to come, and is given each measurement and does nothing with it.
+    /// </summary>
+    /// <param name="factory">
+    /// The host's meter factory, which MqttWire's meter has as its <see cref="Meter.Scope"/>.
+    /// </param>
+    /// <returns>
+    /// The listener, started; the caller disposes it.
+    /// </returns>
+    private static MeterListener Listen(IMeterFactory factory)
+    {
+        MeterListener listener = new()
+        {
+            InstrumentPublished = (instrument, published) =>
+            {
+                if (ReferenceEquals(instrument.Meter.Scope, factory)
+                    && string.Equals(instrument.Meter.Name, ServerMetrics.MeterName, StringComparison.Ordinal))
+                {
+                    published.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<int>(static (_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<long>(static (_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<double>(static (_, _, _, _) => { });
+        listener.Start();
+        return listener;
     }
 
     /// <summary>
@@ -403,6 +481,134 @@ internal static class ServerRole
     /// </returns>
     private static double GetLastSweepMicroseconds(MqttWireServer server) =>
         server.LastSweepTicks * 1_000_000.0 / TimeProvider.System.TimestampFrequency;
+
+    /// <summary>
+    /// Times MqttWire's sweep: holds back the server's timer, waits for a sweep of the timer that had begun to end,
+    /// runs <see cref="WarmUpSweeps"/> sweeps, and then <see cref="SweepBlocks"/> blocks about
+    /// <see cref="BlockPauseMilliseconds"/> apart. A block runs <see cref="BlockWarmUpSweeps"/> sweeps and then times
+    /// <see cref="BlockSweeps"/> more, back to back, reading <see cref="MqttWireServer.LastSweepTicks"/> after each.
+    /// Then it starts the timer again with its own interval.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// With the timer held back, nothing else writes <see cref="MqttWireServer.LastSweepTicks"/>, so every figure is
+    /// one of these sweeps, and no sweep of the timer runs beside them. The connections' deadlines are still kept:
+    /// each of these sweeps does what the timer's would, more often. The sweeps run on the thread of the request.
+    /// </para>
+    /// <para>
+    /// Back to back, each sweep finds the connections and the code warm in the caches of its core. That is not how
+    /// the timer's sweep runs, every two seconds on a core that has done other work since, which the last sweep of
+    /// the timer (<c>/sweep</c>) still shows. It is the stricter test of what a change adds to a sweep: the same
+    /// added work is a larger share of a warm sweep than of a cold one. Sweeps spaced apart, each on a cold core,
+    /// spread from a fraction of a millisecond to several within one process, too widely to show a change of a few
+    /// percent.
+    /// </para>
+    /// <para>
+    /// The figure is the median of the blocks' medians. 2,000 sweeps of 12,000 connections back to back take a quarter
+    /// of a second, so that one disturbance of the machine could move their median; spread over the state in blocks,
+    /// a disturbed block is outvoted by the others. The sweeps are timed at the large count only.
+    /// </para>
+    /// </remarks>
+    /// <param name="server">
+    /// MqttWire's server.
+    /// </param>
+    /// <returns>
+    /// The median of the blocks' medians, the median and the range of all the timed sweeps, and what this thread
+    /// allocated while it ran them.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server has no sweep timer: it was not started, or this build keeps the timer under another name.
+    /// </exception>
+    private static SweepTimes TimeSweeps(MqttWireServer server)
+    {
+        ITimer timer = GetSweepTimer(server);
+        long[] ticks = new long[TimedSweeps];
+        double[] blockMedians = new double[SweepBlocks];
+        timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        try
+        {
+            Thread.Sleep(TimerSweepEndMilliseconds);
+            for (int i = 0; i < WarmUpSweeps; i++)
+            {
+                server.Sweep();
+            }
+
+            long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int block = 0; block < SweepBlocks; block++)
+            {
+                if (block > 0)
+                {
+                    Thread.Sleep(BlockPauseMilliseconds);
+                }
+
+                for (int i = 0; i < BlockWarmUpSweeps; i++)
+                {
+                    server.Sweep();
+                }
+
+                Span<long> timed = ticks.AsSpan(block * BlockSweeps, BlockSweeps);
+                for (int i = 0; i < timed.Length; i++)
+                {
+                    server.Sweep();
+                    timed[i] = server.LastSweepTicks;
+                }
+            }
+
+            // Read before any sorting: the first sort of a type creates its comparer once.
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+            for (int block = 0; block < SweepBlocks; block++)
+            {
+                Span<long> timed = ticks.AsSpan(block * BlockSweeps, BlockSweeps);
+                timed.Sort();
+                blockMedians[block] = Median(timed);
+            }
+            Array.Sort(ticks);
+            Array.Sort(blockMedians);
+            double microsecondsPerTick = 1_000_000.0 / TimeProvider.System.TimestampFrequency;
+            int middle = blockMedians.Length / 2;
+            double medianOfBlocks = blockMedians.Length % 2 == 1
+                ? blockMedians[middle]
+                : (blockMedians[middle - 1] + blockMedians[middle]) / 2.0;
+            return new SweepTimes(ticks.Length, medianOfBlocks * microsecondsPerTick, Median(ticks) * microsecondsPerTick,
+                ticks[0] * microsecondsPerTick, ticks[^1] * microsecondsPerTick, allocated);
+        }
+        finally
+        {
+            timer.Change(ServerLimits.SweepInterval, ServerLimits.SweepInterval);
+        }
+    }
+
+    /// <summary>
+    /// Gets the median of sorted timestamps.
+    /// </summary>
+    /// <param name="sorted">
+    /// The timestamps, sorted, at least one.
+    /// </param>
+    /// <returns>
+    /// The one in the middle; of an even count, the mean of the two in the middle.
+    /// </returns>
+    private static double Median(ReadOnlySpan<long> sorted)
+    {
+        int middle = sorted.Length / 2;
+        return sorted.Length % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2.0;
+    }
+
+    /// <summary>
+    /// Gets the timer that runs a server's sweep, from its private field: the benchmark holds it back while it times
+    /// sweeps of its own, and the server has no other way to do so.
+    /// </summary>
+    /// <param name="server">
+    /// MqttWire's server, started.
+    /// </param>
+    /// <returns>
+    /// The timer.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server has no such field, or it holds no timer.
+    /// </exception>
+    private static ITimer GetSweepTimer(MqttWireServer server) =>
+        typeof(MqttWireServer).GetField("_sweepTimer", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(server) as ITimer
+            ?? throw new InvalidOperationException("The server has no sweep timer to hold back.");
 
     /// <summary>
     /// Sends every connection <c>b0</c> to <c>b&lt;count − 1&gt;</c> a burst: <see cref="BurstMessages"/> messages

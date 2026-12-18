@@ -1,8 +1,11 @@
 ﻿using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using MqttWire.Link;
 using MqttWire.Server;
@@ -12,7 +15,10 @@ namespace MqttWire.Microbench;
 /// <summary>
 /// A started MqttWire server with connected connections that take every write at once and throw the bytes away, for
 /// the benchmarks of what a host does with a message: sending to them costs what the server's send path costs and
-/// nothing of a network. The server's clock never moves, so no deadline passes however long a run takes.
+/// nothing of a network. The server's clock never moves, so no deadline passes however long a run takes. The server
+/// always has a meter factory, .NET's own, as a host's has, so that what its metrics cost is measured and not a check
+/// for a server without them; with a listener, every instrument of that factory is enabled (the design of metrics,
+/// 9.2).
 /// </summary>
 internal sealed class ServerConnections
 {
@@ -29,7 +35,19 @@ internal sealed class ServerConnections
     /// <summary>
     /// The links of the connections, kept so that <see cref="Close"/> can end them.
     /// </summary>
-    private readonly List<DiscardingLink> _links = [];
+    private readonly List<IMqttLink> _links = [];
+
+    /// <summary>
+    /// The container that holds .NET's meter factory, which disposes the server's meter with it in
+    /// <see cref="Close"/>.
+    /// </summary>
+    private readonly ServiceProvider _services;
+
+    /// <summary>
+    /// The listener that enables every instrument of the server's meter factory, or <see langword="null"/> when nobody
+    /// listens.
+    /// </summary>
+    private readonly MeterListener? _listener;
 
     /// <summary>
     /// Creates and starts the server with the default options.
@@ -40,17 +58,29 @@ internal sealed class ServerConnections
     }
 
     /// <summary>
-    /// Creates and starts the server.
+    /// Creates and starts the server, with .NET's meter factory, and with a listener when asked.
     /// </summary>
     /// <param name="configure">
     /// Changes the default options, or <see langword="null"/> to keep them.
     /// </param>
-    public ServerConnections(Action<MqttWireServerOptions>? configure)
+    /// <param name="listens">
+    /// Whether a <see cref="MeterListener"/> enables every instrument of the server's meter factory, before the server
+    /// starts; its callbacks do nothing with what they are given. <see langword="false"/> for a server whose
+    /// instruments nobody listens to.
+    /// </param>
+    public ServerConnections(Action<MqttWireServerOptions>? configure, bool listens = false)
     {
         MqttWireServerOptions options = new();
         configure?.Invoke(options);
+        _services = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        IMeterFactory factory = _services.GetRequiredService<IMeterFactory>();
         _server = new MqttWireServer(_handler, options, NullLogger<MqttWireServer>.Instance,
-            new FrozenTimeProvider(), ArrayPool<byte>.Shared);
+            new FrozenTimeProvider(), ArrayPool<byte>.Shared, pools: null, factory);
+        if (listens)
+        {
+            _listener = Listen(factory);
+        }
+
         _server.Start();
     }
 
@@ -76,7 +106,7 @@ internal sealed class ServerConnections
     /// <exception cref="InvalidOperationException">
     /// The server did not admit the connection before the call returned.
     /// </exception>
-    public MqttWireConnection Connect(string clientId) => Connect(clientId, out _);
+    public MqttWireConnection Connect(string clientId) => Connect(clientId, out DiscardingLink _);
 
     /// <summary>
     /// Connects a client and returns the server's connection for it, with the link it writes to, which can hold a
@@ -96,13 +126,126 @@ internal sealed class ServerConnections
     /// </exception>
     public MqttWireConnection Connect(string clientId, out DiscardingLink link)
     {
-        // An MQTT 5 CONNECT with a clean start, no keep-alive and no properties.
-        byte[] connect =
-        [
-            0x10, (byte)(13 + clientId.Length), 0x00, 0x04, (byte)'M', (byte)'Q', (byte)'T', (byte)'T', 0x05, 0x02,
-            0x00, 0x00, 0x00, 0x00, (byte)clientId.Length, .. System.Text.Encoding.ASCII.GetBytes(clientId),
-        ];
-        link = new DiscardingLink(connect);
+        link = new DiscardingLink(ConnectBytes(clientId));
+        return Admit(clientId, link);
+    }
+
+    /// <summary>
+    /// Connects a client and returns the server's connection for it, with the link that hands the server the bytes
+    /// the benchmark feeds it.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id, in ASCII and unique among the connections.
+    /// </param>
+    /// <param name="link">
+    /// The connection's link.
+    /// </param>
+    /// <returns>
+    /// The connection, open.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server did not admit the connection before the call returned.
+    /// </exception>
+    public MqttWireConnection Connect(string clientId, out FeedingLink link)
+    {
+        link = new FeedingLink(ConnectBytes(clientId));
+        return Admit(clientId, link);
+    }
+
+    /// <summary>
+    /// Gets the number of PUBLISH packets the handler has been given, over every connection: the sum of the counts
+    /// of the connections, each kept on an object of its own, so that connections read on different threads do not
+    /// write the same cache line.
+    /// </summary>
+    public long PublishesReceived
+    {
+        get
+        {
+            long sum = 0;
+            foreach (PublishCounter counter in _handler.Counters)
+            {
+                sum += Volatile.Read(ref counter.Count);
+            }
+
+            return sum;
+        }
+    }
+
+    /// <summary>
+    /// Ends every connection by aborting its link, then stops the listener and disposes the meter factory.
+    /// </summary>
+    public void Close()
+    {
+        foreach (IMqttLink link in _links)
+        {
+            link.Abort();
+        }
+
+        _listener?.Dispose();
+        _services.Dispose();
+    }
+
+    /// <summary>
+    /// Starts a listener that enables every instrument of a meter factory, those published already and those to come,
+    /// and is given each measurement and does nothing with it.
+    /// </summary>
+    /// <param name="factory">
+    /// The meter factory, whose meters have it as their <see cref="Meter.Scope"/>.
+    /// </param>
+    /// <returns>
+    /// The listener, started; the caller disposes it.
+    /// </returns>
+    private static MeterListener Listen(IMeterFactory factory)
+    {
+        MeterListener listener = new()
+        {
+            InstrumentPublished = (instrument, published) =>
+            {
+                if (ReferenceEquals(instrument.Meter.Scope, factory))
+                {
+                    published.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<int>(static (_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<long>(static (_, _, _, _) => { });
+        listener.SetMeasurementEventCallback<double>(static (_, _, _, _) => { });
+        listener.Start();
+        return listener;
+    }
+
+    /// <summary>
+    /// Builds an MQTT 5 CONNECT with a clean start, no keep-alive and no properties.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id, in ASCII.
+    /// </param>
+    /// <returns>
+    /// The bytes of the CONNECT.
+    /// </returns>
+    private static byte[] ConnectBytes(string clientId) =>
+    [
+        0x10, (byte)(13 + clientId.Length), 0x00, 0x04, (byte)'M', (byte)'Q', (byte)'T', (byte)'T', 0x05, 0x02,
+        0x00, 0x00, 0x00, 0x00, (byte)clientId.Length, .. System.Text.Encoding.ASCII.GetBytes(clientId),
+    ];
+
+    /// <summary>
+    /// Runs a connection over the link and returns the connection the handler admitted.
+    /// </summary>
+    /// <param name="clientId">
+    /// The client id, for the message of the exception.
+    /// </param>
+    /// <param name="link">
+    /// The link, which completes every read and write at once until its CONNECT has been read.
+    /// </param>
+    /// <returns>
+    /// The connection, open.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The server did not admit the connection before the call returned.
+    /// </exception>
+    private MqttWireConnection Admit(string clientId, IMqttLink link)
+    {
         _links.Add(link);
         int admitted = _handler.Admitted.Count;
 
@@ -114,19 +257,26 @@ internal sealed class ServerConnections
     }
 
     /// <summary>
-    /// Ends every connection by aborting its link.
+    /// The count of the publishes one connection has received, on an object of its own and padded to cache lines of
+    /// 64 bytes on both sides of the count, so that the counters of connections read on different threads never
+    /// share a line and counting costs the benchmark nothing in contention.
     /// </summary>
-    public void Close()
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private sealed class PublishCounter
     {
-        foreach (DiscardingLink link in _links)
-        {
-            link.Abort();
-        }
+        /// <summary>
+        /// The count; written by the thread that reads the connection, read by the benchmark once that thread is
+        /// done.
+        /// </summary>
+        [FieldOffset(64)]
+        public long Count;
     }
 
     /// <summary>
     /// A handler that lets every client in, keeps the connections, and is never asked anything else: the benchmarks
-    /// call the tables themselves.
+    /// call the tables themselves. Every connection carries a counter of its own, its <see cref="PublishCounter"/>, as
+    /// its state: the handler counts what a connection received there, and never on a line that two connections
+    /// share.
     /// </summary>
     private sealed class AcceptAll : IMqttWireHandler
     {
@@ -136,7 +286,12 @@ internal sealed class ServerConnections
         public List<MqttWireConnection> Admitted { get; } = [];
 
         /// <summary>
-        /// Accepts every client.
+        /// Gets the publish counters of the connections that were accepted, in order.
+        /// </summary>
+        public List<PublishCounter> Counters { get; } = [];
+
+        /// <summary>
+        /// Accepts every client, with a counter of its own as the connection's state.
         /// </summary>
         /// <param name="request">
         /// The CONNECT; not used.
@@ -147,8 +302,12 @@ internal sealed class ServerConnections
         /// <returns>
         /// The acceptance, completed.
         /// </returns>
-        public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(MqttConnectResult.Accept());
+        public ValueTask<MqttConnectResult> OnConnectAsync(MqttConnectRequest request, CancellationToken cancellationToken)
+        {
+            PublishCounter counter = new();
+            Counters.Add(counter);
+            return ValueTask.FromResult(MqttConnectResult.Accept(counter));
+        }
 
         /// <summary>
         /// Lets the connection in and keeps it.
@@ -200,7 +359,7 @@ internal sealed class ServerConnections
         }
 
         /// <summary>
-        /// Accepts and does nothing: no connection of a benchmark publishes through the server.
+        /// Counts the message on the connection's own counter and accepts it; nothing sends it on.
         /// </summary>
         /// <param name="connection">
         /// The publishing connection.
@@ -211,8 +370,12 @@ internal sealed class ServerConnections
         /// <returns>
         /// <see cref="MqttPublishResult.Accepted"/>.
         /// </returns>
-        public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish) =>
-            MqttPublishResult.Accepted;
+        public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish publish)
+        {
+            // The state of every connection here is the counter OnConnectAsync gave it, so the cast cannot fail.
+            ((PublishCounter)connection.State!).Count++;
+            return MqttPublishResult.Accepted;
+        }
 
         /// <summary>
         /// Does nothing.

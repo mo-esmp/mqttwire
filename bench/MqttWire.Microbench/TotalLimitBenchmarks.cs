@@ -86,7 +86,14 @@ public class TotalLimitBenchmarks
     public bool TotalLimit { get; set; }
 
     /// <summary>
-    /// Starts the server, with or without the limit, and connects the connections; checks that every message of each
+    /// Gets or sets a value indicating whether a listener enables every instrument of the server's meter (the design
+    /// of metrics, 9.2); without one the server has its meter and nobody listens.
+    /// </summary>
+    [Params(false, true)]
+    public bool Listener { get; set; }
+
+    /// <summary>
+    /// Starts the server, with or without the limit and the listener, and connects the connections; checks that every message of each
     /// benchmark is taken, since one that was not would pass for a fast one.
     /// </summary>
     /// <exception cref="InvalidOperationException">
@@ -96,7 +103,9 @@ public class TotalLimitBenchmarks
     public void Setup()
     {
         _topic = MqttTopic.Create("devices/benchmark/state");
-        _server = new ServerConnections(TotalLimit ? static options => options.MaxTotalOutgoingBytes = 1L << 30 : null);
+        _server = new ServerConnections(
+            TotalLimit ? static options => options.MaxTotalOutgoingBytes = 1L << 30 : null,
+            Listener);
         _held = _server.Connect("held", out _heldLink);
         _fanOut = new MqttWireConnection[FanOut];
         _fanOutLinks = new ServerConnections.DiscardingLink[FanOut];

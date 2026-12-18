@@ -60,7 +60,7 @@ public sealed class CloseCauseTests
 
     /// <summary>
     /// Proves that narrowing gives each cause the public reason the design says: itself for those the public enum
-    /// names, <see cref="MqttCloseReason.ConnectionLost"/> for a fault of the send path,
+    /// names, <see cref="MqttCloseReason.ConnectionLost"/> for a fault of the send path or of the run,
     /// <see cref="MqttCloseReason.OutgoingLimitPassed"/> for an eviction for the server's total, and nothing for the
     /// five ends before an admission.
     /// </summary>
@@ -89,10 +89,31 @@ public sealed class CloseCauseTests
             {
                 reason.ShouldBe(MqttCloseReason.TakenOver);
             }
+            else if (cause == CloseCause.RunFaulted)
+            {
+                reason.ShouldBe(MqttCloseReason.ConnectionLost);
+            }
             else if (!beforeAdmission)
             {
                 reason.ToString().ShouldBe(cause.ToString());
             }
         }
+    }
+
+    /// <summary>
+    /// Proves that a run that a bug ended keeps the session as a lost connection does.
+    /// </summary>
+    [Fact]
+    public void KeepsSession_RunFaulted_KeepsItAsALostConnectionDoes()
+    {
+        // Arrange
+        CloseCause cause = CloseCause.RunFaulted;
+
+        // Act
+        bool keeps = MqttWireConnection.KeepsSession(cause);
+
+        // Assert
+        keeps.ShouldBeTrue();
+        keeps.ShouldBe(MqttWireConnection.KeepsSession(CloseCause.ConnectionLost));
     }
 }

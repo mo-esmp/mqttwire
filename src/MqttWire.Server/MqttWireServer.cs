@@ -1,5 +1,6 @@
 ﻿using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
+using System.Diagnostics.Metrics;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -74,9 +75,12 @@ public sealed class MqttWireServer
     /// The pools of the queues and exchange records, or <see langword="null"/> for the server's own; given only by
     /// the tests of a pool that fails.
     /// </param>
+    /// <param name="meterFactory">
+    /// The factory the server's meter comes from, or <see langword="null"/> for a server without metrics.
+    /// </param>
     internal MqttWireServer(IMqttWireHandler handler, MqttWireServerOptions options, ILogger<MqttWireServer> logger,
-        TimeProvider time, ArrayPool<byte> pool, ServerPools? pools = null)
-        : this(options, logger, time, pool, pools) =>
+        TimeProvider time, ArrayPool<byte> pool, ServerPools? pools = null, IMeterFactory? meterFactory = null)
+        : this(options, logger, time, pool, pools, meterFactory) =>
         _handler = handler;
 
     /// <summary>
@@ -99,9 +103,12 @@ public sealed class MqttWireServer
     /// <param name="pool">
     /// The pool every buffer is rented from.
     /// </param>
+    /// <param name="meterFactory">
+    /// The factory the server's meter comes from, or <see langword="null"/> for a server without metrics.
+    /// </param>
     internal MqttWireServer(IServiceProvider services, MqttWireServerOptions options, ILogger<MqttWireServer> logger,
-        TimeProvider time, ArrayPool<byte> pool)
-        : this(options, logger, time, pool, pools: null) =>
+        TimeProvider time, ArrayPool<byte> pool, IMeterFactory? meterFactory = null)
+        : this(options, logger, time, pool, pools: null, meterFactory) =>
         _services = services;
 
     /// <summary>
@@ -122,8 +129,14 @@ public sealed class MqttWireServer
     /// <param name="pools">
     /// The pools of the queues and exchange records, or <see langword="null"/> for the server's own.
     /// </param>
+    /// <param name="meterFactory">
+    /// The factory the server's meter comes from, or <see langword="null"/> for a server without metrics.
+    /// </param>
+    /// <exception cref="Exception">
+    /// A listener threw when one of the server's instruments was published; no server is made.
+    /// </exception>
     private MqttWireServer(MqttWireServerOptions options, ILogger<MqttWireServer> logger, TimeProvider time,
-        ArrayPool<byte> pool, ServerPools? pools)
+        ArrayPool<byte> pool, ServerPools? pools, IMeterFactory? meterFactory)
     {
         Options = options;
         Logger = logger;
@@ -140,6 +153,7 @@ public sealed class MqttWireServer
         PartialPacketDeadlineLength = ToTimestampLength(ServerLimits.PartialPacketDeadline, time);
         WriteDeadlineLength = ToTimestampLength(ServerLimits.WriteDeadline, time);
         AcknowledgementDeadlineLength = ToTimestampLength(ServerLimits.AcknowledgementDeadline, time);
+        Metrics = meterFactory is null ? null : new ServerMetrics(meterFactory, Registry);
     }
 
     /// <summary>
@@ -200,6 +214,12 @@ public sealed class MqttWireServer
     /// Gets the connections: the slots the sweep walks and the client-id table.
     /// </summary>
     internal ConnectionRegistry Registry { get; } = new();
+
+    /// <summary>
+    /// Gets the server's meter and its instruments, or <see langword="null"/> for a server made without a meter
+    /// factory, which only the tests and the benchmarks make.
+    /// </summary>
+    internal ServerMetrics? Metrics { get; }
 
     /// <summary>
     /// Gets the pools of the objects a busy connection needs; an idle connection holds none of them.
@@ -369,6 +389,7 @@ public sealed class MqttWireServer
 
         if (sweepTimer is null)
         {
+            Metrics?.StopQueues();
             stopped.SetResult();
             return stopped.Task;
         }
@@ -384,8 +405,9 @@ public sealed class MqttWireServer
     }
 
     /// <summary>
-    /// The end of the stop: waits until no connection holds a slot, then disposes the sweep's timer and completes the
-    /// stop's task.
+    /// The end of the stop: waits until no connection holds a slot, then disposes the sweep's timer, sets the queues'
+    /// instruments to 0 for good (a sweep still running may finish after the dispose, and publishes nothing then), and
+    /// completes the stop's task.
     /// </summary>
     /// <param name="sweepTimer">
     /// The sweep's timer.
@@ -400,6 +422,7 @@ public sealed class MqttWireServer
     {
         await Registry.WhenEmptyAsync().ConfigureAwait(false);
         sweepTimer.Dispose();
+        Metrics?.StopQueues();
         stopped.SetResult();
     }
 
@@ -967,10 +990,22 @@ public sealed class MqttWireServer
     /// connection's check throws leaves it: a check does not throw, and should one all the same (a fault inside
     /// MqttWire), that connection is ended as a fault, logged with event 20, and the sweep goes on to the next. When
     /// it has walked every slot it records how long it took, in <see cref="LastSweepTicks"/>.
+    /// With metrics, it also measures the outgoing queues (the design of metrics, 6.4): it takes its number at its
+    /// start, asks once whether somebody listens, and if so adds up, without the connections' locks, what waits on
+    /// each connection that is still Active after its check (<see cref="MqttWireConnection.WaitingMessagesNow"/> and
+    /// <see cref="MqttWireConnection.QueuedBytesNow"/>, a figure below 0 counting as 0); a connection whose check threw
+    /// is not in the sums. At the end it publishes the sums, or that nobody listened, which
+    /// <see cref="ServerMetrics"/> keeps only if no later sweep has published already. Without a listener it reads
+    /// nothing more from a connection than without metrics.
     /// </summary>
     internal void Sweep()
     {
+        ServerMetrics? metrics = Metrics;
+        long sweep = metrics?.BeginSweep() ?? 0;
         long now = Time.GetTimestamp();
+        bool measuring = metrics is not null && metrics.MeasuresQueues;
+        long messages = 0;
+        long bytes = 0;
         ExpireAwaySessions(now);
         MqttWireConnection?[] slots = Registry.Slots;
         for (int i = 0; i < slots.Length; i++)
@@ -984,6 +1019,11 @@ public sealed class MqttWireServer
             try
             {
                 connection.CheckDeadlines(now);
+                if (measuring && connection.StateNow == ConnectionState.Active)
+                {
+                    messages += connection.WaitingMessagesNow;
+                    bytes += Math.Max(0, connection.QueuedBytesNow);
+                }
             }
             catch (Exception exception)
             {
@@ -992,6 +1032,19 @@ public sealed class MqttWireServer
         }
 
         Volatile.Write(ref _lastSweepTicks, Time.GetTimestamp() - now);
+        if (metrics is null)
+        {
+            return;
+        }
+
+        if (measuring)
+        {
+            metrics.PublishQueues(sweep, messages, bytes);
+        }
+        else
+        {
+            metrics.ForgetQueues(sweep);
+        }
     }
 
     /// <summary>
@@ -1119,8 +1172,7 @@ public sealed class MqttWireServer
 
                 session.TakeParked(out waiting, out _, out records);
                 session.TryEnd(cause);
-                Registry.RemoveAwayLocked(session);
-                Registry.RemoveFromTableLocked(session.Handle);
+                Registry.EndAwayLocked(session);
                 Registry.AddReportLocked();
             }
         }

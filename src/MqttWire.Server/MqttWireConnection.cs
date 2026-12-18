@@ -78,7 +78,11 @@ public sealed partial class MqttWireConnection
     /// <see cref="IMqttWireHandler.OnConnectAsync"/> has been cancelled, when it was; a timestamp of the server's
     /// clock, and 0 before the accept. The move to Closing never writes it, so a stamp written by a move that then
     /// lost its race is harmless, and a connection ended because its host's call did not come back still tells when
-    /// that call was cancelled.
+    /// that call was cancelled. From the admission on it is the time the CONNECT passed MqttWire's checks, whichever
+    /// came first, the host's answer or the cancellation: a cancellation that loses its exchange puts the old stamp
+    /// back in the hold of the send path's lock that the admission waits for, and when one wins but the answer comes
+    /// through all the same, the connect phase writes the CONNECT's time back before the admission. Nothing writes it
+    /// after the admission.
     /// </summary>
     private long _stateEnteredAt;
 
@@ -401,6 +405,17 @@ public sealed partial class MqttWireConnection
     /// cancelled, by the sweep or the stop, and the connect phase has not come back from the call.
     /// </summary>
     private bool IsHostCallCancelled => ReferenceEquals(Volatile.Read(ref _authentication), s_hostCallCancelled);
+
+    /// <summary>
+    /// Gets a value indicating whether the cancellation source of the Authenticating state is in its field now:
+    /// neither taken out by the connect phase, whose host has answered, nor replaced by the mark of a cancellation
+    /// (<see cref="s_hostCallCancelled"/>). It may change at any moment after it is read. Seen
+    /// <see langword="false"/> while a <see cref="CancelAuthentication"/> that read the source has not made its
+    /// exchange yet, it tells that the connect phase took the source out, so that exchange is sure to lose. Only the
+    /// tests read it.
+    /// </summary>
+    internal bool HoldsAuthenticationSourceNow =>
+        Volatile.Read(ref _authentication) is { } source && !ReferenceEquals(source, s_hostCallCancelled);
 
     /// <summary>
     /// Gets why the connection ended, recorded by the call that moved it to Closing; meaningless before. It is

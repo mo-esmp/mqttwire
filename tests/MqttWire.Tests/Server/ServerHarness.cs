@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Numerics;
 using Microsoft.AspNetCore.Http;
@@ -164,11 +165,14 @@ internal sealed class ServerHarness
     /// The pools of queues and exchange records, or <see langword="null"/> for the server's own; for the tests of a
     /// pool that fails.
     /// </param>
+    /// <param name="meters">
+    /// The factory the server's meter comes from, or <see langword="null"/> for a server without metrics.
+    /// </param>
     /// <returns>
     /// The harness.
     /// </returns>
     public static ServerHarness Create(Action<MqttWireServerOptions>? configure = null, ArrayPool<byte>? pool = null,
-        ServerPools? pools = null)
+        ServerPools? pools = null, IMeterFactory? meters = null)
     {
         MqttWireServerOptions options = new();
         configure?.Invoke(options);
@@ -183,7 +187,7 @@ internal sealed class ServerHarness
             ThrowingPool throwing => throwing.Inner,
             _ => Uncounted.Instance,
         };
-        MqttWireServer server = new(handler, options, log, timers, pool, pools);
+        MqttWireServer server = new(handler, options, log, timers, pool, pools, meters);
         server.Start();
         return new ServerHarness(server, handler, log, time, timers, counts);
     }
@@ -276,6 +280,21 @@ internal sealed class ServerHarness
             remaining -= step;
             AssertBounds();
         }
+    }
+
+    /// <summary>
+    /// Stops the server and waits, within the bound of <see cref="BoundedWaits"/>, until it has ended every connection
+    /// it holds, with the clock moved past the close deadline so that no connection waits for a peer that does not
+    /// answer. A test calls it so that it leaves no connection open behind it.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the server has stopped, and fails if the stop does not complete within the bound.
+    /// </returns>
+    public async Task StopAsync()
+    {
+        Task stop = Server.StopAsync();
+        Advance(ServerLimits.CloseDeadline);
+        await stop.Within("The server's stop");
     }
 
     /// <summary>

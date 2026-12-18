@@ -59,7 +59,14 @@ public class HeldWriteBenchmarks
     private MqttMessageProperties _properties;
 
     /// <summary>
-    /// Starts the server, connects the client and checks that every message of a batch is written.
+    /// Gets or sets a value indicating whether a listener enables every instrument of the server's meter (the design
+    /// of metrics, 9.2); without one the server has its meter and nobody listens.
+    /// </summary>
+    [Params(false, true)]
+    public bool Listener { get; set; }
+
+    /// <summary>
+    /// Starts the server, with or without the listener, connects the client and checks that every message of a batch is written.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// A message was not taken, or not written once the held write was released.
@@ -69,7 +76,7 @@ public class HeldWriteBenchmarks
     {
         _topic = MqttTopic.Create("devices/benchmark/state");
         _properties = MqttMessageProperties.Create(BenchPackets.Properties);
-        _server = new ServerConnections();
+        _server = new ServerConnections(configure: null, Listener);
         _connection = _server.Connect("held", out _link);
 
         // A batch that was not written would pass for a fast one.

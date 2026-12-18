@@ -71,10 +71,16 @@ public sealed class IdleCostTests
 
     /// <summary>
     /// Proves that 2,000 connected, idle connections whose host keeps no state cost at most 768 bytes each beyond the
-    /// test's own scaffolding.
+    /// test's own scaffolding, also on a server with a meter factory whose instruments a listener listens to (the
+    /// design of metrics, 9.1 item 9).
     /// </summary>
-    [Fact]
-    public void Connect_TwoThousandIdleConnections_KeepAtMost768BytesEach()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and a listener listens to its instruments.
+    /// </param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Connect_TwoThousandIdleConnections_KeepAtMost768BytesEach(bool metered)
     {
         // Arrange
         List<long> figures = [];
@@ -83,7 +89,7 @@ public sealed class IdleCostTests
         // Act
         for (int attempt = 0; attempt < MaxAttempts && smallest > MaxBytesPerConnection; attempt++)
         {
-            long perConnection = MeasureBytesPerConnection(afterActivity: false);
+            long perConnection = await MeasureBytesPerConnectionAsync(afterActivity: false, metered);
             figures.Add(perConnection);
             smallest = Math.Min(smallest, perConnection);
         }
@@ -124,7 +130,7 @@ public sealed class IdleCostTests
     /// keep, which is fixed, is not counted as the connections'; the next test bounds it.
     /// </summary>
     [Fact]
-    public void Activity_TwoThousandConnectionsHoldABurstAtOnceThenQuiet_KeepAtMost768BytesEach()
+    public async Task Activity_TwoThousandConnectionsHoldABurstAtOnceThenQuiet_KeepAtMost768BytesEach()
     {
         // Arrange
         List<long> figures = [];
@@ -133,7 +139,7 @@ public sealed class IdleCostTests
         // Act
         for (int attempt = 0; attempt < MaxAttempts && smallest > MaxBytesPerConnection; attempt++)
         {
-            long perConnection = MeasureBytesPerConnection(afterActivity: true);
+            long perConnection = await MeasureBytesPerConnectionAsync(afterActivity: true);
             figures.Add(perConnection);
             smallest = Math.Min(smallest, perConnection);
         }
@@ -213,13 +219,20 @@ public sealed class IdleCostTests
     /// connected, so that the server's pools are at their cap in every reading, and the 2,000 connections hold a
     /// burst at once before the last reading.
     /// </param>
+    /// <param name="metered">
+    /// Whether the server has a meter factory, whose instruments a <see cref="MeterCapture"/> listens to from before
+    /// the first reading to after the last; the factory and the capture are made before the server, and so are in
+    /// every reading.
+    /// </param>
     /// <returns>
     /// The bytes per connection beyond the scaffolding; at least the true cost, more when something else allocated
     /// between the readings.
     /// </returns>
-    private static long MeasureBytesPerConnection(bool afterActivity)
+    private static async Task<long> MeasureBytesPerConnectionAsync(bool afterActivity, bool metered = false)
     {
-        ServerHarness harness = ServerHarness.Create();
+        using TestMeterFactory? meters = metered ? new TestMeterFactory() : null;
+        using MeterCapture? capture = meters is null ? null : new MeterCapture(meters);
+        ServerHarness harness = ServerHarness.Create(meters: meters);
         harness.Handler.Connect = static (_, _) => ValueTask.FromResult(MqttConnectResult.Accept(state: null));
 
         // One connection first, so that what is created once (the JIT's work, the pool's buffers, the statics) is in
@@ -271,6 +284,7 @@ public sealed class IdleCostTests
         // above, each brings a set of its own (harness.Connect creates the link, the context and the test
         // connection). So the last step added 2,000 sets and 2,000 connections, and the first measured 2,000 sets.
         long scaffoldingBytes = scaffoldingAlone - empty;
+        await harness.StopAsync();
         return (withConnected - scaffoldingAlone - scaffoldingBytes) / Count;
     }
 

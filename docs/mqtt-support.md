@@ -593,8 +593,8 @@ options; a challenge the application could not answer is a failed attempt, and i
   sends one copy of a message for each subscription that matched it. A host with its own
   routing does the same for a client whose overlapping filters have identifiers. The client
   already reads several from a server that sends them in one PUBLISH.
-- **Metrics,** and a limit on how fast clients connect, which ASP.NET Core's rate limiter does
-  on the endpoint.
+- **A limit on how fast clients connect,** which ASP.NET Core's rate limiter does on the
+  endpoint.
 - **A QoS 1 message sent to another member of a group** when the member that took it ends its
   session before it acknowledged it, which MQTT says a server SHOULD do (4.8.2): the router keeps
   nothing of a message it handed over, and the server has no hook that hands a session's

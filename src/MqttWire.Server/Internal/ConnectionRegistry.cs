@@ -75,6 +75,17 @@ internal sealed class ConnectionRegistry
     private volatile bool _stopping;
 
     /// <summary>
+    /// The number of connections in the table less the away sessions, as <see cref="UpdateCurrentLocked"/> last
+    /// wrote it.
+    /// </summary>
+    private int _openNow;
+
+    /// <summary>
+    /// The number of away sessions, as <see cref="UpdateCurrentLocked"/> last wrote it.
+    /// </summary>
+    private int _awayNow;
+
+    /// <summary>
     /// Gets the lock that guards the slots and the table; admission runs inside it.
     /// </summary>
     public Lock Gate { get; } = new();
@@ -92,6 +103,22 @@ internal sealed class ConnectionRegistry
             }
         }
     }
+
+    /// <summary>
+    /// Gets the number of open connections: those in the client-id table less the away sessions. Read without the
+    /// lock, for a callback of an instrument; it is the number of the last change of the table or the away list.
+    /// </summary>
+    /// <remarks>
+    /// Every change of the table or the away list writes it once, after the change is whole: an away session that ends
+    /// leaves both in one step (<see cref="EndAwayLocked"/>), so no read sees it as an open connection.
+    /// </remarks>
+    public int OpenNow => Volatile.Read(ref _openNow);
+
+    /// <summary>
+    /// Gets the number of sessions whose client is away. Read without the lock, for a callback of an instrument; it
+    /// is the number of the last change of the away list.
+    /// </summary>
+    public int AwayNow => Volatile.Read(ref _awayNow);
 
     /// <summary>
     /// Gets a value indicating whether the server's stop has begun. Set under <see cref="Gate"/> by
@@ -151,11 +178,7 @@ internal sealed class ConnectionRegistry
     {
         lock (Gate)
         {
-            if (_table.TryGetValue(connection.ClientId, out MqttWireConnection? current)
-                && ReferenceEquals(current, connection))
-            {
-                _table.Remove(connection.ClientId);
-            }
+            RemoveFromTableLocked(connection);
         }
     }
 
@@ -169,10 +192,30 @@ internal sealed class ConnectionRegistry
     public void RemoveFromTableLocked(MqttWireConnection connection)
     {
         Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
-        if (_table.TryGetValue(connection.ClientId, out MqttWireConnection? current)
-            && ReferenceEquals(current, connection))
+        if (TakeOutOfTableLocked(connection))
         {
-            _table.Remove(connection.ClientId);
+            UpdateCurrentLocked();
+        }
+    }
+
+    /// <summary>
+    /// Ends an away session's place in the registry: it leaves the away list and its handle leaves the table, and only
+    /// then are <see cref="OpenNow"/> and <see cref="AwayNow"/> written, once. Written after each of the two, the open
+    /// connections would count it for a moment between them (the design of metrics, 6.2: its end changes only the
+    /// away sessions). It costs the same however many sessions are away, so the sweep or the stop that ends many at
+    /// once holds the lock for as many steps. The caller holds <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="session">
+    /// The session; what of it is not recorded is left as it is.
+    /// </param>
+    public void EndAwayLocked(ServerSession session)
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        bool wasAway = TakeOutOfAwayLocked(session);
+        bool wasInTable = TakeOutOfTableLocked(session.Handle);
+        if (wasAway || wasInTable)
+        {
+            UpdateCurrentLocked();
         }
     }
 
@@ -188,13 +231,13 @@ internal sealed class ConnectionRegistry
         List<ServerSession> away = _away ??= [];
         session.AwayIndex = away.Count;
         away.Add(session);
+        UpdateCurrentLocked();
     }
 
     /// <summary>
-    /// Forgets a session that was away: its client came back, or it ended. The caller holds <see cref="Gate"/>. The
-    /// last session takes its place, found by <see cref="ServerSession.AwayIndex"/>, so a removal costs the same
-    /// however many sessions are away, and the sweep or the stop that ends many at once holds the lock for as many
-    /// steps.
+    /// Forgets a session that was away because its client came back; its handle stays in the table, so the open
+    /// connections count it again. A session that ends leaves with <see cref="EndAwayLocked"/>. The caller holds
+    /// <see cref="Gate"/>.
     /// </summary>
     /// <param name="session">
     /// The session; one that is not recorded changes nothing.
@@ -202,18 +245,10 @@ internal sealed class ConnectionRegistry
     public void RemoveAwayLocked(ServerSession session)
     {
         Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
-        int index = session.AwayIndex;
-        if (_away is not { } away || index < 0)
+        if (TakeOutOfAwayLocked(session))
         {
-            return;
+            UpdateCurrentLocked();
         }
-
-        // In no order, so the last takes its place and nothing moves.
-        ServerSession last = away[^1];
-        away[index] = last;
-        last.AwayIndex = index;
-        away.RemoveAt(away.Count - 1);
-        session.AwayIndex = -1;
     }
 
     /// <summary>
@@ -386,6 +421,7 @@ internal sealed class ConnectionRegistry
     {
         Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
         _table[connection.ClientId] = connection;
+        UpdateCurrentLocked();
     }
 
     /// <summary>
@@ -427,6 +463,71 @@ internal sealed class ConnectionRegistry
             _empty ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             return _empty.Task;
         }
+    }
+
+    /// <summary>
+    /// Removes a connection's table entry when the entry is this connection, without writing <see cref="OpenNow"/>.
+    /// The caller holds <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="connection">
+    /// The connection.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the entry was removed; <see langword="false"/> when the table had another
+    /// connection, or none, for its client id, and nothing changed.
+    /// </returns>
+    private bool TakeOutOfTableLocked(MqttWireConnection connection)
+    {
+        if (!_table.TryGetValue(connection.ClientId, out MqttWireConnection? current)
+            || !ReferenceEquals(current, connection))
+        {
+            return false;
+        }
+
+        _table.Remove(connection.ClientId);
+        return true;
+    }
+
+    /// <summary>
+    /// Removes a session from the away list, without writing <see cref="OpenNow"/> and <see cref="AwayNow"/>. The last
+    /// session takes its place, found by <see cref="ServerSession.AwayIndex"/>, so a removal costs the same however
+    /// many sessions are away. The caller holds <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="session">
+    /// The session.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when it was removed; <see langword="false"/> when it was not in the list, and nothing
+    /// changed.
+    /// </returns>
+    private bool TakeOutOfAwayLocked(ServerSession session)
+    {
+        int index = session.AwayIndex;
+        if (_away is not { } away || index < 0)
+        {
+            return false;
+        }
+
+        // In no order, so the last takes its place and nothing moves.
+        ServerSession last = away[^1];
+        away[index] = last;
+        last.AwayIndex = index;
+        away.RemoveAt(away.Count - 1);
+        session.AwayIndex = -1;
+        return true;
+    }
+
+    /// <summary>
+    /// Writes <see cref="OpenNow"/> and <see cref="AwayNow"/> after a change of the table or the away list. The caller
+    /// holds <see cref="Gate"/>; the away list may change while its caller also holds a session's lock, and this takes
+    /// no further lock.
+    /// </summary>
+    private void UpdateCurrentLocked()
+    {
+        Debug.Assert(Gate.IsHeldByCurrentThread, "The caller holds the gate.");
+        int away = _away?.Count ?? 0;
+        Volatile.Write(ref _openNow, _table.Count - away);
+        Volatile.Write(ref _awayNow, away);
     }
 
     /// <summary>

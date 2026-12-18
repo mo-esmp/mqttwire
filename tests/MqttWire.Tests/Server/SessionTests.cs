@@ -449,6 +449,29 @@ public sealed class SessionTests
     }
 
     /// <summary>
+    /// Proves that a run that a bug ended keeps the session the CONNECT asked for, as a lost connection does, and
+    /// that no <c>OnClosed</c> is called.
+    /// </summary>
+    /// <returns>
+    /// A task that completes with the test.
+    /// </returns>
+    [Fact]
+    public async Task RunFaults_WithASession_KeepsIt()
+    {
+        // Arrange
+        ServerHarness harness = CreateHarness();
+        TestConnection first = ConnectWithSession(harness, cleanStart: true);
+
+        // Act
+        first.Link.FailReads(new InvalidOperationException("A bug."));
+        await first.RunEnded();
+
+        // Assert
+        harness.ClosedCalls().ShouldBeEmpty();
+        harness.Server.Registry.AwayCount.ShouldBe(1);
+    }
+
+    /// <summary>
     /// Proves that a plain DISCONNECT keeps the session the CONNECT asked for.
     /// </summary>
     /// <returns>

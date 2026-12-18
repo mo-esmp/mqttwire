@@ -421,7 +421,8 @@ public sealed partial class MqttWireConnection
 
         // Stamped before the move, so a sweep never sees Authenticating with the accept's stamp. Should the move
         // lose to the connect deadline, the stamp is unused: Closing is measured from its own.
-        Volatile.Write(ref _stateEnteredAt, _server.Time.GetTimestamp());
+        long connected = _server.Time.GetTimestamp();
+        Volatile.Write(ref _stateEnteredAt, connected);
         if (Interlocked.CompareExchange(ref _state, ConnectionState.Authenticating, ConnectionState.Accepted)
             != ConnectionState.Accepted)
         {
@@ -442,6 +443,11 @@ public sealed partial class MqttWireConnection
             if (!result.IsContinue)
             {
                 ReleaseAuthentication();
+
+                // A cancellation that won its exchange left its own time, and the answer came through before the token
+                // was cancelled: the CONNECT's time is put back before the admission, which nothing writes after. The
+                // write is unconditional on purpose: when no cancellation won, it writes the value already there.
+                Volatile.Write(ref _stateEnteredAt, connected);
                 return EndAuthentication(request, result) ? result : null;
             }
 

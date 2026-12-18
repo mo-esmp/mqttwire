@@ -150,6 +150,15 @@ app.UseRateLimiter();
 app.MapMqttWire("/mqtt").RequireRateLimiting("mqtt");
 ```
 
+## Metrics
+
+The server reports its open connections, the sessions of clients that are away, how
+connections end and why they are refused, the messages and bytes in and out, and what waits to
+be written, through one meter, `MqttWire.Server`. `AddMqttWireServer` registers the meter
+factory it comes from; add the meter by name to what collects your metrics. Nothing is counted
+until somebody listens. [The metrics page](metrics.md) lists the instruments and their tags, and
+says how to read them.
+
 ## Properties: a request and its answer
 
 A publish carries properties beside its payload: the Payload Format Indicator, Content Type,

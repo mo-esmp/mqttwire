@@ -53,6 +53,10 @@ internal static class RunRole
     /// Whether the server keeps sessions and every MQTT connection asks for one, which the churn ends with a
     /// Session Expiry Interval of 0.
     /// </param>
+    /// <param name="metrics">
+    /// Whether every server process runs with a listener that enables every instrument of MqttWire's meter
+    /// (<see cref="ServerRole.RunAsync"/>).
+    /// </param>
     /// <param name="dumps">
     /// A folder for heap dumps of MqttWire's server, idle and after activity, at both counts, taken with
     /// <c>dotnet-gcdump</c>, which must be installed; or <see langword="null"/> for none. Whether taking a dump
@@ -64,7 +68,7 @@ internal static class RunRole
     /// the run is inconclusive because the floor or MqttWire's idle state was measured while its heap was still
     /// moving.
     /// </returns>
-    public static async Task<int> RunAsync(int smallCount, int largeCount, bool tls, bool session, string? dumps)
+    public static async Task<int> RunAsync(int smallCount, int largeCount, bool tls, bool session, bool metrics, string? dumps)
     {
         // 64-bit, so that four times a large small count cannot wrap around.
         if (smallCount <= 0 || largeCount < 4L * smallCount)
@@ -76,19 +80,20 @@ internal static class RunRole
         }
 
         Stopwatch watch = Stopwatch.StartNew();
-        Log($"Idle-memory benchmark: {smallCount:N0} and {largeCount:N0} connections{(tls ? ", TLS" : string.Empty)}{(session ? ", with sessions" : string.Empty)}.");
+        Log($"Idle-memory benchmark: {smallCount:N0} and {largeCount:N0} connections{(tls ? ", TLS" : string.Empty)}{(session ? ", with sessions" : string.Empty)}{(metrics ? ", with a metrics listener" : string.Empty)}.");
         if (dumps is not null)
         {
             Directory.CreateDirectory(dumps);
             Log($"Heap dumps go to {Path.GetFullPath(dumps)}; a dump taken between two states may change the later ones.");
         }
 
-        Measurement floorSmall = (await MeasureTargetAsync(ServerRole.FloorPath, smallCount, tls, session, dumps: null))[0];
-        Measurement floorLarge = (await MeasureTargetAsync(ServerRole.FloorPath, largeCount, tls, session, dumps: null))[0];
-        Measurement[] trafficSmall = await MeasureTargetAsync(ServerRole.TrafficPath, smallCount, tls, session, dumps: null);
-        Measurement[] trafficLarge = await MeasureTargetAsync(ServerRole.TrafficPath, largeCount, tls, session, dumps: null);
-        Measurement[] small = await MeasureTargetAsync(ServerRole.MqttPath, smallCount, tls, session, dumps);
-        Measurement[] large = await MeasureTargetAsync(ServerRole.MqttPath, largeCount, tls, session, dumps);
+        Measurement floorSmall = (await MeasureTargetAsync(ServerRole.FloorPath, smallCount, tls, session, metrics, dumps: null))[0];
+        Measurement floorLarge = (await MeasureTargetAsync(ServerRole.FloorPath, largeCount, tls, session, metrics, dumps: null))[0];
+        Measurement[] trafficSmall = await MeasureTargetAsync(ServerRole.TrafficPath, smallCount, tls, session, metrics, dumps: null);
+        Measurement[] trafficLarge = await MeasureTargetAsync(ServerRole.TrafficPath, largeCount, tls, session, metrics, dumps: null);
+        Measurement[] small = await MeasureTargetAsync(ServerRole.MqttPath, smallCount, tls, session, metrics, dumps);
+        // The sweeps are timed at the large count, the one the report gives.
+        Measurement[] large = await MeasureTargetAsync(ServerRole.MqttPath, largeCount, tls, session, metrics, dumps, timeSweeps: true);
 
         string report = Figures.Report(smallCount, largeCount,
             new State("Floor, idle", floorSmall, floorLarge),
@@ -126,9 +131,15 @@ internal static class RunRole
     /// Whether the server keeps sessions and every MQTT connection asks for one, which the churn ends with a
     /// Session Expiry Interval of 0.
     /// </param>
+    /// <param name="metrics">
+    /// Whether the server runs with a listener that enables every instrument of MqttWire's meter.
+    /// </param>
     /// <param name="dumps">
     /// A folder for heap dumps of the server after its idle and its after-activity measurement, or
     /// <see langword="null"/> for none.
+    /// </param>
+    /// <param name="timeSweeps">
+    /// Whether to time many sweeps of MqttWire's server, idle and after activity; only for MqttWire's endpoint.
     /// </param>
     /// <returns>
     /// For the floor, one measurement: idle. For the traffic floor, two: idle and after activity. For MqttWire,
@@ -138,7 +149,8 @@ internal static class RunRole
     /// The server did not start, did not hold exactly <paramref name="count"/> connections when it was measured,
     /// or something else happened than the benchmark expects.
     /// </exception>
-    private static async Task<Measurement[]> MeasureTargetAsync(string path, int count, bool tls, bool session, string? dumps)
+    private static async Task<Measurement[]> MeasureTargetAsync(string path, int count, bool tls, bool session, bool metrics,
+        string? dumps, bool timeSweeps = false)
     {
         EndpointKind kind = path switch
         {
@@ -153,7 +165,7 @@ internal static class RunRole
             _ => "the floor",
         };
         await WaitForPortsAsync(count);
-        using Process server = StartServer(tls, session, out Task<int> listening);
+        using Process server = StartServer(tls, session, metrics, out Task<int> listening);
         IdleClients? clients = null;
         try
         {
@@ -164,7 +176,7 @@ internal static class RunRole
 
             await clients.OpenAsync(count);
             Log($"{target}, {count:N0}: connected.");
-            List<Measurement> measurements = [await MeasureAsync(http, clients, count, $"{target}, {count:N0}, idle")];
+            List<Measurement> measurements = [await MeasureAsync(http, clients, count, $"{target}, {count:N0}, idle", timeSweeps: timeSweeps)];
             await DumpAsync(server, dumps, string.Create(CultureInfo.InvariantCulture, $"idle-{count}"));
             if (kind == EndpointKind.Traffic)
             {
@@ -174,7 +186,7 @@ internal static class RunRole
                     response.EnsureSuccessStatusCode();
                     return await response.Content.ReadFromJsonAsync<int>();
                 });
-                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity"));
+                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity", timeSweeps: false));
             }
 
             if (kind == EndpointKind.Mqtt)
@@ -186,14 +198,14 @@ internal static class RunRole
                     response.EnsureSuccessStatusCode();
                     return await response.Content.ReadFromJsonAsync<int>();
                 });
-                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity"));
+                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after activity", timeSweeps: timeSweeps));
                 await DumpAsync(server, dumps, string.Create(CultureInfo.InvariantCulture, $"after-activity-{count}"));
 
                 await clients.CloseAsync();
                 await WaitForNoConnectionAsync(http);
                 await WaitForPortsAsync(count);
                 await clients.OpenAsync(count);
-                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after churn"));
+                measurements.Add(await MeasureAsync(http, clients, count, $"{target}, {count:N0}, after churn", timeSweeps: false));
             }
 
             return [.. measurements];
@@ -215,8 +227,14 @@ internal static class RunRole
     /// <summary>
     /// Measures the server in its present state: pings the connections so that none is dropped as silent, leaves
     /// the server quiet for two sweeps, reads how long the last of them took, then reads the server's measurement
-    /// until two in a row agree.
+    /// until two in a row agree. Then, if asked, it times many sweeps (<c>/time-sweeps</c>).
     /// </summary>
+    /// <remarks>
+    /// The sweeps are timed after the heap of this state has been measured, so they cannot change it. They allocate
+    /// nothing: the server measures what its thread allocated while it ran them, and this method ends the run with an
+    /// exception should it be anything. What the request itself allocates is garbage by the time the next state is
+    /// measured, after two full collections.
+    /// </remarks>
     /// <param name="http">
     /// The client for the server's endpoints.
     /// </param>
@@ -229,13 +247,17 @@ internal static class RunRole
     /// <param name="what">
     /// What is measured, for the log.
     /// </param>
+    /// <param name="timeSweeps">
+    /// Whether to time many sweeps after the heap has been measured.
+    /// </param>
     /// <returns>
-    /// The last measurement.
+    /// The last measurement, with the timed sweeps when there are any.
     /// </returns>
     /// <exception cref="InvalidOperationException">
-    /// The server does not hold exactly <paramref name="count"/> connections.
+    /// The server does not hold exactly <paramref name="count"/> connections, or the timed sweeps allocated.
     /// </exception>
-    private static async Task<Measurement> MeasureAsync(HttpClient http, IdleClients clients, int count, string what)
+    private static async Task<Measurement> MeasureAsync(HttpClient http, IdleClients clients, int count, string what,
+        bool timeSweeps)
     {
         await clients.PingAsync();
         await Task.Delay(s_quiet);
@@ -268,7 +290,23 @@ internal static class RunRole
 
         Log($"{what}: {previous.LiveManagedBytes:N0} live managed bytes, working set {previous.WorkingSetBytes:N0}, "
             + $"last sweep {previous.LastSweepMicroseconds:N0} µs{(settled ? string.Empty : " (the heap was still moving)")}.");
-        return previous;
+        if (!timeSweeps)
+        {
+            return previous;
+        }
+
+        using HttpResponseMessage response = await http.PostAsync("/time-sweeps", content: null);
+        response.EnsureSuccessStatusCode();
+        SweepTimes sweeps = await response.Content.ReadFromJsonAsync<SweepTimes>();
+        Log(string.Create(CultureInfo.InvariantCulture,
+            $"{what}: {sweeps.Count} timed sweeps after {ServerRole.WarmUpSweeps}, in {ServerRole.SweepBlocks} blocks: median of the blocks {sweeps.MedianMicroseconds:F1} µs, of all {sweeps.MedianOfAllMicroseconds:F1} µs, range {sweeps.MinMicroseconds:F1} to {sweeps.MaxMicroseconds:F1} µs, {sweeps.AllocatedBytes} bytes allocated."));
+        if (sweeps.AllocatedBytes != 0)
+        {
+            throw new InvalidOperationException(
+                $"{what}: the timed sweeps allocated {sweeps.AllocatedBytes} bytes, which a later heap figure could hold.");
+        }
+
+        return previous with { Sweeps = sweeps };
     }
 
     /// <summary>
@@ -369,6 +407,9 @@ internal static class RunRole
     /// <param name="session">
     /// Whether the server keeps sessions.
     /// </param>
+    /// <param name="metrics">
+    /// Whether the server runs with a listener that enables every instrument of MqttWire's meter.
+    /// </param>
     /// <param name="listening">
     /// Completes with the port once the server has printed its <c>LISTENING</c> line; fails when the process
     /// ends without it.
@@ -376,7 +417,7 @@ internal static class RunRole
     /// <returns>
     /// The server's process, for the caller to end.
     /// </returns>
-    private static Process StartServer(bool tls, bool session, out Task<int> listening)
+    private static Process StartServer(bool tls, bool session, bool metrics, out Task<int> listening)
     {
         string program = Environment.ProcessPath
             ?? throw new InvalidOperationException("The path of this process is not known.");
@@ -399,6 +440,11 @@ internal static class RunRole
         if (session)
         {
             start.ArgumentList.Add("--session");
+        }
+
+        if (metrics)
+        {
+            start.ArgumentList.Add("--metrics");
         }
 
         Process server = Process.Start(start)

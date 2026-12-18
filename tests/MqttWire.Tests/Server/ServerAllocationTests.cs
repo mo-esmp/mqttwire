@@ -1,5 +1,6 @@
 ﻿using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Reflection;
 using MqttWire.Server;
 using MqttWire.Server.Internal;
@@ -14,10 +15,13 @@ namespace MqttWire.Tests.Server;
 /// receiving PINGREQ and PUBLISH at QoS 0, 1 and 2 with their answers, <c>TrySend</c> at QoS 0, a QoS 1 exchange, a
 /// large payload written in pieces, deliveries and answers that wait behind a held write, a delivery that waits for
 /// the client's window, the same sends over a link that leaves every write pending, the sweep over a thousand
-/// connections, and a router's publishes, retained messages and subscribes. Each test runs its work
+/// connections, and a router's publishes, retained messages and subscribes. The paths that count a metric are measured
+/// also on a server with a meter factory, with and without a listener (the design of metrics, 9.1 item 8), as are the
+/// recording of an end and of a refusal, and a collection. Each test runs its work
 /// <see cref="Iterations"/> times as a warm-up, so that every buffer, pool and queue has reached its size and the JIT
-/// has done its work, then measures <see cref="Iterations"/> more as the difference of two readings of the allocated
-/// bytes of the current thread.
+/// has done its work, then measures <see cref="Iterations"/> more in <see cref="MeasuredRounds"/> rounds, each the
+/// difference of two readings of the allocated bytes of the current thread, and takes the smallest round for all of
+/// them (<see cref="LeastAllocated"/>).
 /// </summary>
 /// <remarks>
 /// All measured work runs on the test thread and completes synchronously: the in-memory link runs the read loop
@@ -42,6 +46,16 @@ public sealed class ServerAllocationTests
     private const int Iterations = 1_000;
 
     /// <summary>
+    /// The number of rounds the measured iterations are split into, each read on its own.
+    /// </summary>
+    private const int MeasuredRounds = 5;
+
+    /// <summary>
+    /// The iterations of one measured round.
+    /// </summary>
+    private const int RoundIterations = Iterations / MeasuredRounds;
+
+    /// <summary>
     /// How many deliveries wait behind one held write: at most the queue capacity the server's pool keeps, so that
     /// the queue goes back to the pool and is reused.
     /// </summary>
@@ -57,6 +71,19 @@ public sealed class ServerAllocationTests
     /// The number of connections the sweep walks.
     /// </summary>
     private const int Connections = 1_000;
+
+    /// <summary>
+    /// The most rounds in which <see cref="Collect_OneConnectionOrAThousand_AllocatesTheSame"/> measures the
+    /// collections of its two servers.
+    /// </summary>
+    private const int MaxCollectRounds = 5;
+
+    /// <summary>
+    /// The number of measurements one collection of every instrument of the server gives: one each for the open
+    /// connections, the away sessions and the two of the queues, and two each, received and sent, for the messages
+    /// and the bytes.
+    /// </summary>
+    private const int MeasurementsPerCollection = 8;
 
     /// <summary>
     /// The payload of the large delivery, written in pieces from the host's memory.
@@ -102,25 +129,35 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat(ClientPackets.PingResp, Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PingReq);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PingReq, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
         connection.Run.IsCompleted.ShouldBeFalse();
     }
 
     /// <summary>
     /// Proves receiving a QoS 0 PUBLISH and handing it to the host's <c>OnPublish</c> allocates nothing in an
-    /// optimized build: the packet is decoded in place in the pooled read buffer, and nothing is written back.
+    /// optimized build: the packet is decoded in place in the pooled read buffer, and nothing is written back; nor
+    /// does counting it and its bytes, with or without a listener.
     /// </summary>
-    [Fact]
-    public void Receive_PublishQoS0ToTheHost_AllocatesNothing()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter; the test then
+    /// checks, through a collection, that the server counted.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Receive_PublishQoS0ToTheHost_AllocatesNothing(bool metered, bool listening)
     {
         // Arrange
-        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        using MetricsSetup metrics = new(metered, listening);
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null, meters: metrics.Factory);
         int messages = 0;
         harness.Handler.Publish = (_, in _) =>
         {
@@ -131,14 +168,18 @@ public sealed class ServerAllocationTests
         DeliverEach(link, ClientPackets.PublishQoS0);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS0);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS0, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         messages.ShouldBe(2 * Iterations);
         link.TakeWritten().ShouldBeEmpty();
+        if (listening)
+        {
+            CountedMessages(metrics, "receive").ShouldBe(2 * Iterations);
+        }
+
+        await harness.StopAsync();
     }
 
     /// <summary>
@@ -162,12 +203,10 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat(ClientPackets.PubAck1, Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS1);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS1, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         messages.ShouldBe(2 * Iterations);
         link.TakeWritten().ShouldBe(expected);
     }
@@ -194,12 +233,10 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat([.. ClientPackets.PubRec7, .. ClientPackets.PubComp7], Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        ExchangeQoS2(link);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => ExchangeQoS2(link, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         messages.ShouldBe(2 * Iterations);
         link.TakeWritten().ShouldBe(expected);
         server.GetCounts().HoldsRecords.ShouldBeFalse();
@@ -207,26 +244,43 @@ public sealed class ServerAllocationTests
 
     /// <summary>
     /// Proves a QoS 0 <c>TrySend</c> on a socket that takes every write at once allocates nothing in an optimized
-    /// build: the caller encodes the PUBLISH into a pooled buffer, writes it, and returns the buffer before it returns.
+    /// build: the caller encodes the PUBLISH into a pooled buffer, writes it, and returns the buffer before it returns;
+    /// nor does counting it and its bytes, with or without a listener.
     /// </summary>
-    [Fact]
-    public void TrySend_QoS0OnAnOpenSocket_AllocatesNothing()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter; the test then
+    /// checks, through a collection, that the server counted.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TrySend_QoS0OnAnOpenSocket_AllocatesNothing(bool metered, bool listening)
     {
         // Arrange
-        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        using MetricsSetup metrics = new(metered, listening);
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) =
+            Connect(connect: null, meters: metrics.Factory);
         MemoryLink link = connection.Link;
         SendEach(server, s_hi, MqttQoS.AtMostOnce);
         link.TakeWritten();
         byte[] expected = Repeat(ClientPackets.PublishQoS0, Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SendEach(server, s_hi, MqttQoS.AtMostOnce);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SendEach(server, s_hi, MqttQoS.AtMostOnce, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
+        if (listening)
+        {
+            CountedMessages(metrics, "transmit").ShouldBe(2 * Iterations);
+        }
+
+        await harness.StopAsync();
     }
 
     /// <summary>
@@ -246,12 +300,11 @@ public sealed class ServerAllocationTests
             .SelectMany(static identifier => ServerPackets.Delivery(MqttQoS.AtLeastOnce, (ushort)identifier, "hi"u8))];
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        ExchangeQoS1(server, link, pubAcks, first: Iterations);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(round =>
+            ExchangeQoS1(server, link, pubAcks, first: Iterations + (round * RoundIterations), RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
         server.GetCounts().HoldsRecords.ShouldBeFalse();
     }
@@ -260,13 +313,26 @@ public sealed class ServerAllocationTests
     /// Proves a delivery of 200,000 bytes, written as a header and then in pieces of at most 64 KiB straight from the
     /// host's memory, with every write completing at once, allocates nothing in an optimized build: the header's
     /// buffer is pooled and no copy of the payload is made. The first delivery's bytes are checked whole; the link
-    /// then only counts the writes, five for each delivery.
+    /// then only counts the writes, five for each delivery. Counting the message once and the bytes of each piece
+    /// allocates nothing either, with or without a listener.
     /// </summary>
-    [Fact]
-    public void TrySend_LargePayloadInPieces_AllocatesNothing()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter; the test then
+    /// checks, through a collection, that the server counted.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TrySend_LargePayloadInPieces_AllocatesNothing(bool metered, bool listening)
     {
         // Arrange
-        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        using MetricsSetup metrics = new(metered, listening);
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) =
+            Connect(connect: null, meters: metrics.Factory);
         MemoryLink link = connection.Link;
         byte[] payload = ServerPackets.Letters('x', LargePayloadLength);
         server.TrySend(ServerHarness.Topic, payload, MqttQoS.AtMostOnce).ShouldBe(MqttSendResult.Taken);
@@ -276,14 +342,18 @@ public sealed class ServerAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SendEach(server, payload, MqttQoS.AtMostOnce);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SendEach(server, payload, MqttQoS.AtMostOnce, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         (link.WriteCount - writesBefore).ShouldBe(LargeDeliveryWrites * Iterations);
         server.GetCounts().IsWriting.ShouldBeFalse();
+        if (listening)
+        {
+            CountedMessages(metrics, "transmit").ShouldBe(1 + (2 * Iterations));
+        }
+
+        await harness.StopAsync();
     }
 
     /// <summary>
@@ -291,25 +361,44 @@ public sealed class ServerAllocationTests
     /// exists: the queue of waiting deliveries comes from the server's pool and goes back to it when it has been
     /// drained, so adding to it allocates nothing. Each hold of 50 deliveries is started and released outside the
     /// measurement, since the link gives the write it holds a task of its own; the 1,000 measured sends are the sum
-    /// of the measurements of each hold.
+    /// of the measurements of each hold. With a meter factory, with or without a listener, it is the same.
     /// </summary>
-    [Fact]
-    public void TrySend_BehindAHeldWrite_AllocatesNothingOnceTheQueueExists()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter; the test then
+    /// checks, through a collection, that the server counted.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TrySend_BehindAHeldWrite_AllocatesNothingOnceTheQueueExists(bool metered, bool listening)
     {
         // Arrange
-        (_, TestConnection connection, MqttWireConnection server) = Connect(connect: null);
+        using MetricsSetup metrics = new(metered, listening);
+        (ServerHarness harness, TestConnection connection, MqttWireConnection server) =
+            Connect(connect: null, meters: metrics.Factory);
         MemoryLink link = connection.Link;
         byte[] expected = Repeat(ClientPackets.PublishQoS0, (DeliveriesPerHold + 1) * (Iterations / DeliveriesPerHold));
         SendBehindHeldWrites(connection, server);
         link.TakeWritten();
 
         // Act
-        long allocated = SendBehindHeldWrites(connection, server);
+        long allocated = LeastMeasured(_ => SendBehindHeldWrites(connection, server, count: RoundIterations));
 
         // Assert
         AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
         server.GetCounts().WaitingDeliveries.ShouldBe(0);
+        if (listening)
+        {
+            CountedMessages(metrics, "transmit")
+                .ShouldBe(2 * (DeliveriesPerHold + 1) * (Iterations / DeliveriesPerHold));
+        }
+
+        await harness.StopAsync();
     }
 
     /// <summary>
@@ -329,12 +418,10 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat(ClientPackets.PublishQoS0, Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SendEach(server, s_hi, MqttQoS.AtMostOnce);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SendEach(server, s_hi, MqttQoS.AtMostOnce, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
         harness.Server.OutgoingBudget.ShouldNotBeNull().Total.ShouldBe(0);
     }
@@ -356,7 +443,7 @@ public sealed class ServerAllocationTests
         link.TakeWritten();
 
         // Act
-        long allocated = SendBehindHeldWrites(connection, server);
+        long allocated = LeastMeasured(_ => SendBehindHeldWrites(connection, server, count: RoundIterations));
 
         // Assert
         AssertNothingAllocated(allocated);
@@ -388,7 +475,7 @@ public sealed class ServerAllocationTests
         link.TakeWritten();
 
         // Act
-        long allocated = AnswerBehindHeldWrites(connection, server);
+        long allocated = LeastMeasured(_ => AnswerBehindHeldWrites(connection, server, RoundIterations));
 
         // Assert
         AssertNothingAllocated(allocated);
@@ -417,12 +504,11 @@ public sealed class ServerAllocationTests
             .SelectMany(static identifier => ServerPackets.Delivery(MqttQoS.AtLeastOnce, (ushort)identifier, "hi"u8))];
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        ReleaseByTheWindowEach(server, link, pubAcks, first: 2 * Iterations);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(round => ReleaseByTheWindowEach(
+            server, link, pubAcks, first: (2 * Iterations) + (2 * round * RoundIterations), RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
         server.GetCounts().HoldsRecords.ShouldBeFalse();
     }
@@ -446,12 +532,10 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat(ClientPackets.PublishQoS0, 2 * Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SendPendingEach(server, link);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SendPendingEach(server, link, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
         link.IsWritePending.ShouldBeFalse();
         server.GetCounts().ShouldBe(ServerHarness.Idle);
@@ -476,12 +560,11 @@ public sealed class ServerAllocationTests
             .SelectMany(static identifier => ServerPackets.Delivery(MqttQoS.AtLeastOnce, (ushort)identifier, "hi"u8))];
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        ExchangeQoS1Pending(server, link, pubAcks, first: Iterations);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(round =>
+            ExchangeQoS1Pending(server, link, pubAcks, first: Iterations + (round * RoundIterations), RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
         server.GetCounts().ShouldBe(ServerHarness.Idle);
     }
@@ -508,35 +591,53 @@ public sealed class ServerAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SendLargePendingEach(server, link, payload);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SendLargePendingEach(server, link, payload, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         (link.WriteCount - writesBefore).ShouldBe(LargeDeliveryWrites * Iterations);
         server.GetCounts().ShouldBe(ServerHarness.Idle);
     }
 
     /// <summary>
     /// Proves that the sweep over a thousand idle connections allocates nothing in an optimized build: it walks the
-    /// slots without a lock and finds no deadline passed.
+    /// slots without a lock and finds no deadline passed. With a listener it also sums what waits in the queues and
+    /// publishes the sums, which allocates nothing either.
     /// </summary>
-    [Fact]
-    public void Sweep_ThousandIdleConnections_AllocatesNothing()
+    /// <param name="metered">
+    /// Whether the server has a meter factory, and so its instruments.
+    /// </param>
+    /// <param name="listening">
+    /// Whether a listener whose callbacks do nothing listens to every instrument of the server's meter; the test then
+    /// checks, through a collection, that the server counted.
+    /// </param>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Sweep_ThousandIdleConnections_AllocatesNothing(bool metered, bool listening)
     {
         // Arrange
-        ServerHarness harness = ConnectMany(holdRecords: false);
+        using MetricsSetup metrics = new(metered, listening);
+        ServerHarness harness = ConnectMany(holdRecords: false, metrics.Factory);
         SweepEach(harness);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SweepEach(harness);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SweepEach(harness, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         harness.Server.ConnectionCount.ShouldBe(Connections);
+        if (listening)
+        {
+            List<Measured> collected = metrics.Collect();
+            collected.ShouldContain(static measured => measured.Instrument == "mqttwire.server.queue.length"
+                && measured.Value == 0);
+            collected.ShouldContain(static measured => measured.Instrument == "mqttwire.server.queue.size"
+                && measured.Value == 0);
+        }
+
+        await harness.StopAsync();
     }
 
     /// <summary>
@@ -552,14 +653,114 @@ public sealed class ServerAllocationTests
         SweepEach(harness);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SweepEach(harness);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SweepEach(harness, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         harness.Server.ConnectionCount.ShouldBe(Connections);
         harness.Handler.Admitted.ShouldAllBe(static connection => connection.GetCounts().DeliveryRecords == 1);
+    }
+
+    /// <summary>
+    /// Proves that recording the end of a connection with a listener allocates nothing in an optimized build, for
+    /// every cause in turn: its one tag is a string that exists, passed alone and not in an array. The listener is
+    /// given every value.
+    /// </summary>
+    [Fact]
+    public async Task RecordEnd_WithAListener_AllocatesNothing()
+    {
+        // Arrange
+        using MetricsSetup metrics = new(metered: true, listening: true);
+        ServerHarness harness = ServerHarness.Create(meters: metrics.Factory);
+        ServerMetrics recorder = harness.Server.Metrics.ShouldNotBeNull();
+        CloseCause[] causes = Enum.GetValues<CloseCause>();
+        RecordEndEach(recorder, causes);
+        long measuredBefore = metrics.Measurements;
+
+        // Act
+        long allocated = LeastAllocated(_ => RecordEndEach(recorder, causes, RoundIterations));
+
+        // Assert
+        AssertNothingAllocated(allocated);
+        (metrics.Measurements - measuredBefore).ShouldBe(Iterations);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that counting a refusal with a listener allocates nothing in an optimized build, for every cause in
+    /// turn: with a code MQTT defines, which adds its tag; with a code below <c>0x80</c>, which leaves the tag out;
+    /// and with <c>0xF0</c>, which MQTT does not define and is tagged <c>_OTHER</c>. The two tags are passed one by
+    /// one, not in an array. The listener is given every count.
+    /// </summary>
+    /// <param name="code">
+    /// The reason code of the refusals.
+    /// </param>
+    [Theory]
+    [InlineData((byte)MqttReasonCode.BadUserNameOrPassword)]
+    [InlineData((byte)MqttReasonCode.Success)]
+    [InlineData((byte)0xF0)]
+    public async Task RecordRefusal_WithAListener_AllocatesNothing(byte code)
+    {
+        // Arrange
+        using MetricsSetup metrics = new(metered: true, listening: true);
+        ServerHarness harness = ServerHarness.Create(meters: metrics.Factory);
+        ServerMetrics recorder = harness.Server.Metrics.ShouldNotBeNull();
+        CloseCause[] causes = Enum.GetValues<CloseCause>();
+        RecordRefusalEach(recorder, causes, (MqttReasonCode)code);
+        long measuredBefore = metrics.Measurements;
+
+        // Act
+        long allocated = LeastAllocated(_ =>
+            RecordRefusalEach(recorder, causes, (MqttReasonCode)code, RoundIterations));
+
+        // Assert
+        AssertNothingAllocated(allocated);
+        (metrics.Measurements - measuredBefore).ShouldBe(Iterations);
+        await harness.StopAsync();
+    }
+
+    /// <summary>
+    /// Proves that a collection of every instrument allocates as much with a thousand connections as with one: each
+    /// callback reads numbers the server keeps, and none walks the connections. A collection does allocate, the
+    /// measurements the callbacks give, and that is the same whatever the number of connections. Two servers, one with
+    /// a connection and one with a thousand, each with a listener of its own, are measured in turn, so that both run
+    /// the same code: a round in which the JIT replaces the instruments' code between the two measurements is measured
+    /// again, up to <see cref="MaxCollectRounds"/> rounds, while an amount that grew with the connections would differ
+    /// in every round. Each collection gives eight measurements, the queues' included, which a sweep has measured. The
+    /// number of rounds decides only how many replacements by the JIT the test bears, never whether a cost for each
+    /// connection passes.
+    /// </summary>
+    [Fact]
+    public async Task Collect_OneConnectionOrAThousand_AllocatesTheSame()
+    {
+        // Arrange
+        using MetricsSetup oneMetrics = new(metered: true, listening: true);
+        using MetricsSetup manyMetrics = new(metered: true, listening: true);
+        ServerHarness one = ServerHarness.Create(pool: ArrayPool<byte>.Shared, meters: oneMetrics.Factory);
+        one.Handler.RecordsCalls = false;
+        one.Connect("c0");
+        one.Server.Sweep();
+        ServerHarness many = ConnectMany(holdRecords: false, manyMetrics.Factory);
+        many.Server.Sweep();
+        oneMetrics.CollectEach();
+        manyMetrics.CollectEach();
+        List<(long One, long Many)> rounds = [];
+
+        // Act
+        for (int round = 0; round < MaxCollectRounds && (rounds.Count == 0 || rounds[^1].One != rounds[^1].Many);
+            round++)
+        {
+            rounds.Add((MeasureCollections(oneMetrics), MeasureCollections(manyMetrics)));
+        }
+
+        // Assert
+        rounds[^1].Many.ShouldBe(rounds[^1].One,
+            $"Bytes of {Iterations} collections with one connection and with a thousand, by round: "
+            + string.Join(", ", rounds));
+        one.Server.ConnectionCount.ShouldBe(1);
+        many.Server.ConnectionCount.ShouldBe(Connections);
+        await one.StopAsync();
+        await many.StopAsync();
     }
 
     /// <summary>
@@ -595,14 +796,12 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat(ClientPackets.PublishQoS0, Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS0);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS0, RoundIterations));
 
         // Assert
         if (s_serverIsOptimized)
         {
-            (after - before).ShouldBe(Iterations * PayloadCopyBytes);
+            allocated.ShouldBe(Iterations * PayloadCopyBytes);
         }
 
         taken.ShouldBe(2 * 2 * Iterations);
@@ -632,12 +831,10 @@ public sealed class ServerAllocationTests
         DeliverEach(link, ClientPackets.PublishQoS0);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS0);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS0, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         taken.ShouldBe(0);
         link.TakeWritten().ShouldBeEmpty();
     }
@@ -673,16 +870,16 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat(ClientPackets.PublishQoS0, Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Iterations; i++)
+        long allocated = LeastAllocated(_ =>
         {
-            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < RoundIterations; i++)
+            {
+                taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+            }
+        });
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         taken.ShouldBe(2 * subscribers.Length * Iterations);
         foreach (TestConnection subscriber in subscribers)
         {
@@ -726,16 +923,16 @@ public sealed class ServerAllocationTests
             ServerPackets.BuildPublish(MqttQoS.AtMostOnce, "a/b"u8, 0, [0x0B, 0x80, 0x80, 0x01], s_hi), Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Iterations; i++)
+        long allocated = LeastAllocated(_ =>
         {
-            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < RoundIterations; i++)
+            {
+                taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+            }
+        });
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         taken.ShouldBe(2 * subscribers.Length * Iterations);
         foreach (TestConnection subscriber in subscribers)
         {
@@ -767,14 +964,12 @@ public sealed class ServerAllocationTests
         link.TakeWritten();
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS0);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS0, RoundIterations));
 
         // Assert
         if (s_serverIsOptimized)
         {
-            (after - before).ShouldBe(0);
+            allocated.ShouldBe(0);
         }
 
         taken.ShouldBe(0);
@@ -815,14 +1010,12 @@ public sealed class ServerAllocationTests
         }
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS0);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS0, RoundIterations));
 
         // Assert: the members take turns, so each is written half of the messages.
         if (s_serverIsOptimized)
         {
-            (after - before).ShouldBe(Iterations * PayloadCopyBytes);
+            allocated.ShouldBe(Iterations * PayloadCopyBytes);
         }
 
         taken.ShouldBe(2 * 2 * Iterations);
@@ -873,16 +1066,16 @@ public sealed class ServerAllocationTests
         }
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Iterations; i++)
+        long allocated = LeastAllocated(_ =>
         {
-            taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < RoundIterations; i++)
+            {
+                taken += router.Publish(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
+            }
+        });
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         taken.ShouldBe(2 * Iterations);
         members.Sum(static member => member.Link.TakeWritten().Length).ShouldBe(Iterations * ClientPackets.PublishQoS0.Length);
         router.SharedMessagesDropped.ShouldBe(0);
@@ -915,14 +1108,12 @@ public sealed class ServerAllocationTests
         second.Link.TakeWritten();
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS0);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS0, RoundIterations));
 
         // Assert: the publisher asked for No Local, so only the second subscriber is sent each message.
         if (s_serverIsOptimized)
         {
-            (after - before).ShouldBe(Iterations * PayloadCopyBytes);
+            allocated.ShouldBe(Iterations * PayloadCopyBytes);
         }
 
         taken.ShouldBe(2 * Iterations);
@@ -951,12 +1142,10 @@ public sealed class ServerAllocationTests
         DeliverEach(link, retained);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, retained);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, retained, RoundIterations));
 
         // Assert: every publish but the first, which stored the message, found it unchanged.
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         unchanged.ShouldBe((2 * Iterations) - 1);
         router.RetainedCount.ShouldBe(1);
     }
@@ -990,14 +1179,12 @@ public sealed class ServerAllocationTests
         long messageBytes = GC.GetAllocatedBytesForCurrentThread() - beforeOne;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverAlternately(link, hi, yo);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverAlternately(link, hi, yo, RoundIterations));
 
         // Assert
         if (s_serverIsOptimized)
         {
-            (after - before).ShouldBe(Iterations * (PayloadCopyBytes + messageBytes));
+            allocated.ShouldBe(Iterations * (PayloadCopyBytes + messageBytes));
         }
 
         stored.ShouldBe(2 * Iterations);
@@ -1026,12 +1213,10 @@ public sealed class ServerAllocationTests
         DeliverEach(link, ClientPackets.PublishQoS0);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS0);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS0, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         notRetained.ShouldBe(2 * Iterations);
         router.RetainedCount.ShouldBe(0);
     }
@@ -1064,12 +1249,10 @@ public sealed class ServerAllocationTests
         link.TakeWritten();
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SubscribeEach(router, server, options);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SubscribeEach(router, server, options, count: RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(
             withRetainedMessage ? Repeat(Retained(ClientPackets.PublishQoS0), Iterations) : []);
         router.CountSubscribers("a/b"u8).ShouldBe(1);
@@ -1094,16 +1277,16 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat(Retained(ClientPackets.PublishQoS0), Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Iterations; i++)
+        long allocated = LeastAllocated(_ =>
         {
-            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true);
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < RoundIterations; i++)
+            {
+                server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true);
+            }
+        });
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
     }
 
@@ -1128,16 +1311,16 @@ public sealed class ServerAllocationTests
         byte[] expected = Repeat(Hex.Parse("31 0D 00 03 61 2F 62 05 02 00 00 00 3C 68 69"), Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Iterations; i++)
+        long allocated = LeastAllocated(_ =>
         {
-            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true, lifetime);
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < RoundIterations; i++)
+            {
+                server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: true, lifetime);
+            }
+        });
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
     }
 
@@ -1164,12 +1347,10 @@ public sealed class ServerAllocationTests
         DeliverEach(link, packet);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, packet);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, packet, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         seconds.ShouldBe(2 * Iterations * 5);
     }
 
@@ -1196,16 +1377,16 @@ public sealed class ServerAllocationTests
             Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Iterations; i++)
+        long allocated = LeastAllocated(_ =>
         {
-            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, lifetime, properties);
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < RoundIterations; i++)
+            {
+                server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, lifetime, properties);
+            }
+        });
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
     }
 
@@ -1229,7 +1410,8 @@ public sealed class ServerAllocationTests
         link.TakeWritten();
 
         // Act
-        long allocated = SendBehindHeldWrites(connection, server, properties);
+        long allocated = LeastMeasured(_ =>
+            SendBehindHeldWrites(connection, server, properties, count: RoundIterations));
 
         // Assert
         AssertNothingAllocated(allocated);
@@ -1265,16 +1447,17 @@ public sealed class ServerAllocationTests
         ], Iterations);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Iterations; i++)
+        long allocated = LeastAllocated(_ =>
         {
-            server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, lifetime, properties, 16_384);
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < RoundIterations; i++)
+            {
+                server.TrySend(
+                    ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce, retain: false, lifetime, properties, 16_384);
+            }
+        });
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(expected);
     }
 
@@ -1298,7 +1481,8 @@ public sealed class ServerAllocationTests
         link.TakeWritten();
 
         // Act
-        long allocated = SendBehindHeldWrites(connection, server, properties, subscriptionIdentifier: 7);
+        long allocated = LeastMeasured(_ =>
+            SendBehindHeldWrites(connection, server, properties, subscriptionIdentifier: 7, RoundIterations));
 
         // Assert
         AssertNothingAllocated(allocated);
@@ -1326,12 +1510,10 @@ public sealed class ServerAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        SendIdentified(server, payload, Iterations);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => SendIdentified(server, payload, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         (link.WriteCount - writesBefore).ShouldBe(LargeDeliveryWrites * Iterations);
         server.GetCounts().IsWriting.ShouldBeFalse();
 
@@ -1372,12 +1554,10 @@ public sealed class ServerAllocationTests
         DeliverEach(link, packet);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, packet);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, packet, RoundIterations));
 
         // Assert: 1, 4, 3, 2, 5 and 1 + 1 for each publish.
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         read.ShouldBe(2 * Iterations * (1 + 4 + 3 + 2 + 5 + 2));
     }
 
@@ -1419,14 +1599,12 @@ public sealed class ServerAllocationTests
         long propertiesCopyBytes = GC.GetAllocatedBytesForCurrentThread() - beforeOne;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, packet);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, packet, RoundIterations));
 
         // Assert
         if (s_serverIsOptimized)
         {
-            (after - before).ShouldBe(Iterations * (PayloadCopyBytes + propertiesCopyBytes));
+            allocated.ShouldBe(Iterations * (PayloadCopyBytes + propertiesCopyBytes));
         }
 
         one.Length.ShouldBe(27);
@@ -1458,12 +1636,10 @@ public sealed class ServerAllocationTests
         DeliverEach(link, retained);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, retained);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, retained, RoundIterations));
 
         // Assert: every publish but the first, which stored the message, found it unchanged.
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         unchanged.ShouldBe((2 * Iterations) - 1);
         router.RetainedCount.ShouldBe(1);
         router.RetainedBytes.ShouldBe(3 + 2 + 27);
@@ -1497,9 +1673,12 @@ public sealed class ServerAllocationTests
     /// <param name="second">
     /// The packet of every odd turn.
     /// </param>
-    private static void DeliverAlternately(MemoryLink link, byte[] first, byte[] second)
+    /// <param name="count">
+    /// How many packets; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void DeliverAlternately(MemoryLink link, byte[] first, byte[] second, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             link.Deliver(i % 2 == 0 ? first : second);
         }
@@ -1517,9 +1696,13 @@ public sealed class ServerAllocationTests
     /// <param name="options">
     /// The options of the subscription.
     /// </param>
-    private static void SubscribeEach(MqttTopicRouter router, MqttWireConnection server, MqttSubscribeOptions options)
+    /// <param name="count">
+    /// How many subscribes; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void SubscribeEach(
+        MqttTopicRouter router, MqttWireConnection server, MqttSubscribeOptions options, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             router.Subscribe(server, "a/b", options);
         }
@@ -1535,13 +1718,16 @@ public sealed class ServerAllocationTests
     /// <param name="configure">
     /// Changes the default options, or <see langword="null"/> to keep them.
     /// </param>
+    /// <param name="meters">
+    /// The factory of the server's meter, or <see langword="null"/> for a server without metrics.
+    /// </param>
     /// <returns>
     /// The harness, the connection, and the server's side of it.
     /// </returns>
     private static (ServerHarness Harness, TestConnection Connection, MqttWireConnection Server) Connect(byte[]? connect,
-        Action<MqttWireServerOptions>? configure = null)
+        Action<MqttWireServerOptions>? configure = null, IMeterFactory? meters = null)
     {
-        ServerHarness harness = ServerHarness.Create(configure, pool: ArrayPool<byte>.Shared);
+        ServerHarness harness = ServerHarness.Create(configure, pool: ArrayPool<byte>.Shared, meters: meters);
         harness.Handler.RecordsCalls = false;
         TestConnection connection = harness.Connect(connect: connect);
         return (harness, connection, connection.Connection.ShouldNotBeNull());
@@ -1554,12 +1740,15 @@ public sealed class ServerAllocationTests
     /// <param name="holdRecords">
     /// Whether each connection is left holding an exchange record.
     /// </param>
+    /// <param name="meters">
+    /// The factory of the server's meter, or <see langword="null"/> for a server without metrics.
+    /// </param>
     /// <returns>
     /// The harness.
     /// </returns>
-    private static ServerHarness ConnectMany(bool holdRecords)
+    private static ServerHarness ConnectMany(bool holdRecords, IMeterFactory? meters = null)
     {
-        ServerHarness harness = ServerHarness.Create(pool: ArrayPool<byte>.Shared);
+        ServerHarness harness = ServerHarness.Create(pool: ArrayPool<byte>.Shared, meters: meters);
         harness.Handler.RecordsCalls = false;
         for (int i = 0; i < Connections; i++)
         {
@@ -1583,9 +1772,12 @@ public sealed class ServerAllocationTests
     /// <param name="packet">
     /// The packet.
     /// </param>
-    private static void DeliverEach(MemoryLink link, byte[] packet)
+    /// <param name="count">
+    /// How many deliveries; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void DeliverEach(MemoryLink link, byte[] packet, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             link.Deliver(packet);
         }
@@ -1597,9 +1789,12 @@ public sealed class ServerAllocationTests
     /// <param name="link">
     /// The connection's link, taken from the harness beforehand.
     /// </param>
-    private static void ExchangeQoS2(MemoryLink link)
+    /// <param name="count">
+    /// How many exchanges; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void ExchangeQoS2(MemoryLink link, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             link.Deliver(ClientPackets.PublishQoS2Id7);
             link.Deliver(ClientPackets.PubRel7);
@@ -1618,9 +1813,12 @@ public sealed class ServerAllocationTests
     /// <param name="qos">
     /// The QoS.
     /// </param>
-    private static void SendEach(MqttWireConnection server, byte[] payload, MqttQoS qos)
+    /// <param name="count">
+    /// How many sends; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void SendEach(MqttWireConnection server, byte[] payload, MqttQoS qos, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             server.TrySend(ServerHarness.Topic, payload, qos);
         }
@@ -1641,9 +1839,13 @@ public sealed class ServerAllocationTests
     /// <param name="first">
     /// The index of the PUBACK of the first exchange.
     /// </param>
-    private static void ExchangeQoS1(MqttWireConnection server, MemoryLink link, byte[][] pubAcks, int first)
+    /// <param name="count">
+    /// How many exchanges; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void ExchangeQoS1(
+        MqttWireConnection server, MemoryLink link, byte[][] pubAcks, int first, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtLeastOnce);
             link.Deliver(pubAcks[first + i]);
@@ -1661,9 +1863,12 @@ public sealed class ServerAllocationTests
     /// <param name="link">
     /// The connection's link, in the mode of <see cref="MemoryLink.PendWrites"/>.
     /// </param>
-    private static void SendPendingEach(MqttWireConnection server, MemoryLink link)
+    /// <param name="count">
+    /// How many rounds; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void SendPendingEach(MqttWireConnection server, MemoryLink link, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
@@ -1688,9 +1893,13 @@ public sealed class ServerAllocationTests
     /// <param name="first">
     /// The index of the PUBACK of the first exchange.
     /// </param>
-    private static void ExchangeQoS1Pending(MqttWireConnection server, MemoryLink link, byte[][] pubAcks, int first)
+    /// <param name="count">
+    /// How many exchanges; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void ExchangeQoS1Pending(
+        MqttWireConnection server, MemoryLink link, byte[][] pubAcks, int first, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtLeastOnce);
             link.CompletePendingWrite();
@@ -1711,9 +1920,13 @@ public sealed class ServerAllocationTests
     /// <param name="payload">
     /// The payload, written in pieces from this memory.
     /// </param>
-    private static void SendLargePendingEach(MqttWireConnection server, MemoryLink link, byte[] payload)
+    /// <param name="count">
+    /// How many sends; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void SendLargePendingEach(
+        MqttWireConnection server, MemoryLink link, byte[] payload, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             server.TrySend(ServerHarness.Topic, payload, MqttQoS.AtMostOnce);
             CompleteEveryPendingWrite(link);
@@ -1757,9 +1970,13 @@ public sealed class ServerAllocationTests
     /// <param name="first">
     /// The index of the PUBACK of the first delivery.
     /// </param>
-    private static void ReleaseByTheWindowEach(MqttWireConnection server, MemoryLink link, byte[][] pubAcks, int first)
+    /// <param name="count">
+    /// How many rounds; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void ReleaseByTheWindowEach(
+        MqttWireConnection server, MemoryLink link, byte[][] pubAcks, int first, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtLeastOnce);
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtLeastOnce);
@@ -1786,14 +2003,18 @@ public sealed class ServerAllocationTests
     /// The Subscription Identifier the measured sends carry; 0, the default, for none, and the sends then go through
     /// the overload that takes none.
     /// </param>
+    /// <param name="count">
+    /// How many sends, a multiple of <see cref="DeliveriesPerHold"/>; <see cref="Iterations"/> unless a measurement
+    /// splits them into rounds.
+    /// </param>
     /// <returns>
     /// The bytes the measured sends allocated, together.
     /// </returns>
     private static long SendBehindHeldWrites(TestConnection connection, MqttWireConnection server,
-        MqttMessageProperties properties = default, uint subscriptionIdentifier = 0)
+        MqttMessageProperties properties = default, uint subscriptionIdentifier = 0, int count = Iterations)
     {
         long allocated = 0;
-        for (int hold = 0; hold < Iterations / DeliveriesPerHold; hold++)
+        for (int hold = 0; hold < count / DeliveriesPerHold; hold++)
         {
             connection.Link.HoldWrites();
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
@@ -1825,14 +2046,19 @@ public sealed class ServerAllocationTests
     /// <param name="server">
     /// The server's side of it.
     /// </param>
+    /// <param name="count">
+    /// How many publishes, a multiple of <see cref="AnswersPerHold"/>; <see cref="Iterations"/> unless a measurement
+    /// splits them into rounds.
+    /// </param>
     /// <returns>
     /// The bytes the measured publishes allocated, together.
     /// </returns>
-    private static long AnswerBehindHeldWrites(TestConnection connection, MqttWireConnection server)
+    private static long AnswerBehindHeldWrites(
+        TestConnection connection, MqttWireConnection server, int count = Iterations)
     {
         MemoryLink link = connection.Link;
         long allocated = 0;
-        for (int hold = 0; hold < Iterations / AnswersPerHold; hold++)
+        for (int hold = 0; hold < count / AnswersPerHold; hold++)
         {
             link.HoldWrites();
             server.TrySend(ServerHarness.Topic, s_hi, MqttQoS.AtMostOnce);
@@ -1855,14 +2081,95 @@ public sealed class ServerAllocationTests
     /// <param name="harness">
     /// The harness whose server sweeps.
     /// </param>
-    private static void SweepEach(ServerHarness harness)
+    /// <param name="count">
+    /// How many sweeps; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void SweepEach(ServerHarness harness, int count = Iterations)
     {
         MqttWireServer server = harness.Server;
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             server.Sweep();
         }
     }
+
+    /// <summary>
+    /// Records <see cref="Iterations"/> ends, each with the next cause of a list and a duration of its own.
+    /// </summary>
+    /// <param name="recorder">
+    /// The server's metrics.
+    /// </param>
+    /// <param name="causes">
+    /// The causes, taken in turn.
+    /// </param>
+    /// <param name="count">
+    /// How many ends; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void RecordEndEach(ServerMetrics recorder, CloseCause[] causes, int count = Iterations)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            recorder.RecordEnd(causes[i % causes.Length], TimeSpan.FromMilliseconds(i));
+        }
+    }
+
+    /// <summary>
+    /// Counts <see cref="Iterations"/> refusals, each with the next cause of a list.
+    /// </summary>
+    /// <param name="recorder">
+    /// The server's metrics.
+    /// </param>
+    /// <param name="causes">
+    /// The causes, taken in turn.
+    /// </param>
+    /// <param name="code">
+    /// The reason code of every refusal.
+    /// </param>
+    /// <param name="count">
+    /// How many refusals; <see cref="Iterations"/> unless a measurement splits them into rounds.
+    /// </param>
+    private static void RecordRefusalEach(
+        ServerMetrics recorder, CloseCause[] causes, MqttReasonCode code, int count = Iterations)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            recorder.RecordRefusal(causes[i % causes.Length], code);
+        }
+    }
+
+    /// <summary>
+    /// Measures <see cref="Iterations"/> collections of every instrument a listener listens to, and asserts that each
+    /// gave every measurement.
+    /// </summary>
+    /// <param name="metrics">
+    /// The metrics of one server, with a listener.
+    /// </param>
+    /// <returns>
+    /// The bytes the collections allocated, together.
+    /// </returns>
+    private static long MeasureCollections(MetricsSetup metrics)
+    {
+        long measured = metrics.Measurements;
+        long allocated = LeastAllocated(_ => metrics.CollectEach(RoundIterations));
+        (metrics.Measurements - measured).ShouldBe(MeasurementsPerCollection * Iterations);
+        return allocated;
+    }
+
+    /// <summary>
+    /// Collects the server's count of messages in one direction, through a listener of its own.
+    /// </summary>
+    /// <param name="metrics">
+    /// The metrics of the server, with the listener whose listening made the server count.
+    /// </param>
+    /// <param name="direction">
+    /// The direction: <c>receive</c> or <c>transmit</c>.
+    /// </param>
+    /// <returns>
+    /// The count the collection gave for the direction.
+    /// </returns>
+    private static double CountedMessages(MetricsSetup metrics, string direction) =>
+        metrics.Collect().Where(measured => measured.Instrument == "mqttwire.server.messages"
+            && (string?)measured.Tags["network.io.direction"] == direction).ShouldHaveSingleItem().Value;
 
     /// <summary>
     /// Builds the PUBACK with success of every identifier from 1 on.
@@ -1875,6 +2182,62 @@ public sealed class ServerAllocationTests
     /// </returns>
     private static byte[][] BuildPubAcks(int count) =>
         [.. Enumerable.Range(1, count).Select(static identifier => ServerPackets.PubAck((ushort)identifier))];
+
+    /// <summary>
+    /// Measures work in <see cref="MeasuredRounds"/> rounds, each the difference of two readings of the allocated bytes
+    /// of the current thread, and gives the smallest reading for every round together.
+    /// </summary>
+    /// <remarks>
+    /// A reading can count bytes that no code of the server or of the test allocated: the thread's allocation context
+    /// can be retired in the middle of the work, outside a collection, and its unused remainder, up to 8 KiB, is then
+    /// counted as allocated. In <see cref="Receive_PublishReadingEveryProperty_AllocatesNothing"/> the jump came once
+    /// in a run of 1,000 deliveries and was the context's remainder to the byte: 8,184 bytes on a fresh context, 64 to
+    /// 80 on one filled up to its end. A cost for each call is in every round and is still seen, multiplied by the
+    /// rounds; an allocation made in only some of the rounds, such as one made once, is not. The growth of a list or a
+    /// table falls in one round and is not seen here either; the heap test of <c>ServerBufferTests</c> is what catches
+    /// accumulation.
+    /// </remarks>
+    /// <param name="round">
+    /// The work of one round, given the round's number from 0; <see cref="RoundIterations"/> iterations.
+    /// </param>
+    /// <returns>
+    /// The smallest reading of a round, times <see cref="MeasuredRounds"/>: what <see cref="Iterations"/> iterations
+    /// allocate.
+    /// </returns>
+    private static long LeastAllocated(Action<int> round)
+    {
+        long least = long.MaxValue;
+        for (int i = 0; i < MeasuredRounds; i++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            round(i);
+            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        return least * MeasuredRounds;
+    }
+
+    /// <summary>
+    /// Runs work that measures itself in <see cref="MeasuredRounds"/> rounds, and gives the smallest of its readings
+    /// for every round together, as <see cref="LeastAllocated"/> does.
+    /// </summary>
+    /// <param name="round">
+    /// The work of one round, given the round's number from 0, which returns the bytes it allocated in what it
+    /// measured; <see cref="RoundIterations"/> iterations.
+    /// </param>
+    /// <returns>
+    /// The smallest reading of a round, times <see cref="MeasuredRounds"/>.
+    /// </returns>
+    private static long LeastMeasured(Func<int, long> round)
+    {
+        long least = long.MaxValue;
+        for (int i = 0; i < MeasuredRounds; i++)
+        {
+            least = Math.Min(least, round(i));
+        }
+
+        return least * MeasuredRounds;
+    }
 
     /// <summary>
     /// Asserts a measurement found no allocation, in an optimized build of the server.
@@ -1911,5 +2274,130 @@ public sealed class ServerAllocationTests
         }
 
         return bytes;
+    }
+
+    /// <summary>
+    /// The metrics of a server under test: a meter factory or none, and a started listener of every instrument of
+    /// that factory's meters or none, whose callbacks only count the measurements, on the thread that measures. A
+    /// <see cref="MeterCapture"/> would keep each measurement, which allocates. Disposing it stops the listener and
+    /// disposes the factory's meters.
+    /// </summary>
+    private sealed class MetricsSetup : IDisposable
+    {
+        /// <summary>
+        /// The factory, or <see langword="null"/> for a server without metrics.
+        /// </summary>
+        private readonly TestMeterFactory? _factory;
+
+        /// <summary>
+        /// The listener, or <see langword="null"/> for none.
+        /// </summary>
+        private readonly MeterListener? _listener;
+
+        /// <summary>
+        /// The measurements the listener was given so far; changed only with <see cref="Interlocked"/>.
+        /// </summary>
+        private long _measurements;
+
+        /// <summary>
+        /// Creates the factory and starts the listener, as asked.
+        /// </summary>
+        /// <param name="metered">
+        /// Whether there is a factory.
+        /// </param>
+        /// <param name="listening">
+        /// Whether a listener listens to the factory's meters; only with a factory.
+        /// </param>
+        /// <exception cref="ArgumentException">
+        /// A listener is asked for without a factory.
+        /// </exception>
+        public MetricsSetup(bool metered, bool listening)
+        {
+            if (listening && !metered)
+            {
+                throw new ArgumentException("A listener needs a meter factory.", nameof(listening));
+            }
+
+            if (!metered)
+            {
+                return;
+            }
+
+            TestMeterFactory factory = new();
+            _factory = factory;
+            if (!listening)
+            {
+                return;
+            }
+
+            _listener = new MeterListener
+            {
+                InstrumentPublished = (instrument, listener) =>
+                {
+                    if (ReferenceEquals(instrument.Meter.Scope, factory))
+                    {
+                        listener.EnableMeasurementEvents(instrument);
+                    }
+                },
+            };
+            _listener.SetMeasurementEventCallback<int>((_, _, _, _) => Interlocked.Increment(ref _measurements));
+            _listener.SetMeasurementEventCallback<long>((_, _, _, _) => Interlocked.Increment(ref _measurements));
+            _listener.SetMeasurementEventCallback<double>((_, _, _, _) => Interlocked.Increment(ref _measurements));
+            _listener.Start();
+        }
+
+        /// <summary>
+        /// Gets the factory to give the server, or <see langword="null"/> for none.
+        /// </summary>
+        public IMeterFactory? Factory => _factory;
+
+        /// <summary>
+        /// Gets the number of measurements the listener was given so far; 0 without a listener.
+        /// </summary>
+        public long Measurements => Interlocked.Read(ref _measurements);
+
+        /// <summary>
+        /// Asks every observable instrument listened to for its values, on this thread.
+        /// </summary>
+        /// <param name="count">
+        /// How many times; <see cref="Iterations"/> unless a measurement splits them into rounds.
+        /// </param>
+        /// <exception cref="InvalidOperationException">
+        /// There is no listener.
+        /// </exception>
+        public void CollectEach(int count = Iterations)
+        {
+            MeterListener listener = _listener ?? throw new InvalidOperationException("Nothing listens.");
+            for (int i = 0; i < count; i++)
+            {
+                listener.RecordObservableInstruments();
+            }
+        }
+
+        /// <summary>
+        /// Collects every observable instrument of the factory's meters once, through a listener of its own that keeps
+        /// each measurement with its value and its tags. It is not for a measurement: keeping them allocates.
+        /// </summary>
+        /// <returns>
+        /// What the collection gave.
+        /// </returns>
+        /// <exception cref="InvalidOperationException">
+        /// There is no meter factory.
+        /// </exception>
+        public List<Measured> Collect()
+        {
+            using MeterCapture capture =
+                new(_factory ?? throw new InvalidOperationException("There is no meter factory."));
+            return capture.Collect();
+        }
+
+        /// <summary>
+        /// Stops the listener and disposes the factory's meters.
+        /// </summary>
+        public void Dispose()
+        {
+            _listener?.Dispose();
+            _factory?.Dispose();
+        }
     }
 }

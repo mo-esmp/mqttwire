@@ -217,8 +217,9 @@ public sealed partial class MqttWireConnection
     /// The token of the exchange.
     /// </param>
     /// <returns>
-    /// The number of bytes read, which the caller counts; 0 when the peer ended the link or the token fired first,
-    /// and the close has begun. No read is pending either way.
+    /// The number of bytes read, which the caller counts and the server's metrics have counted; 0 when the peer ended
+    /// the link or the token fired first, and the close has begun: the bytes of a read that the token overtook are
+    /// thrown away uncounted. No read is pending either way.
     /// </returns>
     /// <exception cref="Exception">
     /// The read failed.
@@ -246,8 +247,12 @@ public sealed partial class MqttWireConnection
         if (read == 0)
         {
             BeginClose(CloseCause.ConnectionLost, MqttReasonCode.Success, reasonString: null);
+            return 0;
         }
 
+        // Counted on this way only: the bytes of a read that ended after the exchange ran out of time are thrown away
+        // above, and nobody took them (the design of metrics, 6.3).
+        _server.Metrics?.CountReceivedBytes(read);
         return read;
     }
 
