@@ -15,6 +15,7 @@ here `OpenTelemetry.Exporter.OpenTelemetryProtocol`):
 
 ```csharp
 using MqttWire.Server;
+using OpenTelemetry.Metrics;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 builder.Services.AddMqttWireServer<ChatHandler>();
@@ -199,8 +200,9 @@ Two hosts in one process have two meters, both named `MqttWire.Server`, each wit
 factory as `Meter.Scope`. A listener that looks at the scope keeps them apart. **OpenTelemetry
 does not:** it selects by name, so every provider in the process sees both meters and takes them
 for one, also when each host has a provider of its own. Each provider then exports the other
-host's numbers too: for an observable instrument one host's value replaces the other's, and
-counters and histograms are added up.
+host's numbers too. Every observable instrument, the counts of messages and bytes among them,
+shows one host's value in place of the other's; what is recorded as it happens, the histogram of
+the ends and the counter of the refusals, is added up over both hosts.
 
 Give each host's provider a view that drops what comes from another factory:
 
@@ -265,7 +267,7 @@ With it each host exports its own numbers, histograms included. What it does not
 ## What they cost
 
 Measured before and after on one machine, a Windows 11 virtual machine on arm64 with 10 logical
-processors, on .NET 10.0.16 and 11.0.1; a message's figure is the median over at least 12
+processors, on .NET 10.0.16 and 11.0.1; a message's figure is the median over 12
 processes a side ([the report](bench/2026-12-metrics.md), section 1):
 
 | What | Measured | Limit |
@@ -274,9 +276,14 @@ processes a side ([the report](bench/2026-12-metrics.md), section 1):
 | A message, a listener, one thread | +2.13 to +9.87 ns | At most 10 ns: met, in all 8 cases. On .NET 10 `FanOut_TrySend` met it only narrowly, at +9.87 ns, with an interval that reaches over 10 |
 | A message on four threads, with or without a listener | Reported, not decided | None |
 | One sweep of 12,000 connections, nobody listening | No change | At most 5 % more: met |
-| One sweep of 12,000 connections, a listener | About 42 µs more (+43.4 on .NET 10, +41.6 on .NET 11): 3.5 ns for each connection, once every 2 seconds | At most 5 ns for each connection: met |
+| One sweep of 12,000 connections, a listener | About 42 µs more (+43.4 on .NET 10, +41.6 on .NET 11): 3.62 and 3.46 ns for each connection, once every 2 seconds | At most 5 ns for each connection: met |
 | An idle connection | No change shown: from -14 to -56 bytes, with a listener from -66 to +5 | No change: `MqttWireConnection` has no field for the metrics |
 
+- **Two limits are not the first ones.** The first limits, 1 ns more for a message without a
+  listener and a tenth more for a sweep with one, were missed; the owner set the present ones on
+  2026-12-17, after seeing the figures, with the code as it is
+  ([the design](specs/2026-12-16-metrics-design.md#10-decided-by-the-owner-2026-12-16), items 5
+  and 6; [the report](bench/2026-12-metrics.md) keeps the results that missed).
 - **Without a listener a message costs a few nanoseconds at most,** a check for each count.
 - **With a listener, 2.1 to 9.9 ns for a message on one thread.** The limit was met, on .NET 10
   narrowly: that run shows that it was met, not that there is room under it.
