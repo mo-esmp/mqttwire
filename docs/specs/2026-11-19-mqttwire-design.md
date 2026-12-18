@@ -1797,8 +1797,8 @@ takes bits that were free in each. What they cost on the way through is measured
 
 **Metrics of the server** ([their design](2026-12-16-metrics-design.md), 9.2) add nothing to an
 idle connection either: `MqttWireConnection` gets no field, and the counts of messages and bytes
-are kept in one cell for each processor, about 3 KB for a server on 10 processors and 10 KB at
-most, whatever the number of connections. The benchmark takes `--metrics`, a listener in the
+are kept in one cell for each processor, about 3 KB for a server on 10 processors and about 10.4 KB
+at most, whatever the number of connections. The benchmark takes `--metrics`, a listener in the
 server's process that enables every instrument, and it now times many sweeps in each process in
 place of the timer's last one, which spread from 0.6 to 7.3 ms for one build: 500 sweeps to warm
 up, then 20 blocks of 1,000 back to back, 1 second apart, each after 200 that are not timed; a

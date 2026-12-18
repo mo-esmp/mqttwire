@@ -140,9 +140,10 @@ builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter("Mqt
   `Meter.Scope`. A listener that looks at the scope, as a test does, keeps them apart.
   **OpenTelemetry does not:** it selects by name, so every provider in the process sees both meters
   and takes them for one, also when each host has a provider of its own. Each then exports the other
-  host's numbers: for an observable instrument the value of one host replaces the other's, and
-  counters and histograms are added up (checked with 1.20.1 and a provider for each host: from 5 and
-  100, both exported 100 and 105).
+  host's numbers: for an observable instrument, the counts of messages and bytes among them, the
+  value of one host replaces the other's, and what is recorded as it happens, the histogram of the
+  ends and the counter of the refusals, is added up (checked with 1.20.1 and a provider for each
+  host: with 5 and 100 messages received both exported 100, and with 1 and 3 ends both exported 4).
 - **A provider for each host can be told to take only its own,** with a view that drops what comes
   from another factory. `docs/metrics.md` gives it beside the first example:
 
@@ -426,7 +427,7 @@ Rules for the builder. The names of types are proposals.
   bytes for cell and padding together would let two cells meet in one line. There is one cell for
   each processor, rounded up to a power of two and at most 64, and one unused in front, so that the
   first does not share a line with the array's header. That is about 3 KB for a server on 10
-  processors and 10 KB at most, whatever the number of connections.
+  processors and about 10.4 KB at most, whatever the number of connections.
 - An add takes the cell `1 + (Thread.GetCurrentProcessorId() & (cells - 1))`, where `cells` leaves
   out the unused one, and adds with `Interlocked`: the thread may be moved between the two, so a
   plain add could lose a count. The line is almost always the core's own, which is what makes it

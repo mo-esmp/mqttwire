@@ -54,13 +54,15 @@ The sweep's figures are .NET 10 then .NET 11. Every interval is a bootstrap 95 %
 On one machine: Windows 11 Pro on arm64, a virtual machine on Apple Silicon with 10 logical processors and
 32 GB, which others may use; the JIT reports the target as `armv8.0-a`, without LSE atomics. .NET SDK
 11.0.101 for every build (`dotnet --version`); the runtimes 10.0.16 and 11.0.1; BenchmarkDotNet 0.15.8;
-Release builds. All on 2026-12-17.
+Release builds. All on 2026-12-17, but for run L, which ended at 01:02 on 2026-12-18.
 
 **The commits.** "Before" is 99ff9ce, the branch before any metrics, with `ReceivePublishBenchmarks`
 (Task 1). "After" is d7580f9, the metrics and the benchmarks' listener (Task 9); the commits after it change
 only the benchmarks (1e1d536, 8cb1c71, 4264379) and documents. Up to run L, after's two
 `ReceivePublishBenchmarks` cases on one thread had one more statement in their timed body than before's: an
-add of 64 to a field for each batch of 64 messages, which 4264379 took out. Run L has it out on both sides:
+add of 64 to a field for each batch of 64 messages, which 4264379 took out; the contended case had the same
+add once for each invocation of 16,384 messages, in the first run's four-thread figures. Run L has it out on
+both sides:
 before is 99ff9ce with a patch, not committed, that gives `ReceivePublishBenchmarks` after's shape (the same
 timed bodies, the same checks outside them, no listener). For the sweep, "before" is 99ff9ce with the
 change of 1e1d536 and 8cb1c71 to `bench/MqttWire.Bench` applied and not committed, and "after" is 8cb1c71.
@@ -84,9 +86,11 @@ is a median over processes, run in turns, one process of each side at a time, wi
 | `Counter<long>`, OpenTelemetry | 22:39 to 23:15 | The same with OpenTelemetry 1.20.1 as the listener | 6 a side and case |
 | L (4264379) | 23:38 to 01:02 | Before (with the patch above) and 4264379 with the listener, the one-thread cases; two filters | 12 a side and case |
 
-Every process that was started is counted; none failed, and none was left out. Before and after each run a
-snapshot of the processor took 10 seconds: 519 snapshots up to run L, with a median of 4.3 % of the 10
-processors; run L's 96 had a median of 2.8 % and a highest of 13.7 %, none with a compiler or a test host.
+Every process that was started is counted; none failed, and none was left out, but for the spaced sweeps,
+stopped during the first process of their second round, which gave no figure (section 3). Before and after
+each run a snapshot of the processor took 10 seconds: 519 snapshots up to run L, with a median of 4.3 % of the
+10 processors; run L's 96 had a median of 2.8 % and a highest of 13.7 %, none with a compiler or a test host.
+A snapshot shows the 10 seconds it took: a compile that began and ended between two snapshots is not seen.
 Up to run L, 18 were over 25 % or showed a compiler or a test host with CPU time:
 
 | When | Snapshot | What it touches |
