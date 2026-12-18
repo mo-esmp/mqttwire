@@ -15,9 +15,9 @@ given here beside the limits that replaced them.
 | No listener, a message on one thread: **at most 5 ns more** (set by the owner after seeing the above, [10.5](../specs/2026-12-16-metrics-design.md#10-decided-by-the-owner-2026-12-16)) | +0.06 to +2.68 ns | Section 4 | **Passes**, all 8 cases |
 | A listener, a message on one thread: at most 10 ns more | +2.13 to +9.87 ns (4264379, 12 processes a side). `FanOut_TrySend` on .NET 10: +9.87, 0.13 ns under the limit | [+7.13, +10.12] for that case, reaching over 10 ns; the rest within [+2.00, +9.27] | **Passes**, all 8 cases; the .NET 10 `FanOut_TrySend` narrowly |
 | Four threads, with and without a listener | Reported, no limit | Sections 4 and 5 | Not decided: the intervals are 3.6 to 30 ns wide, and every one holds 0 |
-| One sweep of 12,000, no listener: no change (at most 5 % more) | ×0.996 and ×0.999 | [0.957, 1.005] and [0.992, 1.004] | **Passes** |
+| One sweep of 12,000, no listener: no change (at most 5 % more) | ×0.996 and ×0.999, the scan; 3.6 to 4.2 ns a sweep outside it (section 7) | [0.957, 1.005] and [0.992, 1.004] | **Passes** |
 | One sweep of 12,000, a listener: **at most a tenth more** (the first limit) | ×1.370 and ×1.359 | [1.320, 1.379] and [1.350, 1.376] | **Missed** |
-| One sweep of 12,000, a listener: **at most 5 ns more for each connection, 60 µs** (set by the owner after seeing the above, [10.6](../specs/2026-12-16-metrics-design.md#10-decided-by-the-owner-2026-12-16)) | +43.4 µs (3.62 ns) and +41.6 µs (3.46 ns) | [+39.0, +44.4] and [+40.6, +43.4] µs | **Passes** |
+| One sweep of 12,000, a listener: **at most 5 ns more for each connection, 60 µs** (set by the owner after seeing the above, [10.6](../specs/2026-12-16-metrics-design.md#10-decided-by-the-owner-2026-12-16)) | +43.4 µs (3.62 ns) and +41.6 µs (3.46 ns), the scan; 3.6 to 4.2 ns a sweep outside it (section 7) | [+39.0, +44.4] and [+40.6, +43.4] µs | **Passes** |
 | An idle connection: no change | −14 to −56 bytes, with a listener −66 to +5 | Section 7 | No change shown |
 | `Counter<long>` in the server's path: does section 3 hold? | With OpenTelemetry: +133 to +188 ns for a message on four threads | All above 0 | **It holds** |
 
@@ -41,7 +41,8 @@ The sweep's figures are .NET 10 then .NET 11. Every interval is a bootstrap 95 %
   this narrow shows that the limit was met in this run, not that there is room under it. On .NET 11 the
   same two cases cost +5.01 and +4.61. The copy with the counting out of line had cost 2 to 8 ns.
 - **A sweep of 12,000 connections takes about 0.12 ms back to back,** the same without a listener, and about
-  42 µs more with one. That is 3.5 ns for each connection, once every 2 seconds.
+  42 µs more with one. That is 3.5 ns for each connection, once every 2 seconds. These figures time the scan; the
+  sweep's number and the publication of its sums around it add about 4 ns a sweep (section 7).
 - **`Counter<long>`, with OpenTelemetry 1.20.1 listening,** costs 133 to 188 ns more for a message on four
   threads than the cells, and 17 to 35 ns more on one. Section 3 measured 287 to 378 ns for two such counters
   in a loop that did nothing else. With a listener that does nothing, `Counter<long>` is 1 to 8.6 ns cheaper on
@@ -317,6 +318,24 @@ listener missed a tenth on both runtimes. The owner then set 5 ns for each conne
 12,000 (10.6), which it passes. The states after activity are given, not judged. The difference without a
 listener was −0.5 µs [−5.2, +0.6] and −0.1 µs [−0.9, +0.5] idle. With a listener the sweep reads each Active
 connection's state, its waiting messages and its queued bytes: about 3.5 ns more for a connection.
+
+**What these figures leave out.** The sweep records its time between two readings of the clock
+(`LastSweepTicks`), and the benchmark reads that. Before the first reading a sweep with metrics takes its
+number (`BeginSweep`, an interlocked increment); after the second it publishes its sums under a small lock,
+or forgets them when nobody listens (`PublishQueues`, `ForgetQueues`). Neither is in the figures above, on
+either side; before does neither. `SweepPublicationBenchmarks` measures the two together, once a sweep
+whatever the number of connections: two runs of BenchmarkDotNet's default job on each runtime, on
+2026-12-18, with the product code of 6cc5344 for these methods. 0 bytes allocated in every case.
+
+| Runtime | No listener: `BeginSweep`, `ForgetQueues` | A listener: `BeginSweep`, `PublishQueues` |
+|---|---|---|
+| .NET 10 | 3.745 and 3.619 ns | 3.709 and 3.640 ns |
+| .NET 11 | 4.222 and 4.169 ns | 4.219 and 4.160 ns |
+
+They run back to back there, so what they touch stays in the cache; after a scan of 12,000 connections it may
+not. Even a hundred times as much, 0.4 µs, would be 0.03 ns for each of the 12,000 connections and 0.3 % of a
+sweep of 0.12 ms: neither verdict above changes. The idle benchmark goes on timing the scan alone, which is
+what `LastSweepTicks` reports.
 
 The process medians ranged 116.2 to 140.4 µs for before on .NET 10 (the 140.4 is round 8's, section 2), 115.0
 to 119.7 after, 160.3 to 162.0 with `--metrics`; on .NET 11 113.5 to 117.2, 114.8 to 116.0 and 156.2 to 166.1.
