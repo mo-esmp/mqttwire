@@ -115,6 +115,7 @@ Follow `.editorconfig`; these supplement it:
   * `docs/mqtt-support.md`: packets, properties, limits and deadlines, whenever protocol behaviour changes.
   * `docs/metrics.md`: the instruments, their tags and values, and when each counts, whenever the server's metrics change.
   * `README.md`: whenever usage changes.
+  * `docs/getting-started.md`: whenever the setup or the API its code uses changes; run its code against the change.
   * `docs/api-reference.md`: whenever the public API of either package changes.
 
 ## Branches, Commits & Pull Requests

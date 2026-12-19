@@ -1,8 +1,9 @@
 # The server
 
 `MqttWire.Server` is the connection server for ASP.NET Core. This page covers the handler, the
-registration and the options, and the MQTT 5 features a host turns on. Routing messages between
-clients with `MqttTopicRouter` has [a page of its own](router.md).
+registration and the options, and the MQTT 5 features a host turns on. [Getting
+started](getting-started.md) builds a first server and client. Routing messages between clients
+with `MqttTopicRouter` has [a page of its own](router.md).
 
 ## The handler
 
@@ -90,19 +91,10 @@ public sealed class EchoHandler : IMqttWireHandler
 
 ## Registering the server
 
-Register the server and map its endpoint:
-
-```csharp
-using MqttWire.Server;
-
-WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
-builder.Services.AddMqttWireServer<EchoHandler>(options => options.MaxOutgoingBytes = 4 * 1_048_576);
-
-WebApplication app = builder.Build();
-app.UseWebSockets();
-app.MapMqttWire("/mqtt");
-app.Run();
-```
+[Getting started](getting-started.md#2-write-the-handler) shows the registration:
+`AddMqttWireServer<THandler>`, then `UseWebSockets()` and `MapMqttWire("/mqtt")`. The options
+are set in `AddMqttWireServer`'s callback:
+`AddMqttWireServer<EchoHandler>(options => options.MaxOutgoingBytes = 4 * 1_048_576)`.
 
 `AddMqttWireServer<THandler>` registers your handler as a singleton (it must not depend on scoped
 services; it is created when the host starts), the options and the server, and ties the server

@@ -26,13 +26,7 @@ client's and the shared types are in the namespace `MqttWire`, in the package `M
 ## The server
 
 A host registers the server, maps its endpoint, and implements one handler for all connections.
-
-```csharp
-builder.Services.AddMqttWireServer<ChatHandler>(options => options.MaxOutgoingBytes = 4 * 1_048_576);
-...
-app.UseWebSockets();
-app.MapMqttWire("/mqtt");
-```
+[Getting started](getting-started.md) walks through a first host.
 
 The server has five kinds of API:
 
@@ -237,15 +231,6 @@ shared subscriptions and retained messages. The server does not know it; a handl
 calls it after its own checks. Every member is safe to call from any thread. See
 [Routing with MqttTopicRouter](router.md).
 
-```csharp
-private readonly MqttTopicRouter _router = new();
-
-public MqttSubscribeResult OnSubscribe(MqttWireConnection connection, string topicFilter, MqttSubscribeOptions options) =>
-    MayJoin(connection, topicFilter) && _router.Subscribe(connection, topicFilter, options)
-        ? MqttSubscribeResult.Granted(options.QoS)
-        : MqttSubscribeResult.NotAuthorized;
-```
-
 | Method | Purpose | Called from |
 |---|---|---|
 | `new MqttTopicRouter()`, `new MqttTopicRouter(options)` | Creates a router, with the default options or yours. A negative limit throws. | |
@@ -291,20 +276,8 @@ stay valid after `OnPublish` returns.
 
 `MqttWireClient` is a general MQTT 5 client over WebSockets. One instance is one connection: it
 never reconnects. `MqttWireReconnectingClient` is the opt-in client that does. Both run wherever
-.NET 10 or .NET 11 runs, Blazor WebAssembly included. See [The client](client.md).
-
-```csharp
-await using MqttWireClient client = new(new MqttWireClientOptions
-{
-    Uri = new Uri("wss://example.com/mqtt"),
-    ClientId = "my-client",
-    OnMessage = (in MqttPublish message) => Show(message.GetTopic(), message.Payload),
-});
-
-MqttConnectAck ack = await client.ConnectAsync(cancellationToken);
-MqttRequestResult subscribed = await client.SubscribeAsync("chat/general", MqttQoS.AtLeastOnce, cancellationToken);
-MqttRequestResult published = await client.PublishAsync("chat/general", payload, MqttQoS.AtLeastOnce);
-```
+.NET 10 or .NET 11 runs, Blazor WebAssembly included. [Getting started](getting-started.md)
+builds a first client with each, and [The client](client.md) covers the rest.
 
 ### Connecting
 
@@ -433,21 +406,6 @@ the same one to each client you connect, one at a time. See
 `MqttWireReconnectingClient` makes a new `MqttWireClient` for every attempt, backs off between
 attempts, and subscribes again to what you subscribed to through it. It stops when retrying
 cannot help, such as a bad password. See [Reconnecting client](client.md#reconnecting-client).
-
-```csharp
-await using MqttWireReconnectingClient client = new(new MqttWireReconnectOptions
-{
-    ClientOptions = async cancellationToken => new MqttWireClientOptions
-    {
-        Uri = new Uri("wss://example.com/mqtt"),
-        ClientId = "my-client",
-        Password = await GetTokenAsync(cancellationToken),
-    },
-    OnConnected = info => { if (info.IsReconnect) { CatchUp(); } },
-    OnMessage = (in MqttPublish message) => Show(message.GetTopic(), message.Payload),
-});
-await client.StartAsync(cancellationToken);
-```
 
 | Member | Purpose |
 |---|---|

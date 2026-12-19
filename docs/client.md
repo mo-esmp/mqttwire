@@ -1,7 +1,8 @@
 # The client
 
 `MqttWire` is the client package: `MqttWireClient`, and the opt-in reconnecting client. It has
-no dependencies and runs wherever .NET 10 or .NET 11 runs, Blazor WebAssembly included.
+no dependencies and runs wherever .NET 10 or .NET 11 runs, Blazor WebAssembly included. [Getting
+started](getting-started.md) builds a first client of each kind; this page covers the rest.
 
 ## Connecting, subscribing and publishing
 

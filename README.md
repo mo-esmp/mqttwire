@@ -71,6 +71,9 @@ await client.SubscribeAsync("rooms/lobby", MqttQoS.AtLeastOnce, cancellationToke
 MqttRequestResult published = await client.PublishAsync("rooms/lobby", payload, MqttQoS.AtLeastOnce);
 ```
 
+[Getting started](https://github.com/mo-esmp/mqttwire/blob/main/docs/getting-started.md) turns this into a running chat, with a
+console client, in about ten minutes.
+
 ## What you get
 
 - **Your rules, not a broker's.** The handler decides who connects (with the `HttpContext` of
@@ -100,20 +103,10 @@ MqttRequestResult published = await client.PublishAsync("rooms/lobby", payload, 
 | `MqttWire.Server` | ASP.NET Core hosts: the connection server and `MqttTopicRouter`. It depends on `MqttWire` of the same version. |
 | `MqttWire` | Clients: the client, and the opt-in reconnecting client. No dependencies. Works in Blazor WebAssembly. |
 
-In an ASP.NET Core host, add the server. It brings `MqttWire` with it:
-
-```
-dotnet add package MqttWire.Server --prerelease
-```
-
-In a client, whether a console application, a service or a Blazor WebAssembly application, add
-the client only:
-
-```
-dotnet add package MqttWire --prerelease
-```
-
-`MqttWire.Server` needs ASP.NET Core, so it cannot be added to a Blazor WebAssembly project.
+An ASP.NET Core host adds the server, which brings `MqttWire` with it. A client, whether a
+console application, a service or a Blazor WebAssembly application, adds the client only
+([Getting started](https://github.com/mo-esmp/mqttwire/blob/main/docs/getting-started.md) shows both). `MqttWire.Server` needs ASP.NET
+Core, so it cannot be added to a Blazor WebAssembly project.
 
 Both need .NET 10 or .NET 11, and each package carries a build for each. Keep the two on the
 same version: `MqttWire.Server` works only with the `MqttWire` of its own version, and says so
@@ -121,13 +114,14 @@ in its dependency.
 
 ## Documentation
 
-- [API reference](https://github.com/mo-esmp/mqttwire/blob/main/docs/api-reference.md): every public type and member of both packages, with its purpose
+- [Getting started](https://github.com/mo-esmp/mqttwire/blob/main/docs/getting-started.md): a server and a console client chatting, in about ten minutes
 - [The server](https://github.com/mo-esmp/mqttwire/blob/main/docs/server.md): the handler, registration, options, properties, subscription identifiers, sessions and enhanced authentication
-- [Metrics of the server](https://github.com/mo-esmp/mqttwire/blob/main/docs/metrics.md): turning them on, the instruments and their tags, and how to read them
-- [Routing with MqttTopicRouter](https://github.com/mo-esmp/mqttwire/blob/main/docs/router.md): routing between clients, shared subscriptions and retained messages
 - [The client](https://github.com/mo-esmp/mqttwire/blob/main/docs/client.md): connecting, publishing, sessions, authenticating with a challenge, the reconnecting client and Blazor WebAssembly
+- [API reference](https://github.com/mo-esmp/mqttwire/blob/main/docs/api-reference.md): every public type and member of both packages, with its purpose
+- [Routing with MqttTopicRouter](https://github.com/mo-esmp/mqttwire/blob/main/docs/router.md): routing between clients, shared subscriptions and retained messages
 - [MQTT 5 support](https://github.com/mo-esmp/mqttwire/blob/main/docs/mqtt-support.md): what happens to every packet and property, with the limits and deadlines
 - [Performance](https://github.com/mo-esmp/mqttwire/blob/main/docs/performance.md): the measurements, the comparison with MQTTnet, and how to run the benchmarks
+- [Metrics of the server](https://github.com/mo-esmp/mqttwire/blob/main/docs/metrics.md): turning them on, the instruments and their tags, and how to read them
 - [Group chat sample](https://github.com/mo-esmp/mqttwire/tree/main/samples/GroupChat): shared topics through a handler and `MqttTopicRouter`, with a Blazor WebAssembly client
 - [Changelog](https://github.com/mo-esmp/mqttwire/blob/main/CHANGELOG.md) and [roadmap](https://github.com/mo-esmp/mqttwire/blob/main/docs/roadmap.md)
 
