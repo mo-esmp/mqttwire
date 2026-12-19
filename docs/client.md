@@ -1,7 +1,8 @@
 # The client
 
 `MqttWire` is the client package: `MqttWireClient`, and the opt-in reconnecting client. It has
-no dependencies and runs wherever .NET 10 or .NET 11 runs, Blazor WebAssembly included.
+no dependencies and runs wherever .NET 10 or .NET 11 runs, Blazor WebAssembly included. [Getting
+started](getting-started.md) builds a first client of each kind; this page covers the rest.
 
 ## Connecting, subscribing and publishing
 
@@ -196,7 +197,11 @@ while disconnected, and does not send anything a second time. `OnConnected` with
 is your signal to catch up by your own means. With `SessionExpiryInterval` set, it keeps one
 session for its lifetime: a server that kept it sends the messages missed meanwhile, the client
 sends again what was in flight, and on Session Present 1 (`OnConnected`'s
-`info.Ack.SessionPresent`) it does not subscribe again.
+`info.Ack.SessionPresent`) it does not subscribe again to what the server confirmed. It does
+subscribe again to a filter whose subscribe the end of a connection left unanswered, and
+unsubscribes from one you unsubscribed from while away, since the server may still hold it. A
+subscription is remembered only once the server grants it, and `UnsubscribeAsync` forgets the
+filter whatever it answers, `NotConnected` included.
 
 ## Blazor WebAssembly
 

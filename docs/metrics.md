@@ -14,20 +14,15 @@ metrics. With OpenTelemetry (the packages `OpenTelemetry.Extensions.Hosting` and
 here `OpenTelemetry.Exporter.OpenTelemetryProtocol`):
 
 ```csharp
-using MqttWire.Server;
 using OpenTelemetry.Metrics;
 
-WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 builder.Services.AddMqttWireServer<ChatHandler>();
 builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics
     .AddMeter("MqttWire.Server")
     .AddOtlpExporter());
-
-WebApplication app = builder.Build();
-app.UseWebSockets();
-app.MapMqttWire("/mqtt");
-app.Run();
 ```
+
+The rest of the host is as in [Getting started](getting-started.md#2-write-the-handler).
 
 > **Two hosts in one process?** Then this example is not enough: OpenTelemetry selects the meter by
 > its name, so each host's provider exports both hosts' numbers. Every observable instrument, the
