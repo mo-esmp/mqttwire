@@ -121,6 +121,7 @@ in its dependency.
 
 ## Documentation
 
+- [API reference](https://github.com/mo-esmp/mqttwire/blob/main/docs/api-reference.md): every public type and member of both packages, with its purpose
 - [The server](https://github.com/mo-esmp/mqttwire/blob/main/docs/server.md): the handler, registration, options, properties, subscription identifiers, sessions and enhanced authentication
 - [Metrics of the server](https://github.com/mo-esmp/mqttwire/blob/main/docs/metrics.md): turning them on, the instruments and their tags, and how to read them
 - [Routing with MqttTopicRouter](https://github.com/mo-esmp/mqttwire/blob/main/docs/router.md): routing between clients, shared subscriptions and retained messages
