@@ -1,6 +1,6 @@
 # Roadmap
 
-Last updated: 2026-12-18
+Last updated: 2026-12-19
 
 Which release delivers what, for GrainWire and for MqttWire, the MQTT library it will run on.
 It records decisions that have been made; it has no dates, and the version numbers after the
@@ -12,7 +12,8 @@ first preview are proposals. The designs behind it:
 Both designs were approved by the owner on 2026-11-19. Of the work below, GrainWire 0.1.0-preview.1
 exists, and steps 0 to 4 of the order of work are done: MqttWire is finished for its first
 preview, and `MqttWire` and `MqttWire.Server` are on nuget.org since 2026-11-26; the latest is
-0.1.0-preview.6, published on 2026-12-15. Step 5, the first of GrainWire's, is next. On
+10.0.0-preview.1, tagged on 2026-12-19, which follows 0.1.0-preview.6 (the version moved from 0.1.0
+to 10.0.0). Step 5, the first of GrainWire's, is next. On
 2026-11-21 the owner decided that MqttWire is finished first, and GrainWire moves to it afterwards.
 
 ## MqttWire
@@ -27,11 +28,11 @@ MqttWire lives in this repository; its design moved here from GrainWire on 2026-
 | **0.1.0-preview.4** (published on nuget.org on 2026-11-30, by CI from the tag `v0.1.0-preview.4`; [what changed](../CHANGELOG.md#010-preview4-2026-11-30)) | Everything in 0.1.0-preview.3, and `TryPublish`, a publish that keeps nothing for its acknowledgement (#53). `DisposeAsync` no longer completes before the task of the `ConnectAsync` it ends (#55). |
 | **0.1.0-preview.5** (published on nuget.org on 2026-12-01, by CI from the tag `v0.1.0-preview.5`; [what changed](../CHANGELOG.md#010-preview5-2026-12-01)) | Everything in 0.1.0-preview.4, and `MqttTopicRouter`: an optional table of exact topics and the fan-out on top of the handler, which a host calls after its own checks (#36, [its design](specs/2026-12-01-topic-router-design.md)). |
 | **0.1.0-preview.6** (published on nuget.org on 2026-12-15, by CI from the tag `v0.1.0-preview.6`; [what changed](../CHANGELOG.md#010-preview6-2026-12-15)) | Everything in 0.1.0-preview.5, and retained messages (#37, [their design](specs/2026-12-01-retained-messages-design.md)). The server passes the options of a SUBSCRIBE and the Message Expiry Interval of a PUBLISH to the host, and `TrySend` takes a retain flag: what a host needs to keep retained messages itself. `MqttTopicRouter` keeps them for a host that calls it: one message for a topic, in memory, within limits and no longer than its lifetime, sent to a subscriber as its Retain Handling says; and it honours Retain As Published and No Local. A breaking change for every host: `OnSubscribe` takes the options in place of the QoS. And the properties of a PUBLISH (#38, [their design](specs/2026-12-03-publish-properties-design.md)): the host and the client read them, `TrySend` and the client write them, and `MqttTopicRouter` sends them on, unaltered, with what is left of a message's lifetime, live and retained. And limits across connections (#40, [their design](specs/2026-12-07-limits-across-connections-design.md)): a cap on the connections admitted and on the bytes waiting for all of them, both off by default. And sessions across a reconnect (#43, [their design](specs/2026-12-09-sessions-design.md)), off by default: the server keeps the session of a client that asks for one, in memory, within the outgoing limits and for at most `MaxSessionExpiryInterval`, with the host's connection object, and sends again what was in flight; the client and the reconnecting client keep their side in an `MqttClientSession`. And shared subscriptions (#44, [their design](specs/2026-12-12-shared-subscriptions-design.md)), off by default: `MqttTopicRouter` keeps `$share/{ShareName}/{topic}` of an exact topic and sends each message to one member of each group, picked round-robin, by the fewest bytes held, or at random. And subscription identifiers (#45, [their design](specs/2026-12-12-subscription-identifiers-design.md)), off by default: the server passes the identifier of a SUBSCRIBE to the host with the options, `TrySend` attaches one to a delivery, and `MqttTopicRouter` keeps and attaches each subscription's; the client subscribes with one and reads those of a message. And enhanced authentication (#46, [its design](specs/2026-12-13-enhanced-authentication-design.md)), off by default: a host runs a challenge and response exchange in `OnConnectAsync`, which gets the method and the data of a CONNECT and of every AUTH and answers each with a challenge, an acceptance or a refusal; the client names a method, answers each challenge in a callback and hands the server's last word to the caller, and the reconnecting client runs the exchange on every connection. And a sender that evicts connections for `MaxTotalOutgoingBytes` does their link work outside the server-wide relief lock, so that other senders short of room do not wait for it (#64, [its design](specs/2026-12-13-eviction-outside-the-relief-lock-design.md)). |
-| **0.1.0-preview.7** (not tagged yet; [what changes](../CHANGELOG.md#010-preview7)) | Everything in 0.1.0-preview.6, and metrics of the server (#39, [their design](specs/2026-12-16-metrics-design.md), [the page](metrics.md)): one meter, `MqttWire.Server`, from the host's `IMeterFactory`, with eight instruments for the open connections, the away sessions, how connections end and why they are refused, the messages and bytes in and out, and what waits in the outgoing queues. Nothing is counted until somebody listens; no tag holds a client id or a topic. |
+| **10.0.0-preview.1** (tagged `v10.0.0-preview.1` on 2026-12-19, for nuget.org by CI; [what changed](../CHANGELOG.md#1000-preview1-2026-12-19)) | Everything in 0.1.0-preview.6, and metrics of the server (#39, [their design](specs/2026-12-16-metrics-design.md), [the page](metrics.md)): one meter, `MqttWire.Server`, from the host's `IMeterFactory`, with eight instruments for the open connections, the away sessions, how connections end and why they are refused, the messages and bytes in and out, and what waits in the outgoing queues. Nothing is counted until somebody listens; no tag holds a client id or a topic. |
 | **Later, each needing its own design** | Re-authentication on a live connection (AUTH `0x19`; no issue yet). Retained messages from MqttWire's own client: the retain flag of a publish and the options of a subscribe (no issue yet). Wildcards in the router, if a host comes to need them. |
 | **Only if a measurement asks for it** | Own WebSocket framing, if what Kestrel and .NET's WebSocket cost per connection turns out to be most of the total (#41). Less contention on the server's total of waiting bytes when several cores queue at once, keeping its memory bound, if a broadcast a host would run shows the cost the synthetic benchmark does (#72). |
 | **After Unity 7** | A .NET Standard 2.1 build of the client (#42). |
-| **1.0** | The public API is frozen. Not before GrainWire has run on MqttWire and the memory target is met. |
+| **The first stable release** | The public API is frozen. Not before GrainWire has run on MqttWire and the memory target is met. |
 
 Not planned: a raw TCP endpoint, MQTT 3.x, Will messages, topic aliases, Native AOT and trimming
 annotations (the owner, 2026-11-27; #29). Sessions
@@ -54,7 +55,7 @@ connection, are still not planned.
 - **Whether 0.1.0-preview.1 is ever published on MQTTnet.** The design assumes that nothing has
   been published, so the move to MqttWire needs no deprecation step. The first public preview
   could already be the one on MqttWire.
-- **What 1.0 requires** for each package.
+- **What the first stable release requires** for each package.
 - **Dates.**
 
 ## Order of work for the next releases

@@ -11,7 +11,7 @@ decides everything else through one small handler interface, and sends messages 
 itself.
 
 > **Status: preview.** The packages are on NuGet as prereleases. The public API may still change
-> until 1.0.
+> until the first stable release.
 
 ```csharp
 // The server: Program.cs of an ASP.NET Core host.
