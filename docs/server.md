@@ -64,8 +64,10 @@ public sealed class EchoHandler : IMqttWireHandler
   id in: it must be quick and must not call back into the server.
 - `OnSubscribe`, `OnUnsubscribe` and `OnPublish` are called one at a time for a connection, in the
   order the packets arrived, and must return quickly. `OnClosed` is called exactly once for every
-  connection `OnAdmit` accepted, after the last other call for it. A handler method that throws
-  closes its connection with reason code `0x83`.
+  connection `OnAdmit` accepted, after the last other call for it. An exception from
+  `OnConnectAsync` or `OnAdmit` refuses the client with CONNACK `0x83`, and no `OnClosed` follows,
+  since it was never admitted; one from `OnSubscribe`, `OnUnsubscribe` or `OnPublish` closes the
+  connection with `0x83` and `OnClosed(HandlerThrew)`; one from `OnClosed` is only logged.
 - The result types fail closed: only `Accept`, `Accepted` and `Granted` accept, and `default` is
   a refusal with `0x87` (not authorized).
 - The server keeps no record of subscriptions: remembering them, and sending at no higher QoS
@@ -98,9 +100,9 @@ are set in `AddMqttWireServer`'s callback:
 
 `AddMqttWireServer<THandler>` registers your handler as a singleton (it must not depend on scoped
 services; it is created when the host starts), the options and the server, and ties the server
-to the host: when the host stops,
-every connection is closed with `0x8B` (server shutting down), and the server waits for the
-connections to end, every `OnClosed` included, before the web server stops. `MapMqttWire` maps
+to the host: when the host stops, every connection is closed with `0x8B` (server shutting
+down), or aborted when a write to it is in progress, and the server waits for the connections to
+end, every `OnClosed` included, before the web server stops. `MapMqttWire` maps
 the endpoint and returns its `IEndpointConventionBuilder`, so you can add authorization and other
 conventions to it. Clients must ask for the WebSocket sub-protocol `mqtt`. `UseWebSockets()` must
 come before the endpoint.

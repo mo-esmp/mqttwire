@@ -82,14 +82,16 @@ What is in there:
   is the WebSocket endpoint clients connect to. `UseWebSockets()` must come before it.
 - MqttWire is a connection server, not a broker: it speaks MQTT 5 with each client, and asks
   your handler at every step. One handler serves every connection.
-- `OnConnectAsync` decides who connects. Here, anyone with a user name; a real host checks a
-  token or a password, and has the `HttpContext` of the WebSocket request at hand. The name goes
-  into the connection's state slot, `connection.State`.
+- `OnConnectAsync` decides who connects. Here, anyone with a user name, which is a nickname the
+  user picks: nothing checks it, and two people can pick the same one. A real host checks a token
+  or a password, and has the `HttpContext` of the WebSocket request at hand. The name goes into
+  the connection's state slot, `connection.State`.
 - `OnSubscribe` decides what a subscription means. Here, a client may join any room under
   `chat/`, and the `MqttTopicRouter` remembers it. The server itself keeps no subscriptions.
 - `OnPublish` decides where a message goes. Here, only a member of a room may speak in it, and
-  the line goes to the room under the name the client connected with: a client cannot pretend
-  to be someone else, because it never says who it is in the message.
+  the line goes to the room labelled with `connection.State`, the name the client connected
+  with: a client cannot change its label by what it writes in the message. That the label names
+  the right person holds only for a host whose `OnConnectAsync` verifies the user.
 - `OnClosed` is called once for every connection that was let in. The router sends to a
   connection until you remove it.
 - The results fail closed: anything but an explicit accept is a refusal.
@@ -135,7 +137,13 @@ if (!ack.IsConnected)
     return;
 }
 
-await client.SubscribeAsync("chat/lobby", MqttQoS.AtLeastOnce);
+MqttRequestResult joined = await client.SubscribeAsync("chat/lobby", MqttQoS.AtLeastOnce);
+if (!joined.IsSuccess)
+{
+    Console.WriteLine($"(not in chat/lobby: {joined.Status} {joined.ReasonCode})");
+    return;
+}
+
 Console.WriteLine("(in chat/lobby: type a line and press Enter)");
 
 while (Console.ReadLine() is { } text)
@@ -152,6 +160,9 @@ while (Console.ReadLine() is { } text)
   throw for one.
 - `OnMessage` gets each message as an `MqttPublish`, which is valid only while the handler runs:
   copy what must outlive it.
+- `SubscribeAsync` reports its outcome rather than throwing: a refusal from your `OnSubscribe`,
+  or `ConnectionLost` when the connection ended before the server answered. Check it before you
+  count on the subscription.
 - `PublishAsync` at QoS 1 completes with the server's acknowledgement. A refusal from your
   `OnPublish` comes back in it, as `IsSuccess` false and the reason code.
 - The client id names the connection: the server lets one connection per client id in.
@@ -183,9 +194,14 @@ Things to try:
 - **Start a client with a name that is already connected.** The new connection takes over: the
   old client prints `(disconnected: ServerDisconnected SessionTakenOver)`, and the server prints
   `bob left: TakenOver`.
-- **Stop the server** with Ctrl+C. Every client is told `ServerShuttingDown`, and the server
-  calls `OnClosed` for each before it stops. The clients end there: an `MqttWireClient` never
-  reconnects.
+- **Stop the server** with Ctrl+C. A client that is idle, as these are, is told
+  `ServerShuttingDown`; one the server is writing to at that moment sees its link lost instead.
+  The server calls `OnClosed` for each before it stops.
+
+In both cases the connection has ended, and an `MqttWireClient` never reconnects; the program
+has not ended, though. Its input loop still runs, and a line typed now prints
+`(not sent: NotConnected UnspecifiedError)`. Leave it with Ctrl+C, or end its input (Ctrl+D, or
+Ctrl+Z and Enter on Windows).
 
 ## 5. Reconnect by yourself
 
@@ -210,11 +226,19 @@ await using MqttWireReconnectingClient client = new(new MqttWireReconnectOptions
 MqttConnectAck ack = await client.StartAsync();
 ```
 
-Keep the rest. Now stop the server and start it again: the client prints
-`(disconnected: ServerDisconnected)`, then `(back)` once the server is up, and is in
-`chat/lobby` again. A line typed while the server is down is not sent: `PublishAsync` answers
-`NotConnected` at once, and nothing is queued. The lines sent meanwhile are not brought back;
-[sessions](server.md#sessions) do that, when you turn them on.
+Keep the rest, the check of the subscription included: the client subscribes again on every new
+connection only to what the server granted. Now stop the server and start it again: the client
+prints `(disconnected: ServerDisconnected)`, then `(back)` once the server is up, and is in
+`chat/lobby` again.
+
+What happened while it was away is gone. A line typed while the server is down is not sent:
+`PublishAsync` answers `NotConnected` at once, and nothing is queued, with a session or without.
+The lines the others sent meanwhile are not brought back either: the server holds nothing for a
+client that is away, unless the host turns [sessions](server.md#sessions) on and the client asks
+for one with `SessionExpiryInterval`, and sessions are kept in memory, so a server that stops
+ends them all. A session covers a client that loses its
+connection while the server stays up: when it comes back, it is sent the messages the server
+held for it, and its QoS 1 and 2 publishes that were in flight are sent again.
 
 `ClientOptions` is called before every attempt, so a token that has expired can be replaced
 there.

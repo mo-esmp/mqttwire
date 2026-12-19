@@ -42,7 +42,7 @@ The server has five kinds of API:
 
 | API | Purpose |
 |---|---|
-| `services.AddMqttWireServer<THandler>(configure)` (`MqttWireServiceCollectionExtensions`) | Registers the handler as a singleton, the options, the server and the meter factory, and ties the server to the host: when the host stops, every connection is closed with `0x8B` and the server waits for them to end. `configure` sets the [options](#options), and is optional. The handler must not depend on scoped services. |
+| `services.AddMqttWireServer<THandler>(configure)` (`MqttWireServiceCollectionExtensions`) | Registers the handler as a singleton, the options, the server and the meter factory, and ties the server to the host: when the host stops, every connection is closed with `0x8B`, or aborted when a write to it is in progress, and the server waits for them to end. `configure` sets the [options](#options), and is optional. The handler must not depend on scoped services. |
 | `app.MapMqttWire(pattern)` (`MqttWireEndpointRouteBuilderExtensions`) | Maps the endpoint, for example `"/mqtt"`, and returns its `IEndpointConventionBuilder`, for authorization, rate limiting and other conventions. `app.UseWebSockets()` must come before it. A request that is not a WebSocket request, or does not ask for the sub-protocol `mqtt`, is answered with HTTP 400; once the server is stopping, with HTTP 503. |
 | `MqttWireServer` | The server, from dependency injection: see [below](#the-server-object). |
 
@@ -67,8 +67,14 @@ calls it at set moments.
 | `void OnClosed(MqttWireConnection connection, MqttCloseReason reason)` | A connection `OnAdmit` accepted has ended. Called exactly once for it, after every other call for it. | Removes the connection from the router. |
 
 `OnSubscribe`, `OnUnsubscribe` and `OnPublish` are called one at a time for a connection, in the
-order the packets arrived, and must return quickly. A handler method that throws closes its
-connection with `0x83`, and `OnClosed` reports `HandlerThrew`.
+order the packets arrived, and must return quickly. What happens when a method of the handler
+throws depends on the method:
+
+| Method that throws | What happens |
+|---|---|
+| `OnConnectAsync`, `OnAdmit` | The connection is refused with CONNACK `0x83`, and the exception is logged. It was never admitted, so `OnClosed` is not called for it: clean up what you set up for it before you throw. |
+| `OnSubscribe`, `OnUnsubscribe`, `OnPublish` | The connection is closed with `0x83`, and `OnClosed` reports `HandlerThrew`. |
+| `OnClosed` | The exception is logged, and the connection still ends. |
 
 The server keeps no record of subscriptions and sends nothing on by itself: where a message goes
 is the handler's decision, or [the router's](#the-router) when the handler uses one.
@@ -219,8 +225,8 @@ What `OnClosed` reports (`MqttCloseReason`):
 | `MessageTooLargeToSend` | A message handed to `TrySend` was larger than the client accepts, or than `MaxOutgoingBytes`. |
 | `TakenOver` | A new connection with the same client id took its place. |
 | `ClosedByHost` | You called `Close`. |
-| `HandlerThrew` | A method of the handler threw. |
-| `ServerStopping` | The server is stopping. |
+| `HandlerThrew` | `OnSubscribe`, `OnUnsubscribe` or `OnPublish` threw. |
+| `ServerStopping` | The server is stopping: the connection was closed with `0x8B`, or aborted when a write to it was in progress. |
 | `SessionResumed` | The client resumed the session of the connection it replaces: your connection for that session carries on, and this one is no longer yours to use. |
 | `SessionExpired` | The client did not come back within its Session Expiry Interval. |
 
@@ -254,7 +260,7 @@ The options of a router (`MqttTopicRouterOptions`):
 | Option | Default | Purpose |
 |---|---|---|
 | `MaxRetainedMessages` | 10,000 | The most topics that have a retained message at once. 0 keeps none. |
-| `MaxRetainedBytes` | 16 MiB | The most bytes the retained messages hold together, the topic and the payload of each. |
+| `MaxRetainedBytes` | 16 MiB | The most bytes the retained messages hold together: the topic, the payload and the encoded properties of each. |
 | `SharedSubscriptions` | `false` | Whether the router keeps shared subscriptions, `$share/{group}/{topic}`. See [Shared subscriptions](router.md#shared-subscriptions). |
 | `SharedSubscriptionPolicy` | `RoundRobin` | An `MqttSharedSubscriptionPolicy`: which member of a group gets each message: `RoundRobin`, `LeastQueued` (the member whose client has the fewest bytes waiting) or `Random`. |
 
@@ -262,10 +268,10 @@ What `Retain` answers (`MqttRetainResult`):
 
 | Result | Meaning |
 |---|---|
-| `Stored` | The message is kept, in place of the topic's last one. |
-| `Unchanged` | The same payload and QoS again; nothing was copied. |
-| `Cleared` | An empty payload removed the topic's retained message. |
-| `NotRetained` | The publish has no retain flag; nothing changed. |
+| `Stored` | The message is kept, in place of the topic's last one. Also the answer for the same payload and QoS with other properties, and for a message with a lifetime, which starts its lifetime again. A host with storage writes `stored`. |
+| `Unchanged` | Nothing changed: the payload, the QoS and the properties are those of the kept message and neither has a lifetime, or there was no message to remove. In the second case `stored` is the `default` value, with an empty topic. Nothing to write. |
+| `Cleared` | An empty payload, or a lifetime of zero or less, removed the topic's retained message. `stored` holds the topic, with an empty payload: a host with storage deletes it. |
+| `NotRetained` | The publish has no retain flag, or its topic is one the router adds no subscription for: one that begins with `$share/`, or one over 65,526 bytes. Nothing changed. |
 | `Full` | The message would pass `MaxRetainedMessages` or `MaxRetainedBytes`; what was kept stays. Refuse the publish with `0x97` and do not send it on. |
 
 `MqttRetainedMessage`, what `Retain(publish, out stored)` hands out, has `Topic`, `Payload`, `QoS`,
@@ -284,7 +290,7 @@ builds a first client with each, and [The client](client.md) covers the rest.
 | Member | Purpose |
 |---|---|
 | `new MqttWireClient(options)` | Creates a client. The options are checked here: a bad one throws. |
-| `ConnectAsync(cancellationToken)` | Opens the link, sends CONNECT and waits for the CONNACK, at most 10 seconds. Returns an `MqttConnectAck` for every outcome; throws only for a caller bug (called twice), a disposed client or the caller's own cancellation. After a failure the client is finished; a new connection needs a new client. |
+| `ConnectAsync(cancellationToken)` | Opens the link, sends CONNECT and waits for the CONNACK, at most 10 seconds. Returns an `MqttConnectAck` for every outcome of the network and the server. It throws `InvalidOperationException` when it was called before (a client serves one connection) or when the `Session` is held by another client that is connected, `ObjectDisposedException` for a disposed client, and `OperationCanceledException` for the caller's own cancellation; an exception thrown by `ConfigureWebSocket` comes out of it as it is. After a failure, thrown or reported, the client is finished; a new connection needs a new client. |
 | `IsConnected` | Whether the client is connected: from an accepting CONNACK until the end of the connection begins. |
 | `DisposeAsync()` | Ends the connection and waits until it has ended: sends DISCONNECT `0x00` and closes the link, waiting at most two seconds for the server, or cancels a connect in progress. Calling it again only waits. |
 
@@ -382,6 +388,9 @@ only while the handler runs: copy what must outlive it. The server's `OnPublish`
 | `UserProperties` | An `MqttUserPropertyEnumerator`: enumerates the user properties in order, without allocating. Each is an `MqttUtf8UserProperty` with `Name` and `Value` as bytes, `GetName()`, `GetValue()` and `ToUserProperty()`. |
 | `SubscriptionIdentifiers` | An `MqttSubscriptionIdentifierEnumerator`: enumerates the Subscription Identifiers of the subscriptions the message is for (`uint`), without allocating. |
 
+Both enumerators are structs with `GetEnumerator()`, which returns the enumerator itself so that
+`foreach` takes it, `MoveNext()` and `Current`: an `MqttUtf8UserProperty` or a `uint`.
+
 ```csharp
 foreach (MqttUtf8UserProperty property in message.UserProperties)
 {
@@ -404,14 +413,16 @@ the same one to each client you connect, one at a time. See
 ### The reconnecting client
 
 `MqttWireReconnectingClient` makes a new `MqttWireClient` for every attempt, backs off between
-attempts, and subscribes again to what you subscribed to through it. It stops when retrying
-cannot help, such as a bad password. See [Reconnecting client](client.md#reconnecting-client).
+attempts, and subscribes again to what you subscribed to through it, as `SubscribeAsync` below
+says. It stops when retrying cannot help, such as a bad password. See
+[Reconnecting client](client.md#reconnecting-client).
 
 | Member | Purpose |
 |---|---|
 | `new MqttWireReconnectingClient(options)` | Creates the client. The options are checked here. |
 | `StartAsync(cancellationToken)` | Starts the cycle. Completes with the CONNACK of the first connection, or with the refusal that stopped the client (see `OnStopped`); every other failure is retried, so it waits until a connection is made. The token stops the client while the start is pending. |
-| `SubscribeAsync`, `UnsubscribeAsync` | As on `MqttWireClient`, and remembered: a subscription is made again on every new connection, with its QoS and Subscription Identifier. |
+| `SubscribeAsync` | As on `MqttWireClient`, and remembered when the server grants it: the subscription is made again, with its QoS and Subscription Identifier, on every new connection that does not resume a session (see `SessionExpiryInterval` below). A subscribe that fails, `NotConnected` included, is not remembered. |
+| `UnsubscribeAsync` | As on `MqttWireClient`, and forgotten whatever the outcome: a call while disconnected answers `NotConnected` and still forgets the filter. A session that kept it is unsubscribed from it on the next connection that resumes it. |
 | `PublishAsync`, `TryPublish` | As on `MqttWireClient`. Nothing is queued while disconnected: a publish then answers `NotConnected`. |
 | `DisposeAsync()` | Stops everything at once and waits until it has stopped. Do not wait for it inside a callback. |
 
@@ -422,7 +433,7 @@ The options (`MqttWireReconnectOptions`):
 | `ClientOptions` | | Builds the options of each connection; called before every attempt, so an expired token can be replaced. The options it returns must leave `OnMessage` and `OnClosed` unset, and `Session` too when `SessionExpiryInterval` is set. Required. |
 | `InitialDelay` | 500 ms | The delay before the first retry; each later retry doubles it, with a random part of ±20 %. |
 | `MaxDelay` | 15 s | The longest delay, and how long a connection must last for the next retry to wait only `InitialDelay` again. |
-| `SessionExpiryInterval` | `TimeSpan.Zero` (no session) | Over zero, the client keeps one session for its lifetime: on Session Present 1 it does not subscribe again, and what was in flight is sent again. |
+| `SessionExpiryInterval` | `TimeSpan.Zero` (no session) | Over zero, the client keeps one session for its lifetime, and what was in flight is sent again. On Session Present 1 it does not subscribe again to what the server confirmed, but it does subscribe again to a filter the server may not hold: one whose subscribe again, or whose replacement, the end of a connection left unanswered. It also unsubscribes from a filter the server may keep and the client does not remember: one forgotten while away, one whose unsubscribe was left unanswered, and one whose first subscribe was left unanswered or cancelled. On Session Present 0 it subscribes again to everything it remembers. |
 | `OnConnected` | `null` | Called for each connection, after the subscriptions were made again, with an `MqttConnectedInfo`: `IsReconnect` (false for the first) and `Ack`. A reconnect is your signal to catch up. |
 | `OnDisconnected` | `null` | Called once for the end of each connection `OnConnected` reported, with an `MqttClientCloseInfo`. |
 | `OnSubscriptionRefused` | `null` | Called with the filter and the result when the server refused a subscription that was made again. It is no longer remembered. |
@@ -458,11 +469,17 @@ These are in the `MqttWire` namespace and package, and both sides use them.
 |---|---|---|
 | `MqttQoS` | `AtMostOnce` (0), `AtLeastOnce` (1), `ExactlyOnce` (2) | The quality of service of a message or a subscription. |
 | `MqttReasonCode` | See [below](#reason-codes) | The reason codes of MQTT 5, 2.4. |
-| `MqttSubscribeOptions` | `QoS`, `NoLocal`, `RetainAsPublished`, `RetainHandling`, `SubscriptionIdentifier`, `WithQoS(qos)` | What a client asked for one filter. `OnSubscribe` gets it, and passes it to the router; `WithQoS` gives the same options at a lower QoS, for a host that grants less. |
+| `MqttSubscribeOptions` | `new MqttSubscribeOptions(qos, noLocal = false, retainAsPublished = false, retainHandling = SendOnSubscribe, subscriptionIdentifier = 0)`, `QoS`, `NoLocal`, `RetainAsPublished`, `RetainHandling`, `SubscriptionIdentifier`, `WithQoS(qos)` | What a client asked for one filter. `OnSubscribe` gets it, and passes it to the router; `WithQoS` gives the same options at a lower QoS, for a host that grants less. The constructor is for a subscription a host makes itself, or for a test; it throws `ArgumentOutOfRangeException` for a QoS or a retain handling out of range, or an identifier over 268,435,455. |
 | `MqttRetainHandling` | `SendOnSubscribe`, `SendIfNew`, `DoNotSend` | When a subscriber is sent the topic's retained message: at every subscribe, only when the subscription is new, or never. |
 | `MqttPayloadFormat` | `Unspecified`, `Utf8` | The Payload Format Indicator. |
-| `MqttWireUserProperty` | `Name`, `Value` | A user property as strings, for a CONNECT, a CONNACK or a publish. |
+| `MqttWireUserProperty` | `new MqttWireUserProperty(name, value)`, `Name`, `Value` | A user property as strings, for a CONNECT, a CONNACK or a publish. |
 | `MqttPublish` | See [Receiving](#receiving) | A message received: by the client's `OnMessage`, and by the server's `OnPublish`. |
+
+`MqttWireUserProperty`, `MqttRequestResult`, `MqttConnectedInfo` and `MqttClientCloseInfo` are
+record structs, with value equality and a public constructor:
+`MqttRequestResult(status, reasonCode)`, `MqttConnectedInfo(isReconnect, ack)` and
+`MqttClientCloseInfo(reason, reasonCode, reasonString, exception)`. The client makes these three;
+their constructors are for tests and fakes.
 
 `MqttWireClient` does not set the retain flag or the subscription options yet; other MQTT 5
 clients do, and the server and the router honour them.
