@@ -10,7 +10,7 @@ both packages to nuget.org. CI refuses a tag that does not name the newest headi
 tag is pushed, the next change starts a new heading above it. A heading's date, where it has
 one, is the day the release was tagged; nuget.org and the tag also record it.
 
-## 0.1.0-preview.7
+## 0.1.0-preview.7 (2026-12-19)
 
 ### MqttWire.Server
 
