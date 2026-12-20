@@ -1,5 +1,6 @@
 # MqttWire
 
+[![CI](https://github.com/mo-esmp/MqttWire/actions/workflows/ci.yml/badge.svg)](https://github.com/mo-esmp/MqttWire/actions/workflows/ci.yml)
 [![NuGet](https://img.shields.io/nuget/v/MqttWire.svg)](https://www.nuget.org/packages/MqttWire)
 
 A lean MQTT 5 connection server and client for .NET, over WebSockets. Your app decides who
