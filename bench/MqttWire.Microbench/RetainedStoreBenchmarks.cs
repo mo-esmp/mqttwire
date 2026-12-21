@@ -6,8 +6,10 @@ namespace MqttWire.Microbench;
 /// <summary>
 /// Measures what a store for the retained messages costs <see cref="MqttTopicRouter.Retain(in MqttPublish)"/>: a
 /// publish that changes the message, one that repeats it, and four threads that change a topic each, with and
-/// without a store. Before the store exists both rows measure the router as it is, which is the "before" of the
-/// store's report. The class is not sealed because BenchmarkDotNet generates a class that derives from it.
+/// without a store. The store completes every save at once, so that the rows with it measure the router's own part:
+/// the mark, the start of the writer and the writer's work beside the retains. Before the store existed both rows
+/// measured the router as it was, which is the "before" of the store's report. The class is not sealed because
+/// BenchmarkDotNet generates a class that derives from it.
 /// </summary>
 [MemoryDiagnoser]
 public class RetainedStoreBenchmarks
@@ -60,15 +62,27 @@ public class RetainedStoreBenchmarks
     public bool WithStore { get; set; }
 
     /// <summary>
-    /// Makes the router, stores a first message for every topic and makes the work of the threads.
+    /// Makes the router, with a store that completes at once when <see cref="WithStore"/> says so and loads it, stores
+    /// a first message for every topic and makes the work of the threads.
     /// </summary>
+    /// <returns>
+    /// A task that completes when the router is ready.
+    /// </returns>
     /// <exception cref="InvalidOperationException">
     /// A retain did not do what its benchmark measures.
     /// </exception>
     [GlobalSetup]
-    public void Setup()
+    public async Task SetupAsync()
     {
-        _router = new MqttTopicRouter();
+        _router = new MqttTopicRouter(new MqttTopicRouterOptions
+        {
+            RetainedMessageStore = WithStore ? new InstantStore() : null,
+        });
+        if (WithStore)
+        {
+            await _router.LoadRetainedAsync().ConfigureAwait(false);
+        }
+
         for (int i = 0; i < Workers; i++)
         {
             _topics[i] = System.Text.Encoding.UTF8.GetBytes($"state/worker{i}");
@@ -126,4 +140,37 @@ public class RetainedStoreBenchmarks
     /// </summary>
     [Benchmark(OperationsPerInvoke = Workers * RetainsPerWorker)]
     public void ContendedRetain_OwnTopics() => Parallel.For(0, Workers, s_parallel, _changeOwnTopic);
+
+    /// <summary>
+    /// A store that holds nothing and completes every save at once.
+    /// </summary>
+    private sealed class InstantStore : IMqttRetainedMessageStore
+    {
+        /// <summary>
+        /// Gives no record.
+        /// </summary>
+        /// <param name="cancellationToken">
+        /// Not looked at.
+        /// </param>
+        /// <returns>
+        /// An empty sequence.
+        /// </returns>
+        public IAsyncEnumerable<MqttRetainedRecord> LoadAsync(CancellationToken cancellationToken) =>
+            AsyncEnumerable.Empty<MqttRetainedRecord>();
+
+        /// <summary>
+        /// Saves nothing, at once.
+        /// </summary>
+        /// <param name="changes">
+        /// The changes, not kept.
+        /// </param>
+        /// <param name="cancellationToken">
+        /// Not looked at.
+        /// </param>
+        /// <returns>
+        /// A completed task.
+        /// </returns>
+        public Task SaveAsync(IReadOnlyList<MqttRetainedChange> changes, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
 }

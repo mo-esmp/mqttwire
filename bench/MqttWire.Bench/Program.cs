@@ -7,7 +7,8 @@ namespace MqttWire.Bench;
 /// endpoint (the floor) and on MqttWire with a handler that does nothing. It is one program with two roles in two
 /// processes, so that the memory of the clients is never measured with the server's:
 /// <c>server</c> holds the connections and measures itself, and <c>run</c> starts servers, opens the connections
-/// and reads the figures.
+/// and reads the figures. A third role, <c>retained-store</c>, runs the workloads of the retained message store's
+/// measurement in its one process.
 /// </summary>
 internal static class Program
 {
@@ -19,7 +20,7 @@ internal static class Program
     /// <c>run [--small &lt;n&gt;] [--large &lt;n&gt;] [--tls] [--session] [--metrics] [--dumps &lt;folder&gt;]</c>.
     /// With <c>--session</c> the server keeps sessions and every MQTT connection asks for one. With
     /// <c>--metrics</c> a listener in the server's process enables every instrument of MqttWire's meter; the
-    /// process of the clients is the same either way.
+    /// process of the clients is the same either way. Or <c>retained-store --workload slow|outage|recovery|refused</c>.
     /// </param>
     /// <returns>
     /// 0 when the role ran to its end; 1 when the arguments name no role, or the run found something that makes
@@ -42,9 +43,12 @@ internal static class Program
                     HasFlag(args, "--session"),
                     HasFlag(args, "--metrics"),
                     GetString(args, "--dumps"));
+            case "retained-store":
+                return await RetainedStoreRole.RunAsync(GetString(args, "--workload"));
             default:
                 Console.Error.WriteLine("Usage: MqttWire.Bench server [--port <p>] [--tls] [--session] [--metrics]");
                 Console.Error.WriteLine("       MqttWire.Bench run [--small <n>] [--large <n>] [--tls] [--session] [--metrics] [--dumps <folder>]");
+                Console.Error.WriteLine("       MqttWire.Bench retained-store --workload slow|outage|recovery|refused");
                 return 1;
         }
     }
