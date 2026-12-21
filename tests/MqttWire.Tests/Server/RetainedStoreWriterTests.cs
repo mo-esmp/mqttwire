@@ -187,7 +187,8 @@ public sealed class RetainedStoreWriterTests
 
     /// <summary>
     /// Proves that an atomic store that refuses B saves A, which was in B's rounds, and A's removal afterwards; that
-    /// B stays unsaved; and that B is then tried alone after 1, 2 and 4 seconds.
+    /// B stays unsaved; that B is then tried alone after 1, 2 and 4 seconds; and that a stop whose token is canceled
+    /// returns 1.
     /// </summary>
     /// <returns>
     /// A task that completes when the test has run.
@@ -231,6 +232,7 @@ public sealed class RetainedStoreWriterTests
         }
 
         waits.ShouldBe([1, 3, 7]);
+        (await router.StopRetainedAsync(new CancellationToken(canceled: true)).Within("the stop")).ShouldBe(1);
     }
 
     /// <summary>

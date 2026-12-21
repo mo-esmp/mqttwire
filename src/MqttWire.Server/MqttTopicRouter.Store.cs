@@ -27,7 +27,12 @@ public sealed partial class MqttTopicRouter
     /// Gets the number of topics whose storage may differ from the memory: the changes that would be lost should the
     /// process end now. 0 without a store, and when the storage holds what the memory holds.
     /// </summary>
-    public int UnsavedRetainedChanges => _saver?.Unsaved.Count ?? 0;
+    /// <remarks>
+    /// A topic in a save that has not ended is counted, once, also when it changed again since; so a save that hangs
+    /// stays visible in it. After <see cref="StopRetainedAsync"/> has completed, it is the number the stop returned.
+    /// For a health check or a metric.
+    /// </remarks>
+    public int UnsavedRetainedChanges => _saver?.UnsavedCount ?? 0;
 
     /// <summary>
     /// Gets a value indicating whether the calling thread holds the lock of the retained messages, for the tests'
@@ -105,6 +110,36 @@ public sealed partial class MqttTopicRouter
 
         return LoadCoreAsync(saver, cancellationToken);
     }
+
+    /// <summary>
+    /// Saves what is left of the retained messages' changes and then ends the saving for good. Once its task has
+    /// completed the router never calls the store again, and the host may dispose the store; a <c>Retain</c> after it
+    /// changes the memory only.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Every retry that waits, that of a topic the store refused included, is made at once, once; a failure after
+    /// that waits as before, so with a storage that is down, or a record it never takes, the stop ends only by its
+    /// token. A host gives it one.
+    /// </para>
+    /// <para>
+    /// Canceling the token does not throw, whatever the store does with the token of its save: it cancels that token,
+    /// waits for the save in progress to end, makes no other call, and completes. A token that is canceled already
+    /// when the call is made does the same.
+    /// </para>
+    /// </remarks>
+    /// <param name="cancellationToken">
+    /// Ends the stop without what is left being saved.
+    /// </param>
+    /// <returns>
+    /// The number of topics that were not saved: 0 when the storage holds what the memory holds. 0 at once without a
+    /// store and when no load has succeeded. A second call returns the first one's task.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// A load runs; nothing changes.
+    /// </exception>
+    public Task<int> StopRetainedAsync(CancellationToken cancellationToken = default) =>
+        _saver?.StopAsync(cancellationToken) ?? Task.FromResult(0);
 
     /// <summary>
     /// Gives the retained messages as the table holds them, with no look at their lifetimes, for the tests.

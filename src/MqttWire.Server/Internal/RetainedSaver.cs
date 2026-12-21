@@ -60,6 +60,16 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     private static readonly TimerCallback s_onTimer = static state => ((RetainedSaver)state!).OnTimer();
 
     /// <summary>
+    /// What the stop's token calls when it is canceled.
+    /// </summary>
+    private static readonly Action<object?> s_onStopCanceled = static state => ((RetainedSaver)state!).OnStopCanceled();
+
+    /// <summary>
+    /// The task of a stop that had nothing to save: 0 at once.
+    /// </summary>
+    private static readonly Task<int> s_nothingLeft = Task.FromResult(0);
+
+    /// <summary>
     /// The router, whose expired messages a round takes out of the memory.
     /// </summary>
     private readonly MqttTopicRouter _router;
@@ -75,9 +85,44 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     private readonly List<RetainedMessage> _expired = [];
 
     /// <summary>
+    /// The source of the token every <c>SaveAsync</c> gets. It is canceled only for the stop's token, and never
+    /// under the gate. It is never disposed: it has no timer, and the stop token's callback may cancel it at any
+    /// moment, also after the stop has completed.
+    /// </summary>
+#pragma warning disable S2930 // Never disposed on purpose, as the summary says.
+    private readonly CancellationTokenSource _saves = new();
+#pragma warning restore S2930
+
+    /// <summary>
     /// The phase, written under the gate and read with a volatile read.
     /// </summary>
     private int _phase;
+
+    /// <summary>
+    /// The topics left unsaved by the stop, which <see cref="UnsavedCount"/> gives once it has completed.
+    /// </summary>
+    private int _leftAtStop;
+
+    /// <summary>
+    /// The stop's token, which the writer looks at before each round and before each call of the store; the
+    /// default value before the stop.
+    /// </summary>
+    private CancellationToken _stopToken;
+
+    /// <summary>
+    /// What completes the stop's task; <see langword="null"/> before the stop.
+    /// </summary>
+    private TaskCompletionSource<int>? _stopCompletion;
+
+    /// <summary>
+    /// The stop's task, which a second call returns; <see langword="null"/> before the stop.
+    /// </summary>
+    private Task<int>? _stopTask;
+
+    /// <summary>
+    /// The registration of <see cref="OnStopCanceled"/> with the stop's token, let go when the stop completes.
+    /// </summary>
+    private CancellationTokenRegistration _stopRegistration;
 
     /// <summary>
     /// 1 when a writer was asked for and is not queued yet; taken with an exchange by whoever queues it.
@@ -172,6 +217,11 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
         get => Volatile.Read(ref _phase);
         set => Volatile.Write(ref _phase, value);
     }
+
+    /// <summary>
+    /// Gets the number of topics whose storage may differ from the memory; after the stop, the number it left.
+    /// </summary>
+    public int UnsavedCount => Phase == Stopped ? Volatile.Read(ref _leftAtStop) : Unsaved.Count;
 
     /// <summary>
     /// Gets a value indicating whether a writer runs or was asked for, for the tests. It takes the gate.
@@ -289,6 +339,77 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     void IThreadPoolWorkItem.Execute() => _ = WriteAsync();
 
     /// <summary>
+    /// Saves what is left and ends the saving for good (the design of the store, 5.2). Every retry that waits is made
+    /// at once, once; canceling the token cancels the token of the save in progress, waits for it to end, and makes
+    /// no other. No part of it runs the store's code, or a callback of it, under <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="cancellationToken">
+    /// Ends the stop without what is left being saved.
+    /// </param>
+    /// <returns>
+    /// The stop's task: the number of topics left unsaved. A second call returns the first one's task; before a load
+    /// the stop has nothing to save and returns 0 at once.
+    /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// A load runs; nothing changes.
+    /// </exception>
+    public Task<int> StopAsync(CancellationToken cancellationToken)
+    {
+        TaskCompletionSource<int> completion;
+        lock (Gate)
+        {
+            switch (_phase)
+            {
+                case NotLoaded:
+                    Phase = Stopped;
+                    _stopTask = s_nothingLeft;
+                    return _stopTask;
+                case Loading:
+                    throw new InvalidOperationException(
+                        "The router's retained messages are being loaded: stop them once the load has ended.");
+                case Stopping or Stopped:
+                    return _stopTask!;
+            }
+
+            Phase = Stopping;
+            completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _stopCompletion = completion;
+            _stopTask = completion.Task;
+            _stopToken = cancellationToken;
+
+            // Every wait is over now, once: a failure after this waits as before.
+            _roundDueAt = 0;
+            _tryDueAt = 0;
+            if (!_running && (Unsaved.HasWaiting || Unsaved.HasHeldBack))
+            {
+                _running = true;
+                Volatile.Write(ref _asked, 1);
+            }
+        }
+
+        // A token that is canceled already runs the callback right here, with no lock held.
+        CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(s_onStopCanceled, this);
+        bool stopped;
+        lock (Gate)
+        {
+            stopped = _phase == Stopped;
+            if (!stopped)
+            {
+                _stopRegistration = registration;
+            }
+        }
+
+        if (stopped)
+        {
+            registration.Unregister();
+        }
+
+        StartWriterIfAsked();
+        TryCompleteStop();
+        return completion.Task;
+    }
+
+    /// <summary>
     /// Gives the router's clock's timestamp, read once for the caller.
     /// </summary>
     /// <param name="now">
@@ -353,12 +474,14 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
         while (true)
         {
             bool isTry;
+            CancellationToken stop;
             lock (Gate)
             {
-                if (!TakeLocked(out isTry))
+                stop = _stopToken;
+                if (stop.IsCancellationRequested || _phase == Stopped || !TakeLocked(out isTry))
                 {
                     EndLocked();
-                    return;
+                    break;
                 }
             }
 
@@ -368,11 +491,15 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
                 continue;
             }
 
-            bool succeeded;
+            bool succeeded = false;
             try
             {
-                await Store.SaveAsync(_changes, CancellationToken.None).ConfigureAwait(false);
-                succeeded = true;
+                // Looked at again with no lock held: a stop canceled since the round was taken makes no call.
+                if (!stop.IsCancellationRequested)
+                {
+                    await Store.SaveAsync(_changes, _saves.Token).ConfigureAwait(false);
+                    succeeded = true;
+                }
             }
 #pragma warning disable CA1031 // The store is the host's code: whatever it throws, a null task included, is a failed save.
             catch (Exception)
@@ -387,6 +514,60 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
                 CompleteLocked(isTry, succeeded);
             }
         }
+
+        TryCompleteStop();
+    }
+
+    /// <summary>
+    /// Hands the cancellation of the stop's token on to the token of the save in progress, and completes the stop
+    /// when no save runs. What the store's callbacks throw is theirs: it reaches neither the router nor the caller.
+    /// </summary>
+    private void OnStopCanceled()
+    {
+        try
+        {
+            _saves.Cancel();
+        }
+        catch (AggregateException)
+        {
+            // What the store's callbacks threw: the host's code, not the stop's. The stop waits for the save's end.
+        }
+
+        TryCompleteStop();
+    }
+
+    /// <summary>
+    /// Completes the stop when it can be: no writer runs, and nothing is left unsaved or the stop's token was
+    /// canceled. Whoever first finds that true completes it: the stop's call, its token's callback, or the writer at
+    /// its end. The table is let go, and the timer, so the router calls the store no more.
+    /// </summary>
+    private void TryCompleteStop()
+    {
+        TaskCompletionSource<int>? completion;
+        CancellationTokenRegistration registration;
+        int left;
+        lock (Gate)
+        {
+            if (_phase != Stopping || _running
+                || (Unsaved.Count != 0 && !_stopToken.IsCancellationRequested))
+            {
+                return;
+            }
+
+            left = Unsaved.Count;
+            Unsaved.Release();
+            Volatile.Write(ref _leftAtStop, left);
+            Phase = Stopped;
+            _timer?.Dispose();
+            _timer = null;
+            _timerDueAt = 0;
+            completion = _stopCompletion;
+            registration = _stopRegistration;
+            _stopRegistration = default;
+        }
+
+        registration.Unregister();
+        completion?.TrySetResult(left);
     }
 
     /// <summary>
@@ -495,6 +676,11 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     private void EndLocked()
     {
         _running = false;
+        if (_phase == Stopped)
+        {
+            return;
+        }
+
         long earliest = long.MaxValue;
         if (Unsaved.HasHeldBack && _tryDueAt != 0)
         {
