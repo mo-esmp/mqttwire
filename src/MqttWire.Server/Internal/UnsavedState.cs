@@ -43,4 +43,9 @@ internal enum UnsavedState : byte
     /// The topic failed in a round of its own, and is tried alone, apart from the rounds, until a try succeeds.
     /// </summary>
     HeldBack = 32,
+
+    /// <summary>
+    /// The topic was held back and waited when the stop began, and the stop still owes it its one try at once.
+    /// </summary>
+    OwedByTheStop = 64,
 }

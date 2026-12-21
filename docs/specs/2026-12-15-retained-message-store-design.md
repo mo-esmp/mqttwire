@@ -345,7 +345,8 @@ restart, though the storage could have deleted it. So:
   its topics back to 0.
 - **A topic whose round fails with nothing else in it is held back.** It leaves the two lines and
   is tried alone: the first time after 1 second, then after 2, 4 and so on up to 30, one of the
-  topics held back for each try, in the order they came. A try that succeeds makes the next at
+  topics held back for each try, the removals first and each in the order they came, so that a try
+  looks at one topic however many are held back. A try that succeeds makes the next at
   once. A try that fails delays no other round, and the wait of 1 to 30 seconds after a round that
   failed delays no try.
 - **A topic that is held back stays so when it changes,** and is written as the memory holds it at
@@ -669,7 +670,8 @@ written (2026-12-21), with its decisions:
 6. **The writer never waits:** it runs what is due and ends, and one timer of the router's
    `TimeProvider` starts it again for a retry.
 7. **A message held back is not tried while 256 or more removals wait,** as no other message is
-   written then (5.3).
+   written then (5.3). It is tried as soon as they are fewer, with no wait of its own: the review
+   of the pull request found that a wait set while it could not be tried outlasted a stop.
 
 And what the building settled, each a case this design left open:
 
@@ -686,9 +688,20 @@ And what the building settled, each a case this design left open:
     After a call that failed it waits as any round that failed: in an outage, new topics that come
     one at a time would otherwise each make a call at once, past the two in 30 seconds of 5.4. The
     review of the branch found it.
-12. **The stop tries every topic held back at once,** one try each, in the order they were held
-    back, before a failed try waits again (5.2); the first version tried only the first of them at
-    once. The review of the branch found it.
+12. **The stop tries every topic held back at once,** one try each, the removals first and each in
+    the order they were held back, before a failed try waits again (5.2); the first version tried
+    only the first of them at once. The review of the branch found it. Each topic held back when
+    the stop begins is marked as owed its try, and a call already running then, a try or a round,
+    uses up none of the stop's tries nor the rounds' retry at once: the review of the pull request
+    found that a try running at the stop took the turn of the topic behind it.
+13. **The removals and the messages held back are two lines,** so that choosing a try takes the
+    head of one of them, under the lock, whatever their length (5.3 bounds a round to 256 topics
+    looked at). The first version looked through every message held back while 256 removals were
+    outstanding. The review of the pull request found it.
+14. **The sample's store checks a message's topic, payload and properties against its limits
+    before it writes,** the limits its load holds a row to, so that a change it could not load is
+    refused and stays unsaved instead of failing the next start. Its table must be keyed by the
+    topic alone. The review of the pull request found both.
 
 **Measured** (the tests in `TopicRouterCostTests`, on .NET 10 and 11): a message that waits to be
 saved costs 51 to 52 bytes beside what the memory holds anyway, within the 64 the tests allow; a

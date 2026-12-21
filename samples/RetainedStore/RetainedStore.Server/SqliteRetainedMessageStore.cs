@@ -54,11 +54,13 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
         """;
 
     /// <summary>
-    /// The columns the table must have, in order, with their types.
+    /// The columns the table must have, in order, with their types and their place in the primary key: the topic
+    /// alone, 1, and 0 for every other.
     /// </summary>
-    private static readonly (string Name, string Type)[] s_columns =
+    private static readonly (string Name, string Type, long Key)[] s_columns =
     [
-        ("topic", "BLOB"), ("payload", "BLOB"), ("qos", "INTEGER"), ("expires_at", "INTEGER"), ("properties", "BLOB"),
+        ("topic", "BLOB", 1), ("payload", "BLOB", 0), ("qos", "INTEGER", 0), ("expires_at", "INTEGER", 0),
+        ("properties", "BLOB", 0),
     ];
 
     /// <summary>
@@ -84,8 +86,8 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
     /// The connection string, such as <c>Data Source=retained.db;Default Timeout=5</c>.
     /// </param>
     /// <exception cref="InvalidDataException">
-    /// The file has a table named <c>retained</c> that is not strict, has row ids, or has other columns: it is not
-    /// this store's, and nothing is written to it.
+    /// The file has a table named <c>retained</c> that is not strict, has row ids, has other columns, or is keyed by
+    /// another column than the topic: it is not this store's, and nothing is written to it.
     /// </exception>
     /// <exception cref="SqliteException">
     /// The file cannot be opened.
@@ -123,17 +125,20 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
     }
 
     /// <summary>
-    /// Gets the longest topic a load reads; a longer one fails the load before it is read.
+    /// Gets the longest topic a save writes and a load reads: a save with a longer one fails before it writes, and a
+    /// load fails before it reads one.
     /// </summary>
     public int MaxTopicBytes { get; init; } = DefaultMaxTopicBytes;
 
     /// <summary>
-    /// Gets the longest payload a load reads; a longer one fails the load before it is read.
+    /// Gets the longest payload a save writes and a load reads: a save with a longer one fails before it writes, and a
+    /// load fails before it reads one.
     /// </summary>
     public int MaxPayloadBytes { get; init; } = DefaultMaxValueBytes;
 
     /// <summary>
-    /// Gets the longest properties a load reads; longer ones fail the load before they are read.
+    /// Gets the longest properties a save writes and a load reads: a save with longer ones fails before it writes, and
+    /// a load fails before it reads them.
     /// </summary>
     public int MaxPropertiesBytes { get; init; } = DefaultMaxValueBytes;
 
@@ -175,8 +180,9 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
     }
 
     /// <summary>
-    /// Writes a batch in one transaction: an upsert for each message and a delete for each removal. The token is
-    /// looked at between two commands; whatever fails, the transaction is rolled back before the task ends.
+    /// Writes a batch in one transaction: an upsert for each message and a delete for each removal. Every message's
+    /// lengths are checked against the store's limits first, so that the file never holds a row its load refuses. The
+    /// token is looked at between two commands; whatever fails, the transaction is rolled back before the task ends.
     /// </summary>
     /// <param name="changes">
     /// The changes, one for each topic.
@@ -187,6 +193,10 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
     /// <returns>
     /// A task that completes when the batch is in the file.
     /// </returns>
+    /// <exception cref="InvalidDataException">
+    /// A message's topic, payload or properties are longer than the store's limit; nothing of the batch was written.
+    /// The router keeps the topic unsaved.
+    /// </exception>
     /// <exception cref="SqliteException">
     /// The file refused the batch, or another connection held its lock longer than the timeout; nothing of the batch
     /// was written.
@@ -197,6 +207,11 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
     public async Task SaveAsync(IReadOnlyList<MqttRetainedChange> changes, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(changes);
+        for (int i = 0; i < changes.Count; i++)
+        {
+            CheckLengths(changes[i]);
+        }
+
         await using SqliteTransaction transaction = (SqliteTransaction)await _connection
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -249,8 +264,8 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
     /// <returns>
     /// The description.
     /// </returns>
-    private static string DescribeKey(long length, byte[] start) =>
-        $"the topic of {length} bytes that starts 0x{Convert.ToHexString(start, 0, Math.Min(start.Length, KeyBytesNamed))}";
+    private static string DescribeKey(long length, ReadOnlySpan<byte> start) =>
+        $"the topic of {length} bytes that starts 0x{Convert.ToHexString(start[..Math.Min(start.Length, KeyBytesNamed)])}";
 
     /// <summary>
     /// Gives the array a memory is all of, or a copy of it.
@@ -266,6 +281,39 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
             && segment.Count == segment.Array!.Length
             ? segment.Array
             : memory.ToArray();
+
+    /// <summary>
+    /// Checks a message's topic, payload and properties against the store's limits, the same that a load holds them
+    /// to. A removal is not checked: deleting a row the file cannot hold changes nothing.
+    /// </summary>
+    /// <param name="change">
+    /// The change.
+    /// </param>
+    /// <exception cref="InvalidDataException">
+    /// A value is longer than its limit.
+    /// </exception>
+    private void CheckLengths(MqttRetainedChange change)
+    {
+        if (change.Record is not { } record)
+        {
+            return;
+        }
+
+        ReadOnlySpan<byte> topic = change.Topic.Utf8;
+        Check("topic", topic.Length, MaxTopicBytes, topic);
+        Check("payload", record.Payload.Length, MaxPayloadBytes, topic);
+        Check("properties", record.Properties.Encoded.Length, MaxPropertiesBytes, topic);
+
+        static void Check(string name, int length, int limit, ReadOnlySpan<byte> topic)
+        {
+            if (length > limit)
+            {
+                throw new InvalidDataException(
+                    $"The {name} of {DescribeKey(topic.Length, topic)} is {length} bytes long, over the store's limit "
+                    + $"of {limit}: the batch was not written.");
+            }
+        }
+    }
 
     /// <summary>
     /// Writes one change with the prepared commands.
@@ -406,7 +454,8 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
     }
 
     /// <summary>
-    /// Checks that the table named <c>retained</c> is this store's: strict, without row ids, and with its columns.
+    /// Checks that the table named <c>retained</c> is this store's: strict, without row ids, and with its columns,
+    /// keyed by the topic alone.
     /// </summary>
     /// <exception cref="InvalidDataException">
     /// It is not.
@@ -425,14 +474,15 @@ public sealed class SqliteRetainedMessageStore : IMqttRetainedMessageStore, IAsy
         }
 
         using SqliteCommand info = _connection.CreateCommand();
-        info.CommandText = "SELECT name, type FROM pragma_table_info('retained') ORDER BY cid;";
+        info.CommandText = "SELECT name, type, pk FROM pragma_table_info('retained') ORDER BY cid;";
         using SqliteDataReader columns = info.ExecuteReader();
-        foreach ((string name, string type) in s_columns)
+        foreach ((string name, string type, long key) in s_columns)
         {
-            if (!columns.Read() || columns.GetString(0) != name || columns.GetString(1) != type)
+            if (!columns.Read() || columns.GetString(0) != name || columns.GetString(1) != type
+                || columns.GetInt64(2) != key)
             {
                 throw new InvalidDataException(
-                    "The columns of the table 'retained' of the file are not this store's.");
+                    "The columns of the table 'retained' of the file, or its primary key, are not this store's.");
             }
         }
 

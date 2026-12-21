@@ -3,9 +3,9 @@
 /// <summary>
 /// The topics of an <see cref="MqttTopicRouter"/> whose storage may differ from its memory (the design of the store,
 /// 5.3 and 5.4): a table of topics, not a queue of changes, so it grows with the topics and never with the publishes.
-/// Each topic has one slot of 32 bytes in one array, linked by index into one of three lines that are each first in,
-/// first out: the removals, the messages, and the topics held back. A topic that waits to be removed is also in a
-/// dictionary by its bytes, so that a message set again for it finds its slot.
+/// Each topic has one slot of 32 bytes in one array, linked by index into one of four lines that are each first in,
+/// first out: the removals, the messages, and the removals and the messages held back. A topic that waits to be
+/// removed is also in a dictionary by its bytes, so that a message set again for it finds its slot.
 /// </summary>
 /// <remarks>
 /// Every member is called with the router's lock of its retained messages held, or from one thread in the tests. It
@@ -34,9 +34,15 @@ internal sealed class UnsavedTopics
     private const int MessageLine = 1;
 
     /// <summary>
-    /// The line of the topics held back, tried one at a time.
+    /// The line of the removals held back, tried one at a time before the messages held back.
     /// </summary>
-    private const int HeldBackLine = 2;
+    private const int HeldRemovalLine = 2;
+
+    /// <summary>
+    /// The line of the messages held back, tried one at a time while fewer than <see cref="RoundSize"/> removals are
+    /// outstanding.
+    /// </summary>
+    private const int HeldMessageLine = 3;
 
     /// <summary>
     /// The slots of a first array.
@@ -51,12 +57,12 @@ internal sealed class UnsavedTopics
     /// <summary>
     /// The first slot of each line, or -1.
     /// </summary>
-    private readonly int[] _heads = [-1, -1, -1];
+    private readonly int[] _heads = [-1, -1, -1, -1];
 
     /// <summary>
     /// The last slot of each line, or -1.
     /// </summary>
-    private readonly int[] _tails = [-1, -1, -1];
+    private readonly int[] _tails = [-1, -1, -1, -1];
 
     /// <summary>
     /// The slots of the round that is in progress, in the order they were taken.
@@ -84,7 +90,7 @@ internal sealed class UnsavedTopics
     private int _count;
 
     /// <summary>
-    /// The slots in the line of the topics held back.
+    /// The slots in the two lines of the topics held back.
     /// </summary>
     private int _heldBackCount;
 
@@ -110,7 +116,15 @@ internal sealed class UnsavedTopics
     /// <summary>
     /// Gets a value indicating whether a topic is held back and waits for its try.
     /// </summary>
-    public bool HasHeldBack => _heads[HeldBackLine] >= 0;
+    public bool HasHeldBack => _heldBackCount > 0;
+
+    /// <summary>
+    /// Gets a value indicating whether a try can take a topic held back now: a removal is held back, or a message is
+    /// while fewer than <see cref="RoundSize"/> removals are outstanding. When it is <see langword="false"/> and a
+    /// topic is held back, the try waits for the rounds to save removals, not for a time.
+    /// </summary>
+    public bool CanTakeHeldBack =>
+        _heads[HeldRemovalLine] >= 0 || (_heads[HeldMessageLine] >= 0 && RemovalCount < RoundSize);
 
     /// <summary>
     /// Gets how many topics are held back.
@@ -158,8 +172,9 @@ internal sealed class UnsavedTopics
         }
 
         ref UnsavedTopic entry = ref _slots[slot];
-        bool waitsAsRemoval = (entry.State & (UnsavedState.Waiting | UnsavedState.HeldBack)) == UnsavedState.Waiting
-            && entry.Message is null;
+        UnsavedState line = entry.State & (UnsavedState.Waiting | UnsavedState.HeldBack);
+        bool waitsAsRemoval = line == UnsavedState.Waiting && entry.Message is null;
+        bool heldAsRemoval = line == (UnsavedState.Waiting | UnsavedState.HeldBack) && entry.Message is null;
         if (entry.Message is null)
         {
             // A slot without a message is a removal, which AddRemoved put in the dictionary; a slot's topic is never
@@ -176,6 +191,11 @@ internal sealed class UnsavedTopics
         {
             Unlink(slot, RemovalLine);
             Append(slot, MessageLine);
+        }
+        else if (heldAsRemoval)
+        {
+            Unlink(slot, HeldRemovalLine);
+            Append(slot, HeldMessageLine);
         }
         else if ((entry.State & UnsavedState.InRound) != UnsavedState.None)
         {
@@ -220,10 +240,21 @@ internal sealed class UnsavedTopics
             return;
         }
 
-        // In the round, or held back: it stays where it is. It was in a round, so the storage may hold it.
+        // In the round, or held back: it stays in the round, or held back as a removal from now on. It was in a round,
+        // so the storage may hold it.
+        bool heldBack = (entry.State & UnsavedState.Waiting) != UnsavedState.None;
+        if (heldBack)
+        {
+            Unlink(slot, HeldMessageLine);
+        }
+
         Drop(slot);
         AddRemoved(slot);
-        if ((entry.State & UnsavedState.InRound) != UnsavedState.None)
+        if (heldBack)
+        {
+            Append(slot, HeldRemovalLine);
+        }
+        else if ((entry.State & UnsavedState.InRound) != UnsavedState.None)
         {
             entry.State |= UnsavedState.Changed;
         }
@@ -294,8 +325,9 @@ internal sealed class UnsavedTopics
     }
 
     /// <summary>
-    /// Takes the try of a topic held back, as a round of one: the first in its line that can be taken. A message is
-    /// not taken while <see cref="RoundSize"/> or more removals are outstanding: it goes to the end of its line.
+    /// Takes the try of a topic held back, as a round of one: the first removal held back, or when none is, the first
+    /// message held back, which is not taken while <see cref="RoundSize"/> or more removals are outstanding. It looks
+    /// at one topic, whatever the length of the lines.
     /// </summary>
     /// <param name="changes">
     /// The list the change is added to; empty. It stays empty when no topic held back can be taken now.
@@ -306,24 +338,50 @@ internal sealed class UnsavedTopics
     /// <param name="expired">
     /// The list a message found past its lifetime is added to.
     /// </param>
-    public void TakeHeldBack(List<MqttRetainedChange> changes, TimeProvider time, List<RetainedMessage> expired)
+    /// <returns>
+    /// <see langword="true"/> when the topic taken was owed its try by the stop, which it no longer is.
+    /// </returns>
+    public bool TakeHeldBack(List<MqttRetainedChange> changes, TimeProvider time, List<RetainedMessage> expired)
     {
-        Clock clock = default;
-        for (int looked = _heldBackCount; looked > 0; looked--)
+        int line = HeldRemovalLine;
+        int slot = _heads[line];
+        if (slot < 0)
         {
-            int slot = _heads[HeldBackLine];
-            Unlink(slot, HeldBackLine);
-            if (_slots[slot].Message is not null && RemovalCount >= RoundSize)
+            line = HeldMessageLine;
+            slot = _heads[line];
+            if (slot < 0 || RemovalCount >= RoundSize)
             {
-                Append(slot, HeldBackLine);
-                continue;
-            }
-
-            if (Take(slot, changes, time, expired, ref clock))
-            {
-                return;
+                return false;
             }
         }
+
+        Unlink(slot, line);
+        ref UnsavedTopic entry = ref _slots[slot];
+        bool owed = (entry.State & UnsavedState.OwedByTheStop) != UnsavedState.None;
+        entry.State &= ~UnsavedState.OwedByTheStop;
+        Clock clock = default;
+        _ = Take(slot, changes, time, expired, ref clock);
+        return owed;
+    }
+
+    /// <summary>
+    /// Notes, when the stop begins, that it owes each topic held back its one try at once. It looks at every topic
+    /// held back, once for the stop.
+    /// </summary>
+    /// <returns>
+    /// The number of topics held back that wait.
+    /// </returns>
+    public int OweEachHeldBackATry()
+    {
+        for (int line = HeldRemovalLine; line <= HeldMessageLine; line++)
+        {
+            for (int slot = _heads[line]; slot >= 0; slot = _slots[slot].Next)
+            {
+                _slots[slot].State |= UnsavedState.OwedByTheStop;
+            }
+        }
+
+        return _heldBackCount;
     }
 
     /// <summary>
@@ -380,7 +438,7 @@ internal sealed class UnsavedTopics
             {
                 newlyHeld |= (state & UnsavedState.HeldBack) == UnsavedState.None;
                 entry.State |= UnsavedState.HeldBack;
-                Append(slot, HeldBackLine);
+                Append(slot, entry.Message is null ? HeldRemovalLine : HeldMessageLine);
                 continue;
             }
 
@@ -614,7 +672,7 @@ internal sealed class UnsavedTopics
         }
 
         _tails[line] = slot;
-        if (line == HeldBackLine)
+        if (line >= HeldRemovalLine)
         {
             _heldBackCount++;
         }
@@ -653,7 +711,7 @@ internal sealed class UnsavedTopics
         entry.Next = -1;
         entry.Previous = -1;
         entry.State &= ~UnsavedState.Waiting;
-        if (line == HeldBackLine)
+        if (line >= HeldRemovalLine)
         {
             _heldBackCount--;
         }

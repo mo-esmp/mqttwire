@@ -48,10 +48,12 @@ is not 0.
 **`SqliteRetainedMessageStore.cs`**:
 
 - **The topic is a `BLOB` key,** compared by its exact bytes, in a `STRICT` table `WITHOUT ROWID`.
-  The store refuses to open a file whose table `retained` has another shape, and changes nothing
-  in it.
+  The store refuses to open a file whose table `retained` has another shape or another primary key,
+  and changes nothing in it.
 - **A save is repeatable:** an upsert, and a delete that may find nothing, in one transaction that
-  is rolled back when anything fails. The router tries a batch that failed again, in smaller
+  is rolled back when anything fails. A message whose topic, payload or properties are longer than
+  the store's limits fails the save before anything is written, so the file never holds a row its
+  load refuses. The router tries a batch that failed again, in smaller
   batches, and a topic the file refuses alone is held back while the others are saved.
 - **A load checks every row before it reads it:** the type and the length of the topic, the
   payload and the properties, a QoS of 0, 1 or 2, a time a `DateTimeOffset` can hold, and the

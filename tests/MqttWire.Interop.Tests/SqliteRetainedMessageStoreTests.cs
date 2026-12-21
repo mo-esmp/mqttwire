@@ -31,6 +31,7 @@ public sealed class SqliteRetainedMessageStoreTests : IDisposable
         "CREATE TABLE retained (topic BLOB NOT NULL PRIMARY KEY, payload BLOB NOT NULL, qos INTEGER NOT NULL, expires_at INTEGER, properties BLOB) WITHOUT ROWID;",
         "CREATE TABLE retained (topic BLOB NOT NULL PRIMARY KEY, payload BLOB NOT NULL, qos INTEGER NOT NULL, expires_at INTEGER, properties BLOB) STRICT;",
         "CREATE TABLE retained (topic BLOB NOT NULL PRIMARY KEY, payload BLOB NOT NULL, qos INTEGER NOT NULL, expires_at INTEGER, properties BLOB, note TEXT) STRICT, WITHOUT ROWID;",
+        "CREATE TABLE retained (topic BLOB NOT NULL UNIQUE, payload BLOB NOT NULL PRIMARY KEY, qos INTEGER NOT NULL, expires_at INTEGER, properties BLOB) STRICT, WITHOUT ROWID;",
     ];
 
     /// <summary>
@@ -160,8 +161,8 @@ public sealed class SqliteRetainedMessageStoreTests : IDisposable
     }
 
     /// <summary>
-    /// Proves that a table named <c>retained</c> that is not strict, has row ids, or has another column is refused
-    /// when the store opens, and is left as it was.
+    /// Proves that a table named <c>retained</c> that is not strict, has row ids, has another column, or is keyed by
+    /// another column than the topic is refused when the store opens, and is left as it was.
     /// </summary>
     /// <param name="table">
     /// The table the file has.
@@ -240,6 +241,49 @@ public sealed class SqliteRetainedMessageStoreTests : IDisposable
         // Assert
         exception.ShouldBeOfType<InvalidDataException>().Message.ShouldContain($"{payloadBytes} bytes");
         allocated.ShouldBeLessThan(payloadBytes / 8);
+    }
+
+    /// <summary>
+    /// Proves that a change with a value longer than the store's limit is refused when it is saved, not written: the
+    /// router keeps it unsaved, the stop returns it, and a store with the same limits loads what was saved.
+    /// </summary>
+    /// <param name="column">
+    /// The value that is too long.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Theory]
+    [InlineData("topic")]
+    [InlineData("payload")]
+    [InlineData("properties")]
+    public async Task SaveAsync_ValueLongerThanItsLimit_IsRefusedAndTheNextLoadSucceeds(string column)
+    {
+        // Arrange
+        MqttMessageProperties properties = MqttMessageProperties.Create(new MqttPublishProperties
+        {
+            ContentType = "text/plain",
+        });
+        await using (SqliteRetainedMessageStore store = Limited(column))
+        {
+            MqttTopicRouter router = new(new MqttTopicRouterOptions { RetainedMessageStore = store });
+            await router.LoadRetainedAsync().WaitAsync(ServerHost.FailSafe);
+            router.Retain(MqttTopic.Create("a"), [1], MqttQoS.AtMostOnce).ShouldBe(MqttRetainResult.Stored);
+            await WhenAsync(() => router.UnsavedRetainedChanges == 0, "the save of a");
+
+            // Act
+            router.Retain(MqttTopic.Create(column == "topic" ? "ab" : "b"), column == "payload" ? [1, 2] : [1],
+                MqttQoS.AtMostOnce, null, column == "properties" ? properties : default).ShouldBe(MqttRetainResult.Stored);
+            await WhenAsync(() => !router.IsRetainedWriterRunning, "the save of the long value");
+            int left = await router.StopRetainedAsync(new CancellationToken(canceled: true)).WaitAsync(ServerHost.FailSafe);
+
+            // Assert
+            left.ShouldBe(1);
+        }
+
+        await using SqliteRetainedMessageStore again = Limited(column);
+        MqttTopicRouter second = new(new MqttTopicRouterOptions { RetainedMessageStore = again });
+        (await second.LoadRetainedAsync().WaitAsync(ServerHost.FailSafe)).ShouldBe(1);
     }
 
     /// <summary>
@@ -448,6 +492,22 @@ public sealed class SqliteRetainedMessageStoreTests : IDisposable
         await using SqliteRetainedMessageStore store = new(ConnectionString);
         return await LoadAsync(store);
     }
+
+    /// <summary>
+    /// Opens a store on the test's file whose limit of one value is 1 byte.
+    /// </summary>
+    /// <param name="column">
+    /// The value: <c>topic</c>, <c>payload</c> or <c>properties</c>.
+    /// </param>
+    /// <returns>
+    /// The store.
+    /// </returns>
+    private SqliteRetainedMessageStore Limited(string column) => column switch
+    {
+        "topic" => new SqliteRetainedMessageStore(ConnectionString) { MaxTopicBytes = 1 },
+        "payload" => new SqliteRetainedMessageStore(ConnectionString) { MaxPayloadBytes = 1 },
+        _ => new SqliteRetainedMessageStore(ConnectionString) { MaxPropertiesBytes = 1 },
+    };
 
     /// <summary>
     /// Runs a statement on the test's file through a connection of its own.

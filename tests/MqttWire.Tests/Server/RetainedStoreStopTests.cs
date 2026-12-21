@@ -134,6 +134,147 @@ public sealed class RetainedStoreStopTests
     }
 
     /// <summary>
+    /// Proves that a try already running when the stop begins does not use up the try the stop owes a topic held
+    /// back that waits: P's try, held while the stop begins, fails, and Q is still tried at once and saved, the clock
+    /// not moving.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task StopRetainedAsync_TryRunsWhenItBegins_StillTriesTheTopicThatWaitsAtOnce()
+    {
+        // Arrange: P is refused for good and its tries wait 30 s; Q failed once alone and is held back behind it.
+        _store.Atomic = true;
+        _store.Refuse("p");
+        MqttTopicRouter router = await _store.LoadedRouterAsync(_clock);
+        router.Set("p", 1);
+        await _clock.AdvanceAsync(_store, 120);
+        _store.FailNext(1);
+        router.Set("q", 2);
+        await _store.WhenIdleAsync("the failed save of Q");
+        int calls = _store.SaveCalls;
+
+        // P's next try begins and is held. The fake clock runs the writer on this thread up to the held save.
+        IDisposable hold = _store.Hold();
+        for (int second = 0; second < 30 && _store.SaveCalls == calls; second++)
+        {
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        await _store.SaveStarted(calls + 1).Within("P's try");
+        using CancellationTokenSource cancel = new();
+
+        // Act
+        Task<int> stop = router.StopRetainedAsync(cancel.Token);
+        hold.Dispose();
+        await _store.WhenIdleAsync("the stop's tries");
+        byte? q = _store.PayloadOf("q");
+        await cancel.CancelAsync();
+        int left = await stop.Within("the stop");
+
+        // Assert
+        _store.Batches[calls].ShouldBe(["p=1"]);
+        q.ShouldBe((byte)2);
+        left.ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that a round already running when the stop begins does not use up the stop's one retry of the rounds
+    /// at once: the round, made after a wait of 16 seconds and held while the stop begins, fails, and the next is
+    /// made at once and saves both topics, the clock not moving.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task StopRetainedAsync_RoundRunsWhenItBeginsAndFails_StillRetriesTheRoundsAtOnce()
+    {
+        // Arrange: the round of A and B fails six times, 1, 2, 4, 8 and 16 seconds apart.
+        MqttTopicRouter router = await _store.LoadedRouterAsync(_clock);
+        await FailARoundOfTwoAsync(router, failures: 6);
+        await _clock.AdvanceAsync(_store, 15);
+        int calls = _store.SaveCalls;
+
+        // The sixth round begins after its wait of 16 seconds and is held.
+        IDisposable hold = _store.Hold();
+        for (int second = 0; second < 16 && _store.SaveCalls == calls; second++)
+        {
+            _clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        await _store.SaveStarted(calls + 1).Within("the round after 16 seconds");
+        using CancellationTokenSource cancel = new();
+
+        // Act
+        Task<int> stop = router.StopRetainedAsync(cancel.Token);
+        hold.Dispose();
+        await _store.WhenIdleAsync("the stop's retry");
+        bool completed = stop.IsCompleted;
+        await cancel.CancelAsync();
+        int left = await stop.Within("the stop");
+
+        // Assert
+        calls.ShouldBe(6);
+        completed.ShouldBeTrue();
+        left.ShouldBe(0);
+        _store.PayloadOf("a").ShouldBe((byte)1);
+        _store.PayloadOf("b").ShouldBe((byte)1);
+    }
+
+    /// <summary>
+    /// Proves that a message held back while 256 removals are outstanding is tried as soon as they are saved, not
+    /// after its wait: P's tries had come to wait 30 seconds, the store has recovered, and the stop saves the
+    /// removals and P without the clock moving.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task StopRetainedAsync_MessageHeldBackBehind256Removals_IsSavedOnceTheyAre()
+    {
+        // Arrange: 256 records loaded; P refused until its tries wait 30 s; then the store takes everything.
+        for (int i = 0; i < 256; i++)
+        {
+            _store.Put(new MqttRetainedRecord(MqttTopic.Create($"r{i}"), new byte[] { 1 }, MqttQoS.AtMostOnce, null,
+                default));
+        }
+
+        _store.Atomic = true;
+        _store.Refuse("p");
+        MqttTopicRouter router = await _store.LoadedRouterAsync(_clock);
+        router.Set("p", 1);
+        await _clock.AdvanceAsync(_store, 120);
+        _store.RefuseNone();
+        int calls = _store.SaveCalls;
+
+        // X's save is held while the 256 records are cleared, so that all of them are outstanding at the stop.
+        IDisposable hold = _store.Hold();
+        router.Set("x", 1);
+        await _store.SaveStarted(calls + 1).Within("the save of X");
+        for (int i = 0; i < 256; i++)
+        {
+            router.Clear($"r{i}");
+        }
+
+        using CancellationTokenSource cancel = new();
+
+        // Act
+        Task<int> stop = router.StopRetainedAsync(cancel.Token);
+        hold.Dispose();
+        await _store.WhenIdleAsync("the stop's saves");
+        bool completed = stop.IsCompleted;
+        await cancel.CancelAsync();
+        int left = await stop.Within("the stop");
+
+        // Assert
+        completed.ShouldBeTrue();
+        left.ShouldBe(0);
+        _store.PayloadOf("p").ShouldBe((byte)1);
+        _store.Records.Count.ShouldBe(2);
+    }
+
+    /// <summary>
     /// Proves that the stop's one retry at once is followed, should it fail, by the waits as before: no other call
     /// until the clock has moved on by the wait.
     /// </summary>

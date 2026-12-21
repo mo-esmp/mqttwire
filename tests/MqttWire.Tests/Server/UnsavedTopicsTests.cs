@@ -471,11 +471,11 @@ public sealed class UnsavedTopicsTests
     }
 
     /// <summary>
-    /// Proves that a message held back is not tried while 256 removals wait: the try passes over it to the end of
-    /// its line, and takes a removal held back behind it.
+    /// Proves that a message held back is not tried while 256 removals are outstanding: the try takes a removal held
+    /// back after it, and the message once the removals are fewer.
     /// </summary>
     [Fact]
-    public void TakeHeldBack_MessageWhile256RemovalsWait_IsSkippedToTheEnd()
+    public void TakeHeldBack_MessageWhile256RemovalsWait_TakesTheRemovalHeldBackAfterIt()
     {
         // Arrange: a message held back, then a removal held back, then 255 removals that wait.
         _table.MarkStored(null, Message("m", 1));
@@ -496,6 +496,78 @@ public sealed class UnsavedTopicsTests
         // Assert
         first.ShouldBe("r=-");
         second.ShouldBe("m=1");
+    }
+
+    /// <summary>
+    /// Proves that a removal held back is tried before the messages held back, however many there are ahead of it,
+    /// and that the messages keep their order.
+    /// </summary>
+    [Fact]
+    public void TakeHeldBack_RemovalHeldBehindMoreThan256Messages_IsTakenFirst()
+    {
+        // Arrange: 300 messages held back, then a removal held back behind them.
+        for (int i = 0; i < 300; i++)
+        {
+            HoldBack(Message($"m{i}", 1));
+        }
+
+        _table.MarkTakenOut(Save(Message("r", 1)));
+        TakeRound();
+        _table.CompleteRound(succeeded: false);
+
+        // Act
+        TakeHeldBack();
+        string first = Describe();
+        _table.CompleteRound(succeeded: true);
+        TakeHeldBack();
+        string second = Describe();
+
+        // Assert
+        first.ShouldBe("r=-");
+        second.ShouldBe("m0=1");
+    }
+
+    /// <summary>
+    /// Proves that a message held back that is taken out of the memory is tried as a removal, before the messages
+    /// held back ahead of it.
+    /// </summary>
+    [Fact]
+    public void MarkTakenOut_MessageHeldBack_IsTriedAsARemovalFirst()
+    {
+        // Arrange
+        HoldBack(Message("m1", 1));
+        RetainedMessage second = HoldBack(Message("m2", 2));
+
+        // Act
+        _table.MarkTakenOut(second);
+        TakeHeldBack();
+
+        // Assert
+        Describe().ShouldBe("m2=-");
+    }
+
+    /// <summary>
+    /// Proves that a removal held back that is set again is a message held back from then on: while 256 removals are
+    /// outstanding it is not tried.
+    /// </summary>
+    [Fact]
+    public void MarkStored_RemovalHeldBack_IsAMessageThatWaitsFor256Removals()
+    {
+        // Arrange: a removal held back, and 256 removals that wait.
+        _table.MarkTakenOut(Save(Message("r", 1)));
+        TakeRound();
+        _table.CompleteRound(succeeded: false);
+        SaveMany("w", 256).ForEach(_table.MarkTakenOut);
+
+        // Act
+        _table.MarkStored(null, Message("r", 2));
+        bool canTake = _table.CanTakeHeldBack;
+        TakeHeldBack();
+
+        // Assert
+        canTake.ShouldBeFalse();
+        _changes.ShouldBeEmpty();
+        _table.HasHeldBack.ShouldBeTrue();
     }
 
     /// <summary>
@@ -688,6 +760,23 @@ public sealed class UnsavedTopicsTests
         }
 
         return messages;
+    }
+
+    /// <summary>
+    /// Marks a message and fails a round of it alone, so that it is held back.
+    /// </summary>
+    /// <param name="message">
+    /// The message, which no other topic of the table waits beside.
+    /// </param>
+    /// <returns>
+    /// The message.
+    /// </returns>
+    private RetainedMessage HoldBack(RetainedMessage message)
+    {
+        _table.MarkStored(null, message);
+        TakeRound();
+        _table.CompleteRound(succeeded: false).ShouldBeTrue();
+        return message;
     }
 
     /// <summary>
