@@ -681,6 +681,14 @@ And what the building settled, each a case this design left open:
 10. **The stop's token is looked at twice by the writer,** when a round is taken and again just
     before the call, with no lock held, so that a stop canceled between the two makes no call.
     The `SaveAsync` in progress gets a token of the router's own, which the stop cancels.
+11. **A round of one that fails holds its topic back without a wait for the rounds only when the
+    call before it succeeded,** so that a new topic is saved at once beside one the storage refuses.
+    After a call that failed it waits as any round that failed: in an outage, new topics that come
+    one at a time would otherwise each make a call at once, past the two in 30 seconds of 5.4. The
+    review of the branch found it.
+12. **The stop tries every topic held back at once,** one try each, in the order they were held
+    back, before a failed try waits again (5.2); the first version tried only the first of them at
+    once. The review of the branch found it.
 
 **Measured** (the tests in `TopicRouterCostTests`, on .NET 10 and 11): a message that waits to be
 saved costs 51 to 52 bytes beside what the memory holds anyway, within the 64 the tests allow; a

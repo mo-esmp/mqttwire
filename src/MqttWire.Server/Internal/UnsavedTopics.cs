@@ -113,6 +113,11 @@ internal sealed class UnsavedTopics
     public bool HasHeldBack => _heads[HeldBackLine] >= 0;
 
     /// <summary>
+    /// Gets how many topics are held back.
+    /// </summary>
+    public int HeldBackCount => _heldBackCount;
+
+    /// <summary>
     /// Gets the length of the array of slots, for the tests: 0 once it was let go.
     /// </summary>
     internal int Capacity => _slots.Length;
@@ -137,7 +142,8 @@ internal sealed class UnsavedTopics
         int slot = replaced is { UnsavedSlot: > 0 } ? replaced.UnsavedSlot - 1 : -1;
         if (slot < 0 && replaced is null && _removed is { Count: > 0 } removed)
         {
-            // A topic that has no message has a slot only while it waits to be removed.
+            // A topic that has no message has a slot only while it waits to be removed. A message's topic is never the
+            // default value, so its array is set.
             slot = removed.GetValueOrDefault(message.Topic.Array!, -1);
         }
 
@@ -156,6 +162,8 @@ internal sealed class UnsavedTopics
             && entry.Message is null;
         if (entry.Message is null)
         {
+            // A slot without a message is a removal, which AddRemoved put in the dictionary; a slot's topic is never
+            // the default value.
             _removed!.Remove(entry.Topic.Array!);
         }
         else
@@ -514,6 +522,7 @@ internal sealed class UnsavedTopics
         }
         else
         {
+            // A slot's topic is never the default value.
             _removed?.Remove(entry.Topic.Array!);
         }
 
@@ -563,12 +572,15 @@ internal sealed class UnsavedTopics
     private void Drop(int slot)
     {
         ref UnsavedTopic entry = ref _slots[slot];
+
+        // The callers drop only a slot that holds a message.
         entry.Message!.UnsavedSlot = 0;
         entry.Message = null;
     }
 
     /// <summary>
     /// Notes a slot with no message among the outstanding removals.
+    /// A slot's topic is never the default value, so its array is set.
     /// </summary>
     /// <param name="slot">
     /// The slot.

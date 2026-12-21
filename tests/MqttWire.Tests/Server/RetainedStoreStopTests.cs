@@ -95,6 +95,45 @@ public sealed class RetainedStoreStopTests
     }
 
     /// <summary>
+    /// Proves that a stop tries every topic held back at once, once, not only the first: behind a topic the store
+    /// refuses for good, whose tries have come to wait 30 seconds, a topic the store takes is saved without the
+    /// clock moving, and the stop returns the refused one when its token is canceled.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task StopRetainedAsync_TwoTopicsHeldBack_TriesEachAtOnce()
+    {
+        // Arrange: P is refused for good and its tries wait 30 s; Q failed once alone and is held back behind it.
+        _store.Atomic = true;
+        _store.Refuse("p");
+        MqttTopicRouter router = await _store.LoadedRouterAsync(_clock);
+        router.Set("p", 1);
+        await _clock.AdvanceAsync(_store, 120);
+        _store.FailNext(1);
+        router.Set("q", 2);
+        await _store.WhenIdleAsync("the failed save of Q");
+        int calls = _store.SaveCalls;
+        using CancellationTokenSource cancel = new();
+
+        // Act
+        Task<int> stop = router.StopRetainedAsync(cancel.Token);
+        await _store.SaveStarted(calls + 2).Within("the stop's try of Q");
+        await _store.WhenIdleAsync("the stop's tries");
+        byte? q = _store.PayloadOf("q");
+        bool completedBefore = stop.IsCompleted;
+        await cancel.CancelAsync();
+        int left = await stop.Within("the stop");
+
+        // Assert
+        q.ShouldBe((byte)2);
+        completedBefore.ShouldBeFalse();
+        left.ShouldBe(1);
+        _store.PayloadOf("p").ShouldBeNull();
+    }
+
+    /// <summary>
     /// Proves that the stop's one retry at once is followed, should it fail, by the waits as before: no other call
     /// until the clock has moved on by the wait.
     /// </summary>

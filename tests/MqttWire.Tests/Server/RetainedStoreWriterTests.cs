@@ -288,6 +288,36 @@ public sealed class RetainedStoreWriterTests
     }
 
     /// <summary>
+    /// Proves that the bound of an outage holds while new topics keep coming, one at a time: once every topic is held
+    /// back, a new one that fails alone does not make the next new one's round due at once, so 60 seconds see at
+    /// most four calls.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task SaveAsync_EveryCallFailsAndANewTopicComesEverySecond_MakesAtMostTwoCallsIn30Seconds()
+    {
+        // Arrange: the waits have grown and the ten topics are held back.
+        _store.FailNext(int.MaxValue);
+        MqttTopicRouter router = await _store.LoadedRouterAsync(_clock);
+        SetMany(router, "t", 10, 1);
+        await _clock.AdvanceAsync(_store, 600);
+        int before = _store.SaveCalls;
+
+        // Act
+        for (int second = 0; second < 60; second++)
+        {
+            router.Set($"n{second}", 1);
+            await _clock.AdvanceAsync(_store, 1);
+        }
+
+        // Assert
+        (_store.SaveCalls - before).ShouldBeLessThanOrEqualTo(4);
+        router.UnsavedRetainedChanges.ShouldBe(70);
+    }
+
+    /// <summary>
     /// Proves that 256 topics that failed twice are saved in four rounds of 64 when the store is back, and that
     /// topics that change afterwards are in a round of 256 again.
     /// </summary>

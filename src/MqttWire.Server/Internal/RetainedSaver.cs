@@ -55,12 +55,14 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     private static readonly TimeSpan s_longestWait = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// What the timer calls: the writer, when none runs.
+    /// What the timer calls: the writer, when none runs. The state is never null: the timer is made with the saver as
+    /// its state.
     /// </summary>
     private static readonly TimerCallback s_onTimer = static state => ((RetainedSaver)state!).OnTimer();
 
     /// <summary>
-    /// What the stop's token calls when it is canceled.
+    /// What the stop's token calls when it is canceled. The state is never null: it is registered with the saver as
+    /// its state.
     /// </summary>
     private static readonly Action<object?> s_onStopCanceled = static state => ((RetainedSaver)state!).OnStopCanceled();
 
@@ -154,6 +156,19 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     /// now.
     /// </summary>
     private long _tryDueAt;
+
+    /// <summary>
+    /// Whether the last call of the store, a round's or a try's, failed. A round of one that fails holds its topic
+    /// back and sets no wait for the rounds only after a call that succeeded: in an outage it waits like any round
+    /// that failed, so that new topics that come one at a time do not each make a call at once.
+    /// </summary>
+    private bool _lastCallFailed;
+
+    /// <summary>
+    /// How many tries of topics held back the stop still makes at once: the number held back when it began, less
+    /// the tries made since.
+    /// </summary>
+    private int _stopTries;
 
     /// <summary>
     /// The timer that starts the writer when a wait is over; made at the first wait.
@@ -368,6 +383,7 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
                     throw new InvalidOperationException(
                         "The router's retained messages are being loaded: stop them once the load has ended.");
                 case Stopping or Stopped:
+                    // Set under the gate with the phase that left NotLoaded and Loaded for one of these two.
                     return _stopTask!;
             }
 
@@ -377,9 +393,10 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
             _stopTask = completion.Task;
             _stopToken = cancellationToken;
 
-            // Every wait is over now, once: a failure after this waits as before.
+            // Every wait is over now, once, each topic held back's included: a failure after this waits as before.
             _roundDueAt = 0;
             _tryDueAt = 0;
+            _stopTries = Unsaved.HeldBackCount;
             if (!_running && (Unsaved.HasWaiting || Unsaved.HasHeldBack))
             {
                 _running = true;
@@ -622,8 +639,9 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     /// Completes the round or the try in progress, and sets the waits: a round that succeeded makes the next at
     /// once, and one that failed waits 1 second, then twice the last, up to 30; a try that succeeded makes the next
     /// at once with a wait of 1 second after it, and one that failed waits twice the last, up to 30. A round of one
-    /// that holds its topic back is that topic's first failure, and sets nothing for the rounds. The caller holds
-    /// <see cref="Gate"/>.
+    /// that holds its topic back after a call that succeeded is that topic's first failure, and sets nothing for the
+    /// rounds; after a call that failed it waits as any round that failed. While the stop still owes topics held back
+    /// their try at once, a try that failed makes the next at once. The caller holds <see cref="Gate"/>.
     /// </summary>
     /// <param name="isTry">
     /// Whether it was a try of a topic held back.
@@ -635,9 +653,12 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     {
         bool heldBefore = Unsaved.HasHeldBack;
         bool newlyHeld = Unsaved.CompleteRound(succeeded);
+        bool afterAFailure = _lastCallFailed;
+        _lastCallFailed = !succeeded;
         long now = 0;
         if (isTry)
         {
+            bool owedByTheStop = _stopTries > 0 && --_stopTries > 0;
             if (succeeded)
             {
                 _tryWait = s_firstWait;
@@ -646,7 +667,7 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
             else
             {
                 _tryWait = Twice(_tryWait);
-                _tryDueAt = DueAfter(_tryWait, ref now);
+                _tryDueAt = owedByTheStop ? 0 : DueAfter(_tryWait, ref now);
             }
         }
         else if (succeeded)
@@ -654,7 +675,7 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
             _roundWait = TimeSpan.Zero;
             _roundDueAt = 0;
         }
-        else if (!newlyHeld)
+        else if (!newlyHeld || afterAFailure)
         {
             _roundWait = _roundWait == TimeSpan.Zero ? s_firstWait : Twice(_roundWait);
             _roundDueAt = DueAfter(_roundWait, ref now);
@@ -701,6 +722,7 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
 
         if (_timerDueAt != 0)
         {
+            // A due time is set only by SetTimerLocked, which makes the timer first.
             _timer!.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             _timerDueAt = 0;
         }
