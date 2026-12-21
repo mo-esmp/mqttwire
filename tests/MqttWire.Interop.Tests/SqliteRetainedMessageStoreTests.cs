@@ -1,5 +1,4 @@
 ﻿using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Time.Testing;
 using MqttWire.Server;
@@ -259,7 +258,7 @@ public sealed class SqliteRetainedMessageStoreTests : IDisposable
         Execute("CREATE TRIGGER refuse_b BEFORE INSERT ON retained WHEN NEW.topic = CAST('b' AS BLOB) BEGIN SELECT RAISE(ABORT, 'b is refused'); END;");
         GatedStore store = new(sqlite);
         FakeTimeProvider clock = new(s_start);
-        MqttTopicRouter router = CreateRouter(new MqttTopicRouterOptions { RetainedMessageStore = store }, clock);
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { RetainedMessageStore = store }, clock);
         await router.LoadRetainedAsync().WaitAsync(ServerHost.FailSafe);
 
         // X's save is held, so that A and B wait together and are taken in one round after it.
@@ -268,14 +267,14 @@ public sealed class SqliteRetainedMessageStoreTests : IDisposable
         router.Retain(MqttTopic.Create("a"), [1], MqttQoS.AtMostOnce);
         router.Retain(MqttTopic.Create("b"), [1], MqttQoS.AtMostOnce);
         store.Release();
-        await WhenAsync(() => store.Failures >= 1 && !IsWriterRunning(router), "the round of A and B fails");
+        await WhenAsync(() => store.Failures >= 1 && !router.IsRetainedWriterRunning, "the round of A and B fails");
         long afterTheFirstFailure = (long)Scalar("SELECT count(*) FROM retained;")!;
 
         // Act
         for (int second = 0; second < 300 && Scalar("SELECT count(*) FROM retained WHERE topic = CAST('a' AS BLOB);") is 0L; second++)
         {
             clock.Advance(TimeSpan.FromSeconds(1));
-            await WhenAsync(() => !IsWriterRunning(router), "the writer ends");
+            await WhenAsync(() => !router.IsRetainedWriterRunning, "the writer ends");
         }
 
         // Assert
@@ -437,33 +436,6 @@ public sealed class SqliteRetainedMessageStoreTests : IDisposable
             await Task.Delay(5);
         }
     }
-
-    /// <summary>
-    /// Calls the router's constructor that takes a clock, which is internal.
-    /// </summary>
-    /// <param name="options">
-    /// The options.
-    /// </param>
-    /// <param name="time">
-    /// The clock.
-    /// </param>
-    /// <returns>
-    /// The router.
-    /// </returns>
-    [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
-    private static extern MqttTopicRouter CreateRouter(MqttTopicRouterOptions options, TimeProvider time);
-
-    /// <summary>
-    /// Reads whether the router's writer runs or was asked for, which is internal.
-    /// </summary>
-    /// <param name="router">
-    /// The router.
-    /// </param>
-    /// <returns>
-    /// Whether it runs.
-    /// </returns>
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_IsRetainedWriterRunning")]
-    private static extern bool IsWriterRunning(MqttTopicRouter router);
 
     /// <summary>
     /// Loads the test's file through a store of its own.

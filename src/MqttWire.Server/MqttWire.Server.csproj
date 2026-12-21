@@ -104,6 +104,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MqttWire.Tests" />
+    <InternalsVisibleTo Include="MqttWire.Interop.Tests" />
     <InternalsVisibleTo Include="MqttWire.Bench" />
     <InternalsVisibleTo Include="MqttWire.Microbench" />
   </ItemGroup>
