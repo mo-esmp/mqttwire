@@ -97,7 +97,8 @@ Non-goals:
   add is a load at start and a write after each change. The host does both itself, around calls
   it already makes, and gets what it needs for them: a result that says whether anything
   changed, and the message as the router keeps it (section 5). The router calls no code of the
-  host's, as before.
+  host's, as before. Amended by [the store's design](2026-12-15-retained-message-store-design.md): the router now loads from and writes
+  to a store the host implements, still answering every subscribe from memory.
 - **A store shared between servers.** A host on several servers keeps its own with the two
   primitives.
 - **The client.** The retain flag on `PublishAsync` and `TryPublish`, and the options on
@@ -322,6 +323,9 @@ public readonly struct MqttTopic
   message whose lifetime has passed.
 
 ### 5.2 The store, in the router
+
+[The store's design](2026-12-15-retained-message-store-design.md) adds an option and three members to what follows, for a storage
+that keeps the retained messages across a restart (its 5.2).
 
 ```csharp
 public sealed class MqttTopicRouterOptions
@@ -570,7 +574,8 @@ public MqttPublishResult OnPublish(MqttWireConnection connection, in MqttPublish
 4. **MQTTnet's implementation is looked at first** (2026-12-01); section 4 has what it does.
 5. **The store stays in memory, and a host that writes the messages to a storage of its own
    gets two things for it:** the result `Unchanged`, and the message as the router keeps it
-   (2026-12-01, asked whether the storage can be a file or a database).
+   (2026-12-01, asked whether the storage can be a file or a database). Since amended: the router
+   writes to a store the host implements, as [the store's design](2026-12-15-retained-message-store-design.md) has it (#79).
 6. **The six findings of the review are answered as section 11 has it** (2026-12-01, "as
    recommended"), among them the two that were choices: a retained message's lifetime is kept
    and honoured, and the router honours No Local.

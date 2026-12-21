@@ -25,8 +25,8 @@ public sealed class MqttTopicRouterOptions
     /// <summary>
     /// Gets or sets the storage the retained messages are loaded from and saved to, so that they outlive the
     /// process; <see langword="null"/> by default, which keeps them in memory only. With a store, the host calls
-    /// <c>MqttTopicRouter.LoadRetainedAsync</c> before it takes connections and
-    /// <c>MqttTopicRouter.StopRetainedAsync</c> when it ends; a retained message before the load throws. The
+    /// <see cref="MqttTopicRouter.LoadRetainedAsync"/> before it takes connections and
+    /// <see cref="MqttTopicRouter.StopRetainedAsync"/> when it ends; a retained message before the load throws. The
     /// router never disposes the store.
     /// </summary>
     public IMqttRetainedMessageStore? RetainedMessageStore { get; set; }

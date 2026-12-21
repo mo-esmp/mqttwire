@@ -177,6 +177,8 @@ See [Properties](server.md#properties-a-request-and-its-answer).
 | `IsEmpty`, `Length` | Whether there are none, and their encoded size in bytes. |
 | `PayloadFormat`, `ContentType`, `ResponseTopic`, `CorrelationData`, `UserProperties` | Read them back, as [`MqttPublish`](#receiving) does. |
 | `GetContentType()`, `GetResponseTopic()` | The same as strings, or `null`. |
+| `Encoded` | The properties as MQTT encodes them, without their length: empty for none. For a store that keeps them as one column. |
+| `MqttMessageProperties.TryDecode(encoded, out properties)` | Checks such bytes as the codec checks a packet's and copies them. `false` for bytes that do not decode, a property that is there twice (user properties may repeat), and a Message Expiry Interval, Subscription Identifier or Topic Alias, which the type never holds. Never throws for bad bytes. |
 
 ### The server object
 
@@ -251,6 +253,9 @@ calls it after its own checks. Every member is safe to call from any thread. See
 | `Retain(publish)` | Keeps a publish that has the retain flag as its topic's retained message; one with an empty payload removes it. Returns an `MqttRetainResult`. Call it before the publish is sent on. | `OnPublish` |
 | `Retain(publish, out stored)` | The same, and hands out the message as the router keeps it, for a host that writes retained messages to a storage of its own. | `OnPublish` |
 | `Retain(topic, payload, qos, expiresIn, properties)` | Keeps a message of your own, such as one loaded from storage at start. The payload is copied. | Anywhere |
+| `LoadRetainedAsync(cancellationToken)` | With a store (`RetainedMessageStore`), reads it into memory and returns how many messages it kept. A load that fails or is canceled leaves nothing behind and may be called again. Throws `InvalidOperationException` without a store, while another load runs, after one has succeeded, after a stop, and for a storage past the router's limits; `InvalidDataException` for a record the router could not have written. Until it has succeeded, `Retain` throws `InvalidOperationException` for a message that has the retain flag. | Before the server takes connections |
+| `StopRetainedAsync(cancellationToken)` | Saves what is left, then ends the saving for good, and returns how many topics were not saved: 0 when the storage holds what the memory holds. Once it has completed the router never calls the store again. Canceling the token cancels the `SaveAsync` in progress, waits for it, and returns; it never throws for that. A second call returns the first one's task. 0 at once without a store or a load; throws `InvalidOperationException` while a load runs. | In a `finally`, when the host ends |
+| `UnsavedRetainedChanges` | How many topics wait to be saved or are in a save that has not ended. 0 without a store. | A health check or a metric |
 | `IsSubscribed(connection, utf8Topic)` | Whether a connection is subscribed to exactly this topic, for a host that lets only subscribers publish. Takes no lock and makes no string. | `OnPublish` |
 | `CountSubscribers(utf8Topic)` | How many connections are subscribed to a topic itself; members of its shared groups are not counted. | Anywhere |
 | `SharedMessagesDropped` | How many messages a shared group had to send and no member of it took. | Anywhere |
@@ -261,6 +266,7 @@ The options of a router (`MqttTopicRouterOptions`):
 |---|---|---|
 | `MaxRetainedMessages` | 10,000 | The most topics that have a retained message at once. 0 keeps none. |
 | `MaxRetainedBytes` | 16 MiB | The most bytes the retained messages hold together: the topic, the payload and the encoded properties of each. |
+| `RetainedMessageStore` | `null` | An `IMqttRetainedMessageStore` the retained messages are loaded from and saved to, so that they outlive the process. See [Keeping retained messages across a restart](router.md#keeping-retained-messages-across-a-restart). The router never disposes it. |
 | `SharedSubscriptions` | `false` | Whether the router keeps shared subscriptions, `$share/{group}/{topic}`. See [Shared subscriptions](router.md#shared-subscriptions). |
 | `SharedSubscriptionPolicy` | `RoundRobin` | An `MqttSharedSubscriptionPolicy`: which member of a group gets each message: `RoundRobin`, `LeastQueued` (the member whose client has the fewest bytes waiting) or `Random`. |
 
@@ -277,6 +283,15 @@ What `Retain` answers (`MqttRetainResult`):
 `MqttRetainedMessage`, what `Retain(publish, out stored)` hands out, has `Topic`, `Payload`, `QoS`,
 `MessageExpiryInterval` and `Properties`. Its topic and payload are the router's own copies, and
 stay valid after `OnPublish` returns.
+
+The store a host implements, `IMqttRetainedMessageStore`, and what passes through it:
+
+| Member | Purpose |
+|---|---|
+| `IMqttRetainedMessageStore.LoadAsync(cancellationToken)` | Gives every record the storage holds, in any order, one for each topic. Called by `LoadRetainedAsync`, once for each attempt. |
+| `IMqttRetainedMessageStore.SaveAsync(changes, cancellationToken)` | Makes the storage hold, for each topic of the batch, the record given or none. Must be repeatable: a call that throws is followed by others with the same topics. When its task has ended, nothing of the call may be written any more. The router makes one call at a time; the token is canceled only by a stop. The list is valid until the task has ended. |
+| `MqttRetainedRecord(topic, payload, qos, expiresAt, properties)` | A retained message as a storage holds it: `Topic`, `Payload`, `QoS`, `ExpiresAt` (UTC, `null` for none) and `Properties`. Throws `ArgumentException` for the default topic, a QoS that is not 0, 1 or 2, and an empty payload. The router copies the payload it is given at a load. |
+| `MqttRetainedChange` | One topic of a batch: `Topic`, and `Record`, the record the topic has, or `null` when it has none any more. |
 
 ## The client
 

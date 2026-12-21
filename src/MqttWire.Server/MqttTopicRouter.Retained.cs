@@ -163,6 +163,11 @@ public sealed partial class MqttTopicRouter
     /// </summary>
     /// <remarks>
     /// <para>
+    /// A host that sets <see cref="MqttTopicRouterOptions.RetainedMessageStore"/> needs none of this: the router
+    /// writes the change itself, and <see cref="Retain(in MqttPublish)"/> is enough. This overload is for a host
+    /// that keeps a storage of its own beside the router.
+    /// </para>
+    /// <para>
     /// Such a host hands <paramref name="stored"/> to its own writer for <see cref="MqttRetainResult.Stored"/>, which
     /// writes the topic (<see cref="MqttTopic.Utf8"/>), the payload, the QoS, the properties and, for a message with
     /// a lifetime, the time it ends; for <see cref="MqttRetainResult.Cleared"/> it hands over the topic, to be

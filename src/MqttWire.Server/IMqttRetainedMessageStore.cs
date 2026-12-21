@@ -2,15 +2,15 @@
 
 /// <summary>
 /// A storage for the retained messages of an <see cref="MqttTopicRouter"/>, so that they outlive the process: the
-/// router loads them from it at start (<c>MqttTopicRouter.LoadRetainedAsync</c>) and writes their changes to it
+/// router loads them from it at start (<see cref="MqttTopicRouter.LoadRetainedAsync"/>) and writes their changes to it
 /// in the background, off the read path of every connection. The host implements it over its own database or files,
 /// and sets it with <see cref="MqttTopicRouterOptions.RetainedMessageStore"/>.
 /// </summary>
 /// <remarks>
 /// <para>
 /// The router calls the store from one writer at a time, on the thread pool, never under a lock of its own and never
-/// on the thread of a call of <c>Retain</c>. It never disposes the store: once
-/// <c>MqttTopicRouter.StopRetainedAsync</c> has completed, it never calls it again, and the host may dispose
+/// on the thread of a call of <see cref="MqttTopicRouter.Retain(in MqttPublish)"/>. It never disposes the store: once
+/// <see cref="MqttTopicRouter.StopRetainedAsync"/> has completed, it never calls it again, and the host may dispose
 /// it. One store serves one router.
 /// </para>
 /// <para>
@@ -28,7 +28,7 @@ public interface IMqttRetainedMessageStore
 {
     /// <summary>
     /// Gives every record the storage holds, in any order, one for each topic. Called by
-    /// <c>MqttTopicRouter.LoadRetainedAsync</c>, once for each attempt.
+    /// <see cref="MqttTopicRouter.LoadRetainedAsync"/>, once for each attempt.
     /// </summary>
     /// <remarks>
     /// A record the store cannot read is the store's to skip or to throw for; an exception fails the load, which

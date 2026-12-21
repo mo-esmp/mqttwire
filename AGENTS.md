@@ -17,6 +17,7 @@ where a message goes. [The design](docs/specs/2026-11-19-mqttwire-design.md) is 
 | `bench/MqttWire.Bench` | The idle-memory benchmark of design 6.14, with a server role and a client role in two processes. |
 | `bench/MqttWire.Probe` | The interleaved before/after probe; its `Program.cs` remarks give the build commands. |
 | `samples/GroupChat` | Shared topics through the host and `MqttTopicRouter`, with a Blazor WebAssembly client. |
+| `samples/RetainedStore` | A host whose router keeps its retained messages in SQLite through `IMqttRetainedMessageStore`. Its store is tested in `MqttWire.Interop.Tests`. |
 | `docs/specs`, `docs/plans`, `docs/bench` | Designs and their reviews, implementation plans, measurement reports. |
 | `docs/mqtt-support.md`, `docs/roadmap.md` | The part of MQTT 5 that is implemented, with its limits and deadlines; the releases and the order of work. |
 | `docs/metrics.md` | The server's metrics: the meter, the instruments, their tags with every value, and when each counts. |

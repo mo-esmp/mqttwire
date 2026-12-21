@@ -241,7 +241,7 @@ internal sealed class RetainedSaver : IThreadPoolWorkItem
     /// Throws when the router may not change its retained messages yet, because no load has succeeded.
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    /// No load has succeeded: the host retained before <c>LoadRetainedAsync</c> ended, which is its bug.
+    /// No load has succeeded: the host retained before <see cref="MqttTopicRouter.LoadRetainedAsync"/> ended, which is its bug.
     /// </exception>
     public void ThrowIfNotLoaded()
     {

@@ -119,7 +119,7 @@ in its dependency.
 - [The server](https://github.com/mo-esmp/mqttwire/blob/main/docs/server.md): the handler, registration, options, properties, subscription identifiers, sessions and enhanced authentication
 - [The client](https://github.com/mo-esmp/mqttwire/blob/main/docs/client.md): connecting, publishing, sessions, authenticating with a challenge, the reconnecting client and Blazor WebAssembly
 - [API reference](https://github.com/mo-esmp/mqttwire/blob/main/docs/api-reference.md): every public type and member of both packages, with its purpose
-- [Routing with MqttTopicRouter](https://github.com/mo-esmp/mqttwire/blob/main/docs/router.md): routing between clients, shared subscriptions and retained messages
+- [Routing with MqttTopicRouter](https://github.com/mo-esmp/mqttwire/blob/main/docs/router.md): routing between clients, shared subscriptions, retained messages and a store that keeps them across a restart
 - [MQTT 5 support](https://github.com/mo-esmp/mqttwire/blob/main/docs/mqtt-support.md): what happens to every packet and property, with the limits and deadlines
 - [Performance](https://github.com/mo-esmp/mqttwire/blob/main/docs/performance.md): the measurements, the comparison with MQTTnet, and how to run the benchmarks
 - [Metrics of the server](https://github.com/mo-esmp/mqttwire/blob/main/docs/metrics.md): turning them on, the instruments and their tags, and how to read them
@@ -134,8 +134,9 @@ in its dependency.
 - **Sessions in memory only, and only when you turn them on.** By default nothing is stored for
   a client that is away, and nothing is sent a second time. A stop of the server ends every
   session.
-- **No retained messages in the server.** Your handler keeps them, by itself or with
-  `MqttTopicRouter`.
+- **No retained messages in the server itself.** Your handler keeps them, by itself or with
+  `MqttTopicRouter`, which saves them to a store you implement so that they outlive a restart;
+  a crash loses the changes not yet saved.
 - No Will messages, topic aliases or WebSocket compression, and no re-authentication on a live
   connection.
 - No raw TCP endpoint and no MQTT 3.x: MQTT 5 over WebSockets only.

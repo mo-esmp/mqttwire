@@ -22,7 +22,9 @@ Status: a draft of 2026-12-15, revised the same day after
 changed. The owner checked it and had the issue opened the same day. It was revised again on
 2026-12-21 after [the review of its plan](../plans/2026-12-21-retained-message-store-plan-review.md):
 section 12 lists what that changed, and section 7, items 11 to 15, what the owner has still to
-check. No code is written yet.
+check. Built on 2026-12-21 from [its plan](../plans/2026-12-21-retained-message-store-plan.md),
+on the branch for #79; section 13 has what was settled while it was built, and the numbers
+measured.
 
 ## 1. Intent
 
@@ -580,9 +582,10 @@ The report is `docs/bench/<year>-<month>-retained-message-store.md`.
 ## 10. What changes in the documentation
 
 `docs/mqtt-support.md` (at a glance, the router's limits, and section 8, where storage leaves "not
-implemented"), the router's guide (`docs/router.md`), `CHANGELOG.md` under a new heading above
-`0.1.0-preview.6`, whose tag is pushed, `docs/roadmap.md`, and the sections of the two designs
-named at the top.
+implemented"), the router's guide (`docs/router.md`), `docs/api-reference.md`, `CHANGELOG.md`
+under `## 1.0.0`, above `0.1.0-preview.7`, whose tag was pushed after this design was written,
+`docs/roadmap.md`, `README.md`, and the sections of the two designs named at the top. The SQLite
+store of decision 1 is the sample `samples/RetainedStore`, with a README of its own.
 
 ## 11. Changed in the review
 
@@ -645,3 +648,45 @@ findings. All hold. Six of them reach this design; the plan answers all eight.
 Findings 7 and 8 are the sample's and the tests': what a store checks when it reads is in 5.1, the
 example's `finally` and the store's time limits in 5.2, and the tests and the workloads in sections
 8 and 9.
+
+## 13. Settled while it was built
+
+The owner had [the plan](../plans/2026-12-21-retained-message-store-plan.md) built as it was
+written (2026-12-21), with its decisions:
+
+1. **The changelog heading is `## 1.0.0`** (section 10).
+2. **`MqttRetainedChange` has two public constructors,** `(in MqttRetainedRecord record)` and
+   `(MqttTopic removed)`, so that a host can test its own store. The first throws
+   `ArgumentException` for the default record.
+3. **The sample `samples/RetainedStore`** has `SqliteRetainedMessageStore`, on `Microsoft.Data.Sqlite`,
+   which `Directory.Packages.props` pins for the sample and the interop tests only. It checks what
+   it reads as 5.1 asks, its table is `STRICT` and `WITHOUT ROWID` with the topic as a `BLOB` key,
+   and it refuses a table of that name of another shape. Its tests run against a file.
+4. **`LoadRetainedAsync` and `StopRetainedAsync` throw `InvalidOperationException` for a wrong
+   state before they return a task;** a load past its limits and a bad record fail the task.
+5. **`UnsavedRetainedChanges` keeps the number the stop returned;** the table is let go at the
+   stop.
+6. **The writer never waits:** it runs what is due and ends, and one timer of the router's
+   `TimeProvider` starts it again for a retry.
+7. **A message held back is not tried while 256 or more removals wait,** as no other message is
+   written then (5.3).
+
+And what the building settled, each a case this design left open:
+
+8. **A loaded record whose topic is over 65,526 bytes fails the load** with
+   `InvalidDataException`, beside the three of 5.5: `Retain` keeps no message for such a topic, so
+   the router could not have written it.
+9. **`MqttRetainedRecord.ExpiresAt` is kept in UTC;** a time given with another offset is the same
+   moment.
+10. **The stop's token is looked at twice by the writer,** when a round is taken and again just
+    before the call, with no lock held, so that a stop canceled between the two makes no call.
+    The `SaveAsync` in progress gets a token of the router's own, which the stop cancels.
+
+**Measured** (the tests in `TopicRouterCostTests`, on .NET 10 and 11): a message that waits to be
+saved costs 51 to 52 bytes beside what the memory holds anyway, within the 64 the tests allow; a
+removal that waits, 138 to 140 bytes besides its topic, within 160; and a backlog of 10,000 topics,
+once saved, leaves nothing measurable (0 to -2 bytes a topic; 46 to 49 when the table's arrays
+are kept instead of let go). A change of a retained
+message allocates with a store what it allocates without one, and one that repeats what is kept
+allocates nothing (`ServerAllocationTests`). The timings are in
+[the measurements](../bench/2026-12-retained-message-store.md).

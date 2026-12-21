@@ -162,13 +162,8 @@ gets it at once. One more call in `OnPublish`, before the publish is sent on:
 - **A message is kept no longer than its Message Expiry Interval,** which a handler can also
   read: `publish.MessageExpiryInterval`. A subscriber is sent it with what is left of that
   lifetime, and not after it: it is dropped should it still wait for the client when it ends.
-- **The store is in memory.** To keep the messages across a restart, call
-  `Retain(publish, out MqttRetainedMessage stored)` and hand `stored` to a writer of your own
-  for `Stored`, and its topic for `Cleared`: its topic and its payload are the router's own
-  copies and stay valid after `OnPublish` returns. At start, give each record back with
-  `Retain(MqttTopic, ReadOnlySpan<byte>, MqttQoS, TimeSpan? expiresIn, MqttMessageProperties properties)`,
-  which copies the payload. A retained message keeps the properties of its publish, and a
-  subscriber is sent them; `stored.Properties` hands them to your writer.
+- **The messages are kept in memory,** and lost with the process, unless the router has a
+  store: see [Keeping them across a restart](#keeping-retained-messages-across-a-restart).
 - **A host without the router** has what it needs to keep its own: the options in `OnSubscribe`,
   `publish.Retain` and `publish.MessageExpiryInterval` in `OnPublish`, and the retain flag on
   `TrySend`.
@@ -176,6 +171,108 @@ gets it at once. One more call in `OnPublish`, before the publish is sent on:
   ([the measurements](bench/2026-12-retained-messages.md)).
   MqttWire's own client does not set the retain flag or the subscription options yet; other
   MQTT 5 clients do.
+
+
+## Keeping retained messages across a restart
+
+Give the router a store and it loads the retained messages at start and writes every change to
+the store in the background. `OnPublish` and `OnSubscribe` stay as they are: `Retain` never waits
+for the storage, and the storage never sees a lock of the router's.
+
+You implement `IMqttRetainedMessageStore` over your own database or files, with two methods:
+
+```csharp
+public interface IMqttRetainedMessageStore
+{
+    // Every record the storage holds, in any order, one for each topic.
+    IAsyncEnumerable<MqttRetainedRecord> LoadAsync(CancellationToken cancellationToken);
+
+    // For each topic, the record given, or none when the change's Record is null.
+    Task SaveAsync(IReadOnlyList<MqttRetainedChange> changes, CancellationToken cancellationToken);
+}
+```
+
+And you call two methods of the router, the load before the server takes connections and the stop
+in a `finally`, so that a start that fails after the load still ends the saving:
+
+```csharp
+MqttTopicRouter router = new(new MqttTopicRouterOptions { RetainedMessageStore = store });
+builder.Services.AddSingleton(router);
+builder.Services.AddMqttWireServer<StateHandler>();
+await using WebApplication app = builder.Build();
+app.UseWebSockets();
+app.MapMqttWire("/mqtt");
+
+await router.LoadRetainedAsync();
+try
+{
+    await app.StartAsync();
+    await app.WaitForShutdownAsync();
+}
+finally
+{
+    using CancellationTokenSource limit = new(TimeSpan.FromSeconds(10));
+    int unsaved = await router.StopRetainedAsync(limit.Token);
+    // From here the router never calls the store again, and you may dispose it.
+}
+```
+
+[`samples/RetainedStore`](https://github.com/mo-esmp/mqttwire/tree/main/samples/RetainedStore)
+is such a host, with a store on SQLite.
+
+- **`SaveAsync` must be repeatable.** A call that throws is followed by others with the same
+  topics, so write an insert-or-replace and a delete that may find nothing. A batch need not be
+  atomic; one transaction is fine. The router makes one call at a time, from the thread pool, and
+  tries again after 1 second, then 2, 4 and so on up to 30. It does not log a failure: your class
+  can. **When the returned task has ended, nothing of that call may be written any more:** a store
+  that gives up after a time limit and leaves its command running could have an old batch
+  overwrite a newer one. Set the storage's own timeouts short; the token is canceled only by a
+  stop.
+- **A topic is a key by its exact bytes** (`MqttTopic.Utf8`). A column that compares without case,
+  or trims, would make one of two topics.
+- **The stop saves what is left, then ends the saving for good.** It returns how many topics were
+  not saved: 0 means the storage holds what the memory holds. It makes every retry that waits at
+  once, once, and waits for the `SaveAsync` in progress; canceling its token cancels that call's
+  token, makes no other, and returns. With a storage that is down the stop ends only by its token,
+  so give it one. Log the number when it is not 0.
+- **A crash loses every change that was not saved:** new messages, replacements and removals alike,
+  though their publishers were told they were kept. A message a client cleared can be back after
+  a crash, and a topic can be back at an older message. With a healthy storage that is the last
+  moments; after an outage, everything since it began. That is the price of a read path that never
+  waits.
+- **A record the storage refuses does not hold back the others.** A batch that fails is tried
+  again in smaller batches, and a topic that fails alone is held back and tried by itself, after 1
+  second and then up to every 30, while the rest are saved. A storage that refuses 256 removals for
+  good stops new messages from being saved.
+- **`UnsavedRetainedChanges`** counts the topics that wait to be saved or are in a save that has
+  not ended. It is the number for a health check or a metric: it grows while the storage is down
+  or slow, and stays above 0 while a record is refused.
+- **The load checks what it reads against the limits.** It reads at most
+  `MaxRetainedMessages` + 256 records, which may together hold at most twice `MaxRetainedBytes`;
+  past either it fails, names the limit, and leaves the storage as it is: raise the limit and start
+  again. An expired record is not kept, and its topic is removed from the storage. A record the
+  router could not have written (a topic there twice, a topic that begins with `$share/`) fails
+  the load. With `MaxRetainedMessages` at 0 a record that has not expired fails it too. A load that
+  fails leaves nothing behind and may be called again.
+- **What a store reads is input,** like a packet: a storage can be edited or damaged. Check a row
+  before you make a record of it: the type and the length of the key, a QoS of 0, 1 or 2 before
+  you narrow the number, a payload that is not empty, and the properties with
+  `MqttMessageProperties.TryDecode`. Look at the length of a large value before you read it. Keep
+  the properties as one column: `MqttMessageProperties.Encoded` gives their bytes, as MQTT encodes
+  them.
+- **`Retain` before the load has succeeded throws** `InvalidOperationException`: a host that forgot
+  to load would otherwise write over its storage. After the stop, `Retain` changes the memory only.
+- **One store serves one server.** Two servers on one storage would write over each other's
+  messages.
+- **A host that keeps a storage of its own** beside the router, without a store, calls
+  `Retain(publish, out MqttRetainedMessage stored)` and hands `stored` to its writer for `Stored`,
+  and its topic for `Cleared`; their topic and payload are the router's own copies and stay valid
+  after `OnPublish` returns. At start it gives each record back with
+  `Retain(MqttTopic, ReadOnlySpan<byte>, MqttQoS, TimeSpan? expiresIn, MqttMessageProperties properties)`,
+  which copies the payload. The store above does all of that, and orders the writes for you.
+- Waiting messages cost about 64 bytes each and removals about 160 besides their topic, and a
+  saved backlog gives its memory back
+  ([the measurements](bench/2026-12-retained-message-store.md)).
 
 ## Sample: a group chat
 

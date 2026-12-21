@@ -35,7 +35,9 @@ namespace MqttWire.Server;
 /// It keeps one retained message for a topic, in memory, when the host calls <see cref="Retain(in MqttPublish)"/>,
 /// up to the limits of its <see cref="MqttTopicRouterOptions"/>, and sends it to a connection that subscribes, as
 /// the subscription's Retain Handling says. A host that never calls <see cref="Retain(in MqttPublish)"/> keeps
-/// none, and nothing is sent at a subscribe.
+/// none, and nothing is sent at a subscribe. With <see cref="MqttTopicRouterOptions.RetainedMessageStore"/> set,
+/// the retained messages also outlive the process: <see cref="LoadRetainedAsync"/> reads them at start, the router
+/// writes their changes to the store in the background, and <see cref="StopRetainedAsync"/> ends that at a stop.
 /// </para>
 /// <para>
 /// Every member may be called from any thread. The publishes, <see cref="IsSubscribed"/> and

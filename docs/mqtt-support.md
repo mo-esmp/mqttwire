@@ -45,7 +45,7 @@ handler. Where this document says "the host", that handler decides.
 | Subscriptions | Passed to the host, filter by filter, each with the QoS and the options the client asked for. The server keeps no subscription table and matches no wildcard. A host can keep its subscriptions in `MqttTopicRouter`, an optional table for exact topics that sends each publish to a topic's subscribers; the server does not use it. |
 | Shared subscriptions | Passed to the host like any other filter. `MqttTopicRouter` keeps them, for exact topics, when the host turns them on (`SharedSubscriptions`): each message to a topic goes to one member of each group, while its plain subscribers get theirs (section 3). |
 | Subscription identifiers | Off by default: the server announces that it supports none and refuses a SUBSCRIBE that carries one. With `SubscriptionIdentifiers` on, it passes the identifier of a SUBSCRIBE to the host with each filter's options, and writes the one identifier the host gives a delivery (`TrySend`); `MqttTopicRouter` keeps each subscription's and sends it with the subscription's messages, live, retained and shared. The client subscribes with one and reads every identifier of a message it receives (sections 3 and 5). |
-| Retained messages | Not stored by the server. It passes the retain flag and the properties of a publish, its Message Expiry Interval among them, and the retain options of a subscription, to the host, and writes the retain flag, the lifetime and the properties the host gives a message. `MqttTopicRouter` keeps one retained message for a topic for a host that wants it: in memory, within limits, no longer than the message's lifetime, and sent to a subscriber as its Retain Handling says (section 3). |
+| Retained messages | Not stored by the server. It passes the retain flag and the properties of a publish, its Message Expiry Interval among them, and the retain options of a subscription, to the host, and writes the retain flag, the lifetime and the properties the host gives a message. `MqttTopicRouter` keeps one retained message for a topic for a host that wants it: in memory, within limits, no longer than the message's lifetime, and sent to a subscriber as its Retain Handling says (section 3). With a store the host implements (`IMqttRetainedMessageStore`), the router loads them at start and writes their changes in the background, so that they outlive the process; a crash loses the changes not yet saved. |
 | Properties of a PUBLISH | Read by the host and the client's handler, written by the host (`TrySend`) and the client (`PublishAsync`, `TryPublish`), and sent on, unaltered, by `MqttTopicRouter`: the Message Expiry Interval, Payload Format Indicator, Content Type, Response Topic, Correlation Data and user properties (section 5). |
 | Authentication | User name and password in CONNECT, checked by the host. Enhanced authentication (a challenge and response exchange with AUTH packets, MQTT 5, 4.12) at the connect, when the server's `EnhancedAuthentication` is on: the host runs the exchange, and MqttWire carries the method's name and the data. Off, the default, a CONNECT that names a method is refused. The client names a method and answers each challenge in a callback. Re-authentication on a live connection is not implemented (sections 3 and 8). |
 | Not implemented | Will messages, topic aliases, re-authentication, more than one subscription identifier on a delivery, sessions that outlive the server's process, MQTT 3.x (section 8). |
@@ -495,6 +495,24 @@ has passed is taken out when it is next looked at, and before the router answers
 subscribe is sent at most 8 retained messages: the topic's, and those that replaced it while
 the subscribe ran.
 
+**The store of `MqttTopicRouter`'s retained messages** (`MqttTopicRouterOptions.RetainedMessageStore`),
+for a host that sets one. None of these is an option:
+
+| What | Limit |
+|---|---|
+| Records a load reads | `MaxRetainedMessages` + 256, expired ones included; past it the load fails and the storage is left as it is |
+| Bytes a load keeps | Twice `MaxRetainedBytes`, the messages kept and the topics to be removed together; past it the load fails |
+| Topics in one `SaveAsync` | 256; 256 / 2^n for a batch with a topic that failed n times in a row |
+| Wait after a `SaveAsync` that failed | 1 second, then 2, 4 and so on up to 30; a call that succeeds resets it |
+| A topic that fails alone | Held back and tried by itself, after 1 second, then 2, 4 and so on up to 30; the others go on being saved |
+| Topics the storage holds | At most `MaxRetainedMessages` + 256 |
+| Topics waiting to be saved | At most 2 × `MaxRetainedMessages` + 512 (20,512 by default), however long the storage is down |
+| Messages while 256 removals or more wait | None is written until the removals are saved |
+
+`StopRetainedAsync` makes every wait end at once, once, and waits for the `SaveAsync` in progress;
+its token ends it. A message that expires while nobody asks for it stays in the storage until the
+next load drops it.
+
 **Shared subscriptions in `MqttTopicRouter`** (`MqttTopicRouterOptions`):
 
 | Option | Default | Allowed | What it does |
@@ -583,9 +601,9 @@ options; a challenge the application could not answer is a failed attempt, and i
   that wants wildcards matches them itself. It keeps shared subscriptions of exact topics when
   the host turns them on; the server passes a `$share/` filter to the host like any other.
   `samples/GroupChat` shows a host that uses it.
-- **Retained messages in the server,** and a storage for them. `MqttTopicRouter` keeps them in
-  memory for a host that calls it; a host that wants them to outlive the process writes them
-  to a storage of its own, around the same calls.
+- **Retained messages in the server itself.** `MqttTopicRouter` keeps them for a host that calls
+  it, and saves them to the host's `IMqttRetainedMessageStore` when it has one; the server alone
+  keeps none.
 - **Retained messages from MqttWire's own client:** it never sets the retain flag of a publish
   and asks for no subscription option. It does hand on the retain flag and the Message Expiry
   Interval of what it receives.
