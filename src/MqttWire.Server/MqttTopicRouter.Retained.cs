@@ -145,8 +145,15 @@ public sealed partial class MqttTopicRouter
     /// QoS and the properties are those of the message that is kept and neither has a lifetime, or there was no
     /// message to remove.
     /// <see cref="MqttRetainResult.Full"/> when the message would take the store past a limit: nothing changed, and
-    /// the message that was kept for the topic stays. It never throws for a publish, which comes from a client.
+    /// the message that was kept for the topic stays. It never throws for a publish, which comes from a client, but
+    /// for a router with a store whose load has not succeeded.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// The router has a store (<see cref="MqttTopicRouterOptions.RetainedMessageStore"/>) and
+    /// <see cref="LoadRetainedAsync"/> has not succeeded: the host's bug, whatever the message, also one that would
+    /// be <see cref="MqttRetainResult.Full"/>; nothing changes. A publish answered
+    /// <see cref="MqttRetainResult.NotRetained"/> returns as without a store.
+    /// </exception>
     public MqttRetainResult Retain(in MqttPublish publish) => Retain(publish, out _);
 
     /// <summary>
@@ -183,6 +190,9 @@ public sealed partial class MqttTopicRouter
     /// <returns>
     /// As <see cref="Retain(in MqttPublish)"/>.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// As for <see cref="Retain(in MqttPublish)"/>: a store is set and its load has not succeeded.
+    /// </exception>
     public MqttRetainResult Retain(in MqttPublish publish, out MqttRetainedMessage stored)
     {
         stored = default;
@@ -228,6 +238,9 @@ public sealed partial class MqttTopicRouter
     /// <exception cref="ArgumentException">
     /// <paramref name="topic"/> is the default value, which holds no topic, or <paramref name="qos"/> is not 0, 1 or
     /// 2 (the caller's bug); nothing changes.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// As for <see cref="Retain(in MqttPublish)"/>: a store is set and its load has not succeeded.
     /// </exception>
     public MqttRetainResult Retain(MqttTopic topic, ReadOnlySpan<byte> payload, MqttQoS qos,
         TimeSpan? expiresIn = null, MqttMessageProperties properties = default)
@@ -449,6 +462,9 @@ public sealed partial class MqttTopicRouter
             return MqttRetainResult.Unchanged;
         }
 
+        // Before the load nothing is kept, so a message can only change the memory, which then takes the load over.
+        _saver?.ThrowIfNotLoaded();
+
         // A first look with no lock, before the copies are made: a store that stays full costs the publishes it
         // refuses no allocation. The answer that counts is the one under the lock, below.
         long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length, properties.ForwardedLength);
@@ -549,6 +565,7 @@ public sealed partial class MqttTopicRouter
     /// </returns>
     private MqttRetainResult RemoveRetained(ReadOnlySpan<byte> utf8Topic, out MqttRetainedMessage stored)
     {
+        _saver?.ThrowIfNotLoaded();
         stored = default;
         if (RetainedCount == 0)
         {
@@ -700,14 +717,20 @@ public sealed partial class MqttTopicRouter
     /// The message the topic has now, which the new one would replace; <see langword="null"/> when it has none.
     /// </param>
     /// <returns>
-    /// <see langword="true"/> when neither the number nor the bytes pass their limit with the message stored.
+    /// <see langword="true"/> when the message fits each limit: the number, which a replacement leaves as it is; and
+    /// the bytes, which it may not pass, unless they are past it already and the message is no larger than the one
+    /// it replaces.
     /// </returns>
     private bool HasRoomLocked(ReadOnlySpan<byte> utf8Topic, long charge, out RetainedMessage? replaced)
     {
         _retainedByUtf8.TryGetValue(utf8Topic, out replaced);
-        int count = _retainedCount + (replaced is null ? 1 : 0);
+
+        // Each limit by itself: a router that loaded more than its limits takes a replacement while the other limit
+        // allows it, and past the bytes one that is no larger than the message it replaces.
+        bool fitsCount = replaced is not null || _retainedCount < _maxRetainedMessages;
         long bytes = _retainedBytes - (replaced?.Charge ?? 0) + charge;
-        return count <= _maxRetainedMessages && bytes <= _maxRetainedBytes;
+        bool fitsBytes = bytes <= _maxRetainedBytes || (replaced is not null && charge <= replaced.Charge);
+        return fitsCount && fitsBytes;
     }
 
     /// <summary>

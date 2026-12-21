@@ -200,6 +200,11 @@ public sealed partial class MqttTopicRouter
         _maxRetainedMessages = options.MaxRetainedMessages;
         _maxRetainedBytes = options.MaxRetainedBytes;
         _time = time;
+        if (options.RetainedMessageStore is { } store)
+        {
+            _saver = new RetainedSaver(store, _retainGate, time);
+        }
+
         _routes = new(Utf8TopicComparer.Instance);
         _routesByUtf8 = _routes.GetAlternateLookup<ReadOnlySpan<byte>>();
         _retained = new(Utf8TopicComparer.Instance);
