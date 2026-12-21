@@ -2,18 +2,22 @@
 
 /// <summary>
 /// What a router with a store for its retained messages keeps for that store (the design of the store, 5.2 to 5.4):
-/// the phase it is in, and the table of the topics whose storage may differ from its memory.
+/// the phase it is in, the table of the topics whose storage may differ from its memory, and the writer that saves
+/// them.
 /// </summary>
-/// <param name="store">
-/// The host's store.
-/// </param>
-/// <param name="gate">
-/// The router's lock of its retained messages, which guards the phase and the table.
-/// </param>
-/// <param name="time">
-/// The router's clock.
-/// </param>
-internal sealed class RetainedSaver(IMqttRetainedMessageStore store, Lock gate, TimeProvider time)
+/// <remarks>
+/// <para>
+/// The writer never waits. It runs what is due, a try of a topic held back or a round, until nothing is, and ends;
+/// one timer starts it again when a retry's wait is over. A change marked while no writer runs asks for one, which
+/// the router queues on the thread pool once it has let its lock go, so that the store's code never runs on the
+/// thread that retains, nor under the lock.
+/// </para>
+/// <para>
+/// Every field but the phase and the ask is read and written under <see cref="Gate"/>. The lists of a round are the
+/// writer's alone: one writer runs at a time.
+/// </para>
+/// </remarks>
+internal sealed class RetainedSaver : IThreadPoolWorkItem
 {
     /// <summary>
     /// The phase before a load has succeeded: a retain throws.
@@ -41,24 +45,118 @@ internal sealed class RetainedSaver(IMqttRetainedMessageStore store, Lock gate, 
     public const int Stopped = 4;
 
     /// <summary>
+    /// The first wait after a failure: 1 second.
+    /// </summary>
+    private static readonly TimeSpan s_firstWait = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// The longest wait after failures: 30 seconds.
+    /// </summary>
+    private static readonly TimeSpan s_longestWait = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// What the timer calls: the writer, when none runs.
+    /// </summary>
+    private static readonly TimerCallback s_onTimer = static state => ((RetainedSaver)state!).OnTimer();
+
+    /// <summary>
+    /// The router, whose expired messages a round takes out of the memory.
+    /// </summary>
+    private readonly MqttTopicRouter _router;
+
+    /// <summary>
+    /// The changes of the round in progress, handed to the store.
+    /// </summary>
+    private readonly List<MqttRetainedChange> _changes = new(UnsavedTopics.RoundSize);
+
+    /// <summary>
+    /// The messages a round found past their lifetime, to be taken out of the memory.
+    /// </summary>
+    private readonly List<RetainedMessage> _expired = [];
+
+    /// <summary>
     /// The phase, written under the gate and read with a volatile read.
     /// </summary>
     private int _phase;
 
     /// <summary>
+    /// 1 when a writer was asked for and is not queued yet; taken with an exchange by whoever queues it.
+    /// </summary>
+    private int _asked;
+
+    /// <summary>
+    /// Whether a writer runs, or was asked for: from the ask until it ends.
+    /// </summary>
+    private bool _running;
+
+    /// <summary>
+    /// The wait after the last round that failed; zero after one that succeeded.
+    /// </summary>
+    private TimeSpan _roundWait;
+
+    /// <summary>
+    /// The timestamp of the router's clock before which no round is made; 0 when one may be made now.
+    /// </summary>
+    private long _roundDueAt;
+
+    /// <summary>
+    /// The wait before the next try of a topic held back.
+    /// </summary>
+    private TimeSpan _tryWait = s_firstWait;
+
+    /// <summary>
+    /// The timestamp of the router's clock before which no try of a topic held back is made; 0 when one may be made
+    /// now.
+    /// </summary>
+    private long _tryDueAt;
+
+    /// <summary>
+    /// The timer that starts the writer when a wait is over; made at the first wait.
+    /// </summary>
+    private ITimer? _timer;
+
+    /// <summary>
+    /// The timestamp the timer is set to fire at; 0 when it is not set.
+    /// </summary>
+    private long _timerDueAt;
+
+    /// <summary>
+    /// Creates what a router keeps for its store.
+    /// </summary>
+    /// <param name="router">
+    /// The router.
+    /// </param>
+    /// <param name="store">
+    /// The host's store.
+    /// </param>
+    /// <param name="gate">
+    /// The router's lock of its retained messages, which guards the phase, the table and the writer's state.
+    /// </param>
+    /// <param name="time">
+    /// The router's clock.
+    /// </param>
+    public RetainedSaver(MqttTopicRouter router, IMqttRetainedMessageStore store, Lock gate, TimeProvider time)
+    {
+        _router = router;
+        Store = store;
+        Gate = gate;
+        Time = time;
+    }
+
+    /// <summary>
     /// Gets the host's store.
     /// </summary>
-    public IMqttRetainedMessageStore Store { get; } = store;
+    public IMqttRetainedMessageStore Store { get; }
 
     /// <summary>
     /// Gets the router's lock of its retained messages.
     /// </summary>
-    public Lock Gate { get; } = gate;
+    public Lock Gate { get; }
 
     /// <summary>
     /// Gets the router's clock.
     /// </summary>
-    public TimeProvider Time { get; } = time;
+    public TimeProvider Time { get; }
 
     /// <summary>
     /// Gets the topics whose storage may differ from the memory. Used under <see cref="Gate"/>.
@@ -73,6 +171,20 @@ internal sealed class RetainedSaver(IMqttRetainedMessageStore store, Lock gate, 
     {
         get => Volatile.Read(ref _phase);
         set => Volatile.Write(ref _phase, value);
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether a writer runs or was asked for, for the tests. It takes the gate.
+    /// </summary>
+    public bool IsWriting
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return _running;
+            }
+        }
     }
 
     /// <summary>
@@ -91,5 +203,338 @@ internal sealed class RetainedSaver(IMqttRetainedMessageStore store, Lock gate, 
         static void Throw() => throw new InvalidOperationException(
             "The router's retained messages are not loaded: a router with a store retains only after "
             + "LoadRetainedAsync has succeeded.");
+    }
+
+    /// <summary>
+    /// Marks the topic of a message that was put into the memory, and asks for the writer when it is to run. The
+    /// caller holds <see cref="Gate"/>. After the stop it does nothing.
+    /// </summary>
+    /// <param name="replaced">
+    /// The message the new one replaced, or <see langword="null"/>.
+    /// </param>
+    /// <param name="message">
+    /// The message now in the memory.
+    /// </param>
+    public void OnStored(RetainedMessage? replaced, RetainedMessage message)
+    {
+        if (_phase is not (Loaded or Stopping))
+        {
+            return;
+        }
+
+        Unsaved.MarkStored(replaced, message);
+        AskForWriterLocked();
+    }
+
+    /// <summary>
+    /// Marks the topic of a message that was taken out of the memory, and asks for the writer when it is to run.
+    /// The caller holds <see cref="Gate"/>. After the stop it does nothing.
+    /// </summary>
+    /// <param name="message">
+    /// The message that was taken out.
+    /// </param>
+    public void OnTakenOut(RetainedMessage message)
+    {
+        if (_phase is not (Loaded or Stopping))
+        {
+            return;
+        }
+
+        Unsaved.MarkTakenOut(message);
+        AskForWriterLocked();
+    }
+
+    /// <summary>
+    /// Asks for the writer when a topic waits for a round, none runs and the rounds do not wait for a retry; while
+    /// they do, sees that the timer fires when their wait is over. The caller holds <see cref="Gate"/>, and calls
+    /// <see cref="StartWriterIfAsked"/> once it has let the gate go.
+    /// </summary>
+    public void AskForWriterLocked()
+    {
+        if (_running || !Unsaved.HasWaiting)
+        {
+            return;
+        }
+
+        long now = 0;
+        if (_roundDueAt == 0 || Now(ref now) >= _roundDueAt)
+        {
+            _running = true;
+            Volatile.Write(ref _asked, 1);
+            return;
+        }
+
+        if (_timerDueAt == 0 || _timerDueAt > _roundDueAt)
+        {
+            SetTimerLocked(_roundDueAt, now);
+        }
+    }
+
+    /// <summary>
+    /// Queues the writer on the thread pool when one was asked for and nobody queued it yet. Called with no lock
+    /// held, on every way out of a call that may have marked a topic; costs one volatile read when nothing was
+    /// asked.
+    /// </summary>
+    public void StartWriterIfAsked()
+    {
+        if (Volatile.Read(ref _asked) != 0 && Interlocked.Exchange(ref _asked, 0) != 0)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
+    }
+
+    /// <summary>
+    /// Runs the writer that was asked for, on the thread pool.
+    /// </summary>
+    void IThreadPoolWorkItem.Execute() => _ = WriteAsync();
+
+    /// <summary>
+    /// Gives the router's clock's timestamp, read once for the caller.
+    /// </summary>
+    /// <param name="now">
+    /// The timestamp read so far by the caller, or 0 when none was.
+    /// </param>
+    /// <returns>
+    /// The timestamp.
+    /// </returns>
+    private long Now(ref long now)
+    {
+        if (now == 0)
+        {
+            now = Time.GetTimestamp();
+        }
+
+        return now;
+    }
+
+    /// <summary>
+    /// Gives the timestamp at which a wait that starts now is over.
+    /// </summary>
+    /// <param name="wait">
+    /// The wait, at most 30 seconds.
+    /// </param>
+    /// <param name="now">
+    /// The timestamp read so far by the caller, or 0 when none was.
+    /// </param>
+    /// <returns>
+    /// The timestamp; never 0.
+    /// </returns>
+    private long DueAfter(TimeSpan wait, ref long now) =>
+        Math.Max(1, Now(ref now) + (long)(wait.TotalSeconds * Time.TimestampFrequency));
+
+    /// <summary>
+    /// Starts the writer for the timer, when none runs.
+    /// </summary>
+    private void OnTimer()
+    {
+        lock (Gate)
+        {
+            _timerDueAt = 0;
+            if (_running)
+            {
+                return;
+            }
+
+            _running = true;
+        }
+
+        _ = WriteAsync();
+    }
+
+    /// <summary>
+    /// Runs every try and round that is due, until none is, and ends. It never waits for a timer, and nothing in it
+    /// throws: what the store throws is a failed save.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the writer has ended.
+    /// </returns>
+    private async Task WriteAsync()
+    {
+        while (true)
+        {
+            bool isTry;
+            lock (Gate)
+            {
+                if (!TakeLocked(out isTry))
+                {
+                    EndLocked();
+                    return;
+                }
+            }
+
+            if (_changes.Count == 0)
+            {
+                // Every topic looked at was a message that expired and that the storage never had.
+                continue;
+            }
+
+            bool succeeded;
+            try
+            {
+                await Store.SaveAsync(_changes, CancellationToken.None).ConfigureAwait(false);
+                succeeded = true;
+            }
+#pragma warning disable CA1031 // The store is the host's code: whatever it throws, a null task included, is a failed save.
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+                succeeded = false;
+            }
+
+            _changes.Clear();
+            lock (Gate)
+            {
+                CompleteLocked(isTry, succeeded);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Takes what is due: a try of a topic held back when its time has come, or else a round when a topic waits and
+    /// the rounds' time has come; and takes the messages found expired out of the memory. The caller holds
+    /// <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="isTry">
+    /// Whether what was taken is a try of a topic held back.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> when nothing was due; the changes may be empty otherwise, when every topic looked at
+    /// was a message the storage never had and that has expired.
+    /// </returns>
+    private bool TakeLocked(out bool isTry)
+    {
+        long now = 0;
+        isTry = false;
+        if (Unsaved.HasHeldBack && (_tryDueAt == 0 || Now(ref now) >= _tryDueAt))
+        {
+            Unsaved.TakeHeldBack(_changes, Time, _expired);
+            isTry = _changes.Count != 0;
+            if (!isTry && _expired.Count == 0)
+            {
+                // Only messages are held back, and they wait for the removals: the try is due again after its wait.
+                _tryDueAt = DueAfter(_tryWait, ref now);
+            }
+        }
+
+        if (!isTry)
+        {
+            if (Unsaved.HasWaiting && (_roundDueAt == 0 || Now(ref now) >= _roundDueAt))
+            {
+                Unsaved.TakeRound(_changes, Time, _expired);
+            }
+            else if (_expired.Count == 0)
+            {
+                return false;
+            }
+        }
+
+        foreach (RetainedMessage message in _expired)
+        {
+            _router.TakeOutExpiredLocked(message);
+        }
+
+        _expired.Clear();
+        return true;
+    }
+
+    /// <summary>
+    /// Completes the round or the try in progress, and sets the waits: a round that succeeded makes the next at
+    /// once, and one that failed waits 1 second, then twice the last, up to 30; a try that succeeded makes the next
+    /// at once with a wait of 1 second after it, and one that failed waits twice the last, up to 30. A round of one
+    /// that holds its topic back is that topic's first failure, and sets nothing for the rounds. The caller holds
+    /// <see cref="Gate"/>.
+    /// </summary>
+    /// <param name="isTry">
+    /// Whether it was a try of a topic held back.
+    /// </param>
+    /// <param name="succeeded">
+    /// Whether the store's call succeeded.
+    /// </param>
+    private void CompleteLocked(bool isTry, bool succeeded)
+    {
+        bool heldBefore = Unsaved.HasHeldBack;
+        bool newlyHeld = Unsaved.CompleteRound(succeeded);
+        long now = 0;
+        if (isTry)
+        {
+            if (succeeded)
+            {
+                _tryWait = s_firstWait;
+                _tryDueAt = 0;
+            }
+            else
+            {
+                _tryWait = Twice(_tryWait);
+                _tryDueAt = DueAfter(_tryWait, ref now);
+            }
+        }
+        else if (succeeded)
+        {
+            _roundWait = TimeSpan.Zero;
+            _roundDueAt = 0;
+        }
+        else if (!newlyHeld)
+        {
+            _roundWait = _roundWait == TimeSpan.Zero ? s_firstWait : Twice(_roundWait);
+            _roundDueAt = DueAfter(_roundWait, ref now);
+        }
+
+        if (newlyHeld && !heldBefore)
+        {
+            _tryWait = s_firstWait;
+            _tryDueAt = DueAfter(s_firstWait, ref now);
+        }
+
+        static TimeSpan Twice(TimeSpan wait) => wait >= s_longestWait / 2 ? s_longestWait : wait * 2;
+    }
+
+    /// <summary>
+    /// Ends the writer: no writer runs from now on, and the timer is set to the earliest moment that has work, or
+    /// stopped when none has. The caller holds <see cref="Gate"/>.
+    /// </summary>
+    private void EndLocked()
+    {
+        _running = false;
+        long earliest = long.MaxValue;
+        if (Unsaved.HasHeldBack && _tryDueAt != 0)
+        {
+            earliest = _tryDueAt;
+        }
+
+        if (Unsaved.HasWaiting && _roundDueAt != 0)
+        {
+            earliest = Math.Min(earliest, _roundDueAt);
+        }
+
+        if (earliest != long.MaxValue)
+        {
+            long now = 0;
+            SetTimerLocked(earliest, Now(ref now));
+            return;
+        }
+
+        if (_timerDueAt != 0)
+        {
+            _timer!.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _timerDueAt = 0;
+        }
+    }
+
+    /// <summary>
+    /// Sets the timer to fire at a timestamp, made at its first use. The caller holds <see cref="Gate"/>; the timer
+    /// never fires on the caller's thread, since its wait is more than zero.
+    /// </summary>
+    /// <param name="dueAt">
+    /// The timestamp.
+    /// </param>
+    /// <param name="now">
+    /// The timestamp of now.
+    /// </param>
+    private void SetTimerLocked(long dueAt, long now)
+    {
+        _timer ??= Time.CreateTimer(s_onTimer, this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        TimeSpan wait = Time.GetElapsedTime(now, dueAt);
+        _timer.Change(wait > TimeSpan.Zero ? wait : TimeSpan.FromTicks(1), Timeout.InfiniteTimeSpan);
+        _timerDueAt = dueAt;
     }
 }

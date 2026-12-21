@@ -202,7 +202,7 @@ public sealed partial class MqttTopicRouter
         _time = time;
         if (options.RetainedMessageStore is { } store)
         {
-            _saver = new RetainedSaver(store, _retainGate, time);
+            _saver = new RetainedSaver(this, store, _retainGate, time);
         }
 
         _routes = new(Utf8TopicComparer.Instance);

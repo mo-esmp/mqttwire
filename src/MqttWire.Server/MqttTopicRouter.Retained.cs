@@ -390,6 +390,7 @@ public sealed partial class MqttTopicRouter
             TakeOut(message);
         }
 
+        _saver?.StartWriterIfAsked();
         return null;
     }
 
@@ -466,19 +467,11 @@ public sealed partial class MqttTopicRouter
         _saver?.ThrowIfNotLoaded();
 
         // A first look with no lock, before the copies are made: a store that stays full costs the publishes it
-        // refuses no allocation. The answer that counts is the one under the lock, below.
+        // refuses no allocation. The answer that counts is the one under the lock, in Put.
         long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length, properties.ForwardedLength);
-        long keptCharge = kept?.Charge ?? 0;
-        if (RetainedCount + (kept is null ? 1 : 0) > _maxRetainedMessages
-            || RetainedBytes - keptCharge + charge > _maxRetainedBytes)
+        if (IsFullAtTheFirstLook(utf8Topic, charge, kept))
         {
-            lock (_retainGate)
-            {
-                if (!MakeRoomLocked(utf8Topic, charge, out _))
-                {
-                    return MqttRetainResult.Full;
-                }
-            }
+            return MqttRetainResult.Full;
         }
 
         // Outside the lock: the copies take as long as the payload and the properties are large.
@@ -488,6 +481,45 @@ public sealed partial class MqttTopicRouter
         }
 
         return Put(utf8Topic, topic, payload.ToArray(), qos, lifetime, ownProperties, out stored);
+    }
+
+    /// <summary>
+    /// Looks, before a message is copied, whether it would take the store past a limit; only then takes the lock to
+    /// make room, which takes the expired messages out.
+    /// </summary>
+    /// <param name="utf8Topic">
+    /// The topic as UTF-8.
+    /// </param>
+    /// <param name="charge">
+    /// The bytes the message counts with.
+    /// </param>
+    /// <param name="kept">
+    /// The message the topic had at the look with no lock, or <see langword="null"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the message does not fit even after the expired messages were taken out.
+    /// </returns>
+    private bool IsFullAtTheFirstLook(ReadOnlySpan<byte> utf8Topic, long charge, RetainedMessage? kept)
+    {
+        if (RetainedCount + (kept is null ? 1 : 0) <= _maxRetainedMessages
+            && RetainedBytes - (kept?.Charge ?? 0) + charge <= _maxRetainedBytes)
+        {
+            return false;
+        }
+
+        bool full;
+        lock (_retainGate)
+        {
+            full = !MakeRoomLocked(utf8Topic, charge, out _);
+        }
+
+        if (full)
+        {
+            // The look for room may have taken expired messages out, and marked them.
+            _saver?.StartWriterIfAsked();
+        }
+
+        return full;
     }
 
     /// <summary>
@@ -523,31 +555,73 @@ public sealed partial class MqttTopicRouter
     {
         stored = default;
         long charge = RetainedMessage.GetCharge(utf8Topic.Length, payload.Length, properties.Length);
+        MqttRetainResult result = MqttRetainResult.Full;
         lock (_retainGate)
         {
-            if (!MakeRoomLocked(utf8Topic, charge, out RetainedMessage? replaced))
+            if (MakeRoomLocked(utf8Topic, charge, out RetainedMessage? replaced))
             {
-                return MqttRetainResult.Full;
+                PutLocked(utf8Topic, topic, payload, qos, lifetime, properties, replaced, charge, out stored);
+                result = MqttRetainResult.Stored;
             }
-
-            // A message that replaces another keeps its topic, which is the key of the table.
-            MqttTopic key = replaced?.Topic ?? (topic.IsDefault ? MqttTopic.CopyValidated(utf8Topic) : topic);
-            long expiresAt = lifetime is { } span ? GetEndOf(span) : RetainedMessage.Never;
-            RetainedMessage message = new(key, payload, qos, lifetime, expiresAt, properties);
-
-            // The key is the topic's own array. It is not null: the topic was made from bytes, or is a value the
-            // caller was refused the default of.
-            _retained[key.Array!] = message;
-            Volatile.Write(ref _retainedBytes, _retainedBytes - (replaced?.Charge ?? 0) + charge);
-            if (replaced is null)
-            {
-                Volatile.Write(ref _retainedCount, _retainedCount + 1);
-            }
-
-            NoteExpiryLocked(replaced, message);
-            stored = new MqttRetainedMessage(message);
-            return MqttRetainResult.Stored;
         }
+
+        // Also after Full: the look for room may have taken expired messages out, and marked them.
+        _saver?.StartWriterIfAsked();
+        return result;
+    }
+
+    /// <summary>
+    /// Puts a message that fits the limits into the store, in place of the one its topic has, and marks its topic.
+    /// The caller holds <see cref="_retainGate"/>.
+    /// </summary>
+    /// <param name="utf8Topic">
+    /// The topic as UTF-8.
+    /// </param>
+    /// <param name="topic">
+    /// The same topic as a value the caller holds, or the default value for a topic that is copied when it is kept.
+    /// </param>
+    /// <param name="payload">
+    /// The payload, the router's own copy.
+    /// </param>
+    /// <param name="qos">
+    /// The QoS of the message.
+    /// </param>
+    /// <param name="lifetime">
+    /// The lifetime of the message, which starts now; or <see langword="null"/>.
+    /// </param>
+    /// <param name="properties">
+    /// The properties, the router's own copy or the host's value.
+    /// </param>
+    /// <param name="replaced">
+    /// The message the topic has now, or <see langword="null"/>.
+    /// </param>
+    /// <param name="charge">
+    /// The bytes the message counts with.
+    /// </param>
+    /// <param name="stored">
+    /// The message as it is kept.
+    /// </param>
+    private void PutLocked(ReadOnlySpan<byte> utf8Topic, MqttTopic topic, byte[] payload, MqttQoS qos,
+        TimeSpan? lifetime, MqttMessageProperties properties, RetainedMessage? replaced, long charge,
+        out MqttRetainedMessage stored)
+    {
+        // A message that replaces another keeps its topic, which is the key of the table.
+        MqttTopic key = replaced?.Topic ?? (topic.IsDefault ? MqttTopic.CopyValidated(utf8Topic) : topic);
+        long expiresAt = lifetime is { } span ? GetEndOf(span) : RetainedMessage.Never;
+        RetainedMessage message = new(key, payload, qos, lifetime, expiresAt, properties);
+
+        // The key is the topic's own array. It is not null: the topic was made from bytes, or is a value the
+        // caller was refused the default of.
+        _retained[key.Array!] = message;
+        Volatile.Write(ref _retainedBytes, _retainedBytes - (replaced?.Charge ?? 0) + charge);
+        if (replaced is null)
+        {
+            Volatile.Write(ref _retainedCount, _retainedCount + 1);
+        }
+
+        NoteExpiryLocked(replaced, message);
+        _saver?.OnStored(replaced, message);
+        stored = new MqttRetainedMessage(message);
     }
 
     /// <summary>
@@ -572,17 +646,19 @@ public sealed partial class MqttTopicRouter
             return MqttRetainResult.Unchanged;
         }
 
+        MqttRetainResult result = MqttRetainResult.Unchanged;
         lock (_retainGate)
         {
-            if (!_retainedByUtf8.TryGetValue(utf8Topic, out RetainedMessage? message))
+            if (_retainedByUtf8.TryGetValue(utf8Topic, out RetainedMessage? message))
             {
-                return MqttRetainResult.Unchanged;
+                TakeOut(message);
+                stored = new MqttRetainedMessage(message.Topic);
+                result = MqttRetainResult.Cleared;
             }
-
-            TakeOut(message);
-            stored = new MqttRetainedMessage(message.Topic);
-            return MqttRetainResult.Cleared;
         }
+
+        _saver?.StartWriterIfAsked();
+        return result;
     }
 
     /// <summary>
@@ -742,16 +818,48 @@ public sealed partial class MqttTopicRouter
     /// </param>
     private void TakeOut(RetainedMessage message)
     {
+        if (RemoveLocked(message))
+        {
+            _saver?.OnTakenOut(message);
+        }
+    }
+
+    /// <summary>
+    /// Takes a message that a round of the store's writer found expired out of the store and out of the two counts,
+    /// with no mark: the table of unsaved topics has dealt with its topic already. The caller holds
+    /// <see cref="_retainGate"/>.
+    /// </summary>
+    /// <param name="message">
+    /// The message.
+    /// </param>
+    internal void TakeOutExpiredLocked(RetainedMessage message) => RemoveLocked(message);
+
+    /// <summary>
+    /// Takes a message out of the store and out of the two counts, unless its topic holds another message by now.
+    /// The caller holds <see cref="_retainGate"/>.
+    /// </summary>
+    /// <param name="message">
+    /// The message.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> when the message was taken out.
+    /// </returns>
+    private bool RemoveLocked(RetainedMessage message)
+    {
         // The key is the topic's own array, which is not null for a message that was stored. The pair is removed
         // only while it is this message: a newer message for the topic stays.
-        if (_retained.TryRemove(new KeyValuePair<byte[], RetainedMessage>(message.Topic.Array!, message)))
+        if (!_retained.TryRemove(new KeyValuePair<byte[], RetainedMessage>(message.Topic.Array!, message)))
         {
-            Volatile.Write(ref _retainedBytes, _retainedBytes - message.Charge);
-            Volatile.Write(ref _retainedCount, _retainedCount - 1);
-            if (message.ExpiresAt != RetainedMessage.Never)
-            {
-                _expiringCount--;
-            }
+            return false;
         }
+
+        Volatile.Write(ref _retainedBytes, _retainedBytes - message.Charge);
+        Volatile.Write(ref _retainedCount, _retainedCount - 1);
+        if (message.ExpiresAt != RetainedMessage.Never)
+        {
+            _expiringCount--;
+        }
+
+        return true;
     }
 }

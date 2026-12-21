@@ -36,6 +36,12 @@ public sealed partial class MqttTopicRouter
     internal bool IsRetainGateHeld => _retainGate.IsHeldByCurrentThread;
 
     /// <summary>
+    /// Gets a value indicating whether the writer of the store runs or was asked for, for the tests, which wait for
+    /// it to end. It takes the lock of the retained messages.
+    /// </summary>
+    internal bool IsRetainedWriterRunning => _saver?.IsWriting ?? false;
+
+    /// <summary>
     /// Reads the store of <see cref="MqttTopicRouterOptions.RetainedMessageStore"/> into memory, once, before the
     /// host takes connections. Until it has succeeded, every <c>Retain</c> that would change a retained message
     /// throws.
@@ -178,6 +184,7 @@ public sealed partial class MqttTopicRouter
             cancellationToken.ThrowIfCancellationRequested();
             int kept = TakeOverLoaded(saver, staged, expired);
             loaded = true;
+            saver.StartWriterIfAsked();
             return kept;
         }
         finally
@@ -345,6 +352,7 @@ public sealed partial class MqttTopicRouter
             Volatile.Write(ref _retainedBytes, bytes);
             Volatile.Write(ref _retainedCount, kept);
             saver.Phase = RetainedSaver.Loaded;
+            saver.AskForWriterLocked();
             return kept;
         }
     }

@@ -110,6 +110,8 @@ public sealed class RetainedStoreLoadTests
         Task<int> load = router.LoadRetainedAsync(cancel.Token);
         await cancel.CancelAsync();
         Exception? exception = await Record.ExceptionAsync(() => load.Within("the failed load"));
+        int callsOfTheFailedLoad = _store.SaveCalls;
+        int unsavedAfterIt = router.UnsavedRetainedChanges;
         _store.LoadFault = null;
         _store.LoadPause = null;
         _store.ThrowOnDispose = false;
@@ -123,7 +125,8 @@ public sealed class RetainedStoreLoadTests
             exception.ShouldBeAssignableTo<OperationCanceledException>();
         }
 
-        _store.SaveCalls.ShouldBe(0);
+        callsOfTheFailedLoad.ShouldBe(0);
+        unsavedAfterIt.ShouldBe(0);
         kept.ShouldBe(1);
         router.RetainedCount.ShouldBe(1);
         router.UnsavedRetainedChanges.ShouldBe(1);
@@ -155,8 +158,8 @@ public sealed class RetainedStoreLoadTests
     /// <summary>
     /// Proves that a load reads up to 256 records past <see cref="MqttTopicRouterOptions.MaxRetainedMessages"/>,
     /// expired ones included, and fails at one more with a message that names the limit, its value and the number
-    /// read; that it then saves nothing and leaves the store as it was; and that a router with a raised limit loads
-    /// the same store.
+    /// read; that it then saves nothing and leaves the store as it was (the saves are held, so that a removal of a
+    /// load that succeeded does not change it either); and that a router with a raised limit loads the same store.
     /// </summary>
     /// <param name="records">
     /// The records in the store.
@@ -186,6 +189,8 @@ public sealed class RetainedStoreLoadTests
 
         // Act
         Exception? exception = await Record.ExceptionAsync(() => router.LoadRetainedAsync().Within("the load"));
+        int callsOfTheFirst = _store.SaveCalls;
+        int recordsAfterTheFirst = _store.Records.Count;
         MqttTopicRouter raised = Router(new MqttTopicRouterOptions { MaxRetainedMessages = 10 });
         int keptByRaised = await raised.LoadRetainedAsync().Within("the load with a raised limit");
 
@@ -203,10 +208,10 @@ public sealed class RetainedStoreLoadTests
             exception.Message.ShouldContain("261", Case.Sensitive);
             router.RetainedCount.ShouldBe(0);
             router.UnsavedRetainedChanges.ShouldBe(0);
+            callsOfTheFirst.ShouldBe(0);
         }
 
-        _store.SaveCalls.ShouldBe(0);
-        _store.Records.Count.ShouldBe(records);
+        recordsAfterTheFirst.ShouldBe(records);
         keptByRaised.ShouldBe(expired ? 0 : records);
     }
 

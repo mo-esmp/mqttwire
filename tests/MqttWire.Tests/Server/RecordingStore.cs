@@ -1,4 +1,5 @@
-﻿using System.Runtime.CompilerServices;
+﻿using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using MqttWire.Server;
 
 namespace MqttWire.Tests.Server;
@@ -34,6 +35,16 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
     /// The topics an atomic store refuses, by their bytes as hex.
     /// </summary>
     private readonly HashSet<string> _refused = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The numbers of the saves that are to fail.
+    /// </summary>
+    private readonly HashSet<int> _failCalls = [];
+
+    /// <summary>
+    /// The moment of the clock at which each save began, in their order.
+    /// </summary>
+    private readonly List<DateTimeOffset> _saveTimes = [];
 
     /// <summary>
     /// What completes when a numbered save has started.
@@ -76,9 +87,19 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
     private int _active;
 
     /// <summary>
+    /// The most records the store has held.
+    /// </summary>
+    private int _peakRecords;
+
+    /// <summary>
     /// Gets or sets the router the store serves, to check that it is never called under the router's lock.
     /// </summary>
     public MqttTopicRouter? Router { get; set; }
+
+    /// <summary>
+    /// Gets or sets the clock whose moment the store notes as each save begins, when set.
+    /// </summary>
+    public TimeProvider? Clock { get; set; }
 
     /// <summary>
     /// Gets or sets the thread that calls <c>Retain</c> in the test, on which the store is never called; 0 for none.
@@ -130,6 +151,34 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
     /// Gets the number of saves begun, those that threw before they returned included.
     /// </summary>
     public int SaveCalls => Volatile.Read(ref _saveCalls);
+
+    /// <summary>
+    /// Gets the most records the store has held after a save.
+    /// </summary>
+    public int PeakRecords
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _peakRecords;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets a copy of the moments of <see cref="Clock"/> at which each save began.
+    /// </summary>
+    public List<DateTimeOffset> SaveTimes
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return [.. _saveTimes];
+            }
+        }
+    }
 
     /// <summary>
     /// Gets a copy of the records, by the topic's bytes as hex.
@@ -209,6 +258,48 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
         lock (_lock)
         {
             _failNext = times;
+        }
+    }
+
+    /// <summary>
+    /// Makes a numbered save fail.
+    /// </summary>
+    /// <param name="call">
+    /// The number of the save, from 1.
+    /// </param>
+    public void FailCall(int call)
+    {
+        lock (_lock)
+        {
+            _failCalls.Add(call);
+        }
+    }
+
+    /// <summary>
+    /// Waits until the router's writer has ended: nothing runs, and what is left waits for its timer, or for
+    /// nothing.
+    /// </summary>
+    /// <param name="what">
+    /// What the test waits for, for the message of a timeout.
+    /// </param>
+    /// <returns>
+    /// A task that completes when the writer has ended.
+    /// </returns>
+    /// <exception cref="TimeoutException">
+    /// The writer still ran after the suite's limit.
+    /// </exception>
+    public async Task WhenIdleAsync(string what)
+    {
+        MqttTopicRouter router = Router ?? throw new InvalidOperationException("The store serves no router.");
+        long started = Stopwatch.GetTimestamp();
+        while (router.IsRetainedWriterRunning)
+        {
+            if (Stopwatch.GetElapsedTime(started) > BoundedWaits.Limit)
+            {
+                throw new TimeoutException($"The writer did not end within {BoundedWaits.Limit}: {what}.");
+            }
+
+            await Task.Delay(1);
         }
     }
 
@@ -397,6 +488,11 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
                 _violations.Add($"save {call} with no change");
             }
 
+            if (Clock is { } clock)
+            {
+                _saveTimes.Add(clock.GetUtcNow());
+            }
+
             StartedLocked(call).TrySetResult();
         }
 
@@ -482,7 +578,7 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            Apply(changes);
+            Apply(call, changes);
         }
         finally
         {
@@ -494,13 +590,16 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
     /// <summary>
     /// Applies a batch as the test set the store to: in whole, in part, or not at all.
     /// </summary>
+    /// <param name="call">
+    /// The number of the save.
+    /// </param>
     /// <param name="changes">
     /// The changes.
     /// </param>
     /// <exception cref="InvalidOperationException">
     /// The save is to fail.
     /// </exception>
-    private void Apply(IReadOnlyList<MqttRetainedChange> changes)
+    private void Apply(int call, IReadOnlyList<MqttRetainedChange> changes)
     {
         lock (_lock)
         {
@@ -513,6 +612,11 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
                 }
 
                 _batches.Add(batch);
+            }
+
+            if (_failCalls.Remove(call))
+            {
+                throw new InvalidOperationException("The store failed this call.");
             }
 
             if (_failNext > 0)
@@ -546,6 +650,7 @@ internal sealed class RecordingStore : IMqttRetainedMessageStore
                 }
             }
 
+            _peakRecords = Math.Max(_peakRecords, _records.Count);
             if (_applyThenFail >= 0)
             {
                 _applyThenFail = -1;
