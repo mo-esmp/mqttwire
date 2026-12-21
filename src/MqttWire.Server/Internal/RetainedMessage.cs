@@ -1,9 +1,9 @@
 ﻿namespace MqttWire.Server.Internal;
 
 /// <summary>
-/// The retained message of one topic in an <see cref="MqttTopicRouter"/>. It never changes: a new message for the
-/// topic is a new object that replaces this one in the router's table, so a reader that holds one holds a whole
-/// message, the old one or the new one.
+/// The retained message of one topic in an <see cref="MqttTopicRouter"/>. It never changes, but for
+/// <see cref="UnsavedSlot"/>: a new message for the topic is a new object that replaces this one in the router's
+/// table, so a reader that holds one holds a whole message, the old one or the new one.
 /// </summary>
 /// <param name="topic">
 /// The topic, encoded once. A message that replaces another keeps the topic of the one it replaces, which is the key
@@ -62,6 +62,14 @@ internal sealed class RetainedMessage(MqttTopic topic, byte[] payload, MqttQoS q
     /// Gets the properties the message is sent with; the default value for none.
     /// </summary>
     public MqttMessageProperties Properties { get; } = properties;
+
+    /// <summary>
+    /// Gets or sets the slot of <see cref="UnsavedTopics"/> that holds this message, plus one; 0 when none does, as
+    /// for every message of a router without a store. It lets a message that replaces this one find the slot of its
+    /// topic without a lookup. The one part of the message that changes: read and written only under the router's
+    /// lock of its retained messages. It sits in the padding beside <see cref="QoS"/>, so the message is no larger.
+    /// </summary>
+    public int UnsavedSlot { get; set; }
 
     /// <summary>
     /// Gets the bytes the message counts with against
