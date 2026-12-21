@@ -337,6 +337,66 @@ internal readonly ref struct PropertyBlock
     }
 
     /// <summary>
+    /// Validates properties that come without their length, such as those a server's store kept of a message, by
+    /// the rules <see cref="TryRead"/> applies to a packet. Not on the read path of a packet: the loop is a copy of
+    /// that of <see cref="TryRead"/>, not shared with it, which a test holds the same (see
+    /// <see cref="GetRepeatFault"/> for what a change to that loop costs).
+    /// </summary>
+    /// <param name="properties">
+    /// The properties, without the length prefix. The block refers to them.
+    /// </param>
+    /// <param name="context">
+    /// The packet the properties belong to; a single flag.
+    /// </param>
+    /// <param name="block">
+    /// The validated block; <see cref="Empty"/> unless the result is <see langword="true"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> exactly where <see cref="TryRead"/> answers <see cref="MqttReasonCode.Success"/> for the
+    /// same bytes behind their length; <see langword="false"/> for any fault it finds.
+    /// </returns>
+    public static bool TryReadWithoutLength(ReadOnlySpan<byte> properties, PropertyContext context,
+        out PropertyBlock block)
+    {
+        block = default;
+        MqttReader reader = new(properties);
+        ulong present = 0;
+        while (reader.Remaining > 0)
+        {
+            reader.TryReadByte(out byte id);
+            if (id >= TableLength)
+            {
+                return false;
+            }
+
+            ref readonly Entry entry = ref s_entries[id];
+            if ((entry.Allowed & context) == PropertyContext.None
+                || !TryReadValue(ref reader, entry.Type, out uint number, out ReadOnlySpan<byte> bytes))
+            {
+                return false;
+            }
+
+            ulong bit = 1UL << id;
+            if ((entry.Repeatable & context) == PropertyContext.None && (present & bit) != 0)
+            {
+                return false;
+            }
+
+            present |= bit;
+
+            if ((entry.Rule == NonZero && number == 0)
+                || (entry.Rule == ZeroOrOne && number > 1)
+                || (entry.Rule == TopicName && !Topics.IsValidName(bytes)))
+            {
+                return false;
+            }
+        }
+
+        block = new PropertyBlock(properties, present);
+        return true;
+    }
+
+    /// <summary>
     /// The fault of a property that came a second time where it may come once. One repeat is a protocol error, as
     /// the standard's own section names it and so that a host can tell it apart: a second Subscription Identifier,
     /// which only a SUBSCRIBE takes once (MQTT 5, 3.8.2.1.2). It is a method of its own and never compiled into

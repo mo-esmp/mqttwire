@@ -883,4 +883,80 @@ public sealed class PropertyBlockTests
         block.ForwardedLength.ShouldBe(0);
         block.UserProperties.MoveNext().ShouldBeFalse();
     }
+
+    /// <summary>
+    /// Yields the blocks the theories of <see cref="PropertyBlock.TryRead"/> read, without their length, in the two
+    /// contexts of a message: every property of the table with a valid value, every forbidden value, and the faults
+    /// of the other theories.
+    /// </summary>
+    /// <returns>
+    /// Rows of the block as hex and the context as its underlying type.
+    /// </returns>
+    public static IEnumerable<object[]> EveryBlockOfTryRead()
+    {
+        string[] others =
+        [
+            "",
+            "05 00",
+            "7F 00",
+            "21 00",
+            "15 00 05 61",
+            "21 00 0A 21 00 0A",
+            "01 01 01 01",
+            "03 00 01 61 03 00 01 62",
+            "0B 07 0B 0C",
+            "0B 80",
+            "0B 80 80 80 80 01",
+            "0B 00",
+            "23 00 00",
+            "01 02",
+            "08 00 01 2B",
+            "26 00 01 FF 00 00",
+            "26 00 01 6B 00 01 76 26 00 01 6B 00 01 77",
+            "02 00 00 00 3C 01 01 26 00 01 6B 00 01 76",
+            "18 00 00 00 01",
+        ];
+        IEnumerable<string> blocks = s_table.Select(row => $"{row.Id:X2} {row.Value}")
+            .Concat(s_forbidden.Select(row => $"{row.Id:X2} {row.Value}"))
+            .Concat(others);
+        foreach (string block in blocks)
+        {
+            yield return [block, (ushort)PropertyContext.Publish];
+            yield return [block, (ushort)PropertyContext.Will];
+        }
+    }
+
+    /// <summary>
+    /// Proves that reading properties without their length accepts exactly the blocks that
+    /// <see cref="PropertyBlock.TryRead"/> answers with success when the length is in front of them, and reads the
+    /// same block: the two loops are copies, and this holds them together.
+    /// </summary>
+    /// <param name="block">
+    /// The properties as hex, without the length.
+    /// </param>
+    /// <param name="context">
+    /// The context, as the underlying type of <see cref="PropertyContext"/>.
+    /// </param>
+    [Theory]
+    [MemberData(nameof(EveryBlockOfTryRead))]
+    public void TryReadWithoutLength_EveryCaseOfTryRead_AgreesWithIt(string block, ushort context)
+    {
+        // Arrange
+        byte[] properties = Hex.Parse(block);
+        byte[] withLength = [(byte)properties.Length, .. properties];
+        MqttReader reader = new(withLength);
+        MqttReasonCode expected = PropertyBlock.TryRead(ref reader, (PropertyContext)context, out PropertyBlock read);
+        bool expectedHolds = read.HoldsNotForwarded;
+        int expectedForwarded = read.ForwardedLength;
+
+        // Act
+        bool result = PropertyBlock.TryReadWithoutLength(properties, (PropertyContext)context,
+            out PropertyBlock readAlone);
+
+        // Assert
+        result.ShouldBe(expected == MqttReasonCode.Success);
+        readAlone.HoldsNotForwarded.ShouldBe(expectedHolds);
+        readAlone.ForwardedLength.ShouldBe(expectedForwarded);
+        readAlone.IsEmpty.ShouldBe(read.IsEmpty);
+    }
 }

@@ -183,6 +183,99 @@ public sealed class MessagePropertiesTests
     }
 
     /// <summary>
+    /// Proves that the bytes of a value made by <c>Create</c> are its own, and that they decode to a value that
+    /// holds the same bytes and reads the same: what a store writes is what a router gets back.
+    /// </summary>
+    [Fact]
+    public void Encoded_ValueFromCreate_IsItsBytesAndDecodesToTheSame()
+    {
+        // Arrange
+        MqttMessageProperties created = MqttMessageProperties.Create(new MqttPublishProperties
+        {
+            PayloadFormat = MqttPayloadFormat.Utf8,
+            ContentType = "text",
+            ResponseTopic = "r/1",
+            CorrelationData = [1, 2],
+            UserProperties = s_userProperties,
+        });
+
+        // Act
+        ReadOnlyMemory<byte> encoded = created.Encoded;
+        bool decodedOk = MqttMessageProperties.TryDecode(encoded.Span, out MqttMessageProperties decoded);
+
+        // Assert
+        encoded.ToArray().ShouldBe(created.Span.ToArray());
+        decodedOk.ShouldBeTrue();
+        decoded.Encoded.ToArray().ShouldBe(encoded.ToArray());
+        Describe(decoded).ShouldBe("Utf8|text|text|r/1|r/1|0102|k=v,k=w");
+    }
+
+    /// <summary>
+    /// Proves that the default value encodes to no bytes, and that no bytes decode to the default value.
+    /// </summary>
+    [Fact]
+    public void Encoded_DefaultValue_IsEmptyAndDecodesToTheDefault()
+    {
+        // Arrange
+        MqttMessageProperties none = default;
+
+        // Act
+        bool decodedOk = MqttMessageProperties.TryDecode(none.Encoded.Span, out MqttMessageProperties decoded);
+
+        // Assert
+        none.Encoded.IsEmpty.ShouldBeTrue();
+        decodedOk.ShouldBeTrue();
+        decoded.IsEmpty.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that bytes a message's properties cannot be are refused, and leave the default value: a value cut
+    /// short, an unknown property, a once-only property twice, each property that is never kept with a message, a
+    /// property of a will, and a Response Topic with a wildcard.
+    /// </summary>
+    /// <param name="hex">
+    /// The bytes as hex.
+    /// </param>
+    [Theory]
+    [InlineData("03 00 04 74")]
+    [InlineData("7F 00")]
+    [InlineData("03 00 01 61 03 00 01 62")]
+    [InlineData("02 00 00 00 3C")]
+    [InlineData("0B 05")]
+    [InlineData("23 00 01")]
+    [InlineData("18 00 00 00 01")]
+    [InlineData("08 00 03 61 2F 2B")]
+    public void TryDecode_BytesItRefuses_IsFalse(string hex)
+    {
+        // Arrange
+        byte[] bytes = Hex.Parse(hex);
+
+        // Act
+        bool decodedOk = MqttMessageProperties.TryDecode(bytes, out MqttMessageProperties properties);
+
+        // Assert
+        decodedOk.ShouldBeFalse();
+        properties.IsEmpty.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Proves that a decoded value keeps the bytes it read: a store that reuses its buffer does not change it.
+    /// </summary>
+    [Fact]
+    public void TryDecode_BufferChangedAfterwards_KeepsWhatItRead()
+    {
+        // Arrange
+        byte[] buffer = Hex.Parse("03 00 04 74 65 78 74");
+        MqttMessageProperties.TryDecode(buffer, out MqttMessageProperties decoded).ShouldBeTrue();
+
+        // Act
+        buffer.AsSpan(3).Fill((byte)'x');
+
+        // Assert
+        decoded.GetContentType().ShouldBe("text");
+    }
+
+    /// <summary>
     /// Copies the properties of a PUBLISH, decoded as the server hands it to a host.
     /// </summary>
     /// <param name="packet">

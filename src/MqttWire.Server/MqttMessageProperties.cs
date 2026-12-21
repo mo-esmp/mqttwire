@@ -73,10 +73,16 @@ public readonly struct MqttMessageProperties
     public MqttUserPropertyEnumerator UserProperties => new(new UserPropertyEnumerator(_bytes));
 
     /// <summary>
+    /// Gets the properties as bytes, to keep in a storage and give to <see cref="TryDecode"/> later: the MQTT 5
+    /// encoding of the properties, without the length in front of them. Empty for none. The bytes are the value's
+    /// own and never change; a store copies them or writes them before it lets them go.
+    /// </summary>
+    public ReadOnlyMemory<byte> Encoded => _bytes;
+
+    /// <summary>
     /// Gets the wire bytes of the properties, without the length in front of them; empty for none.
     /// </summary>
     internal ReadOnlySpan<byte> Span => _bytes;
-
 
     /// <summary>
     /// Checks and encodes the properties of a message, once, to send with it any number of times.
@@ -108,6 +114,48 @@ public readonly struct MqttMessageProperties
         byte[] bytes = new byte[length];
         PublishPropertiesWriter.Write(bytes, properties);
         return new MqttMessageProperties(bytes);
+    }
+
+    /// <summary>
+    /// Makes properties again from the bytes <see cref="Encoded"/> gave, such as those a store read back from its
+    /// storage. The bytes are checked as those of a PUBLISH are, and copied: the caller may reuse its buffer.
+    /// </summary>
+    /// <param name="encoded">
+    /// The bytes; empty for none.
+    /// </param>
+    /// <param name="properties">
+    /// The properties; the default value for no bytes, and when the result is <see langword="false"/>.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> for bytes that a message's properties can be. <see langword="false"/> for any other:
+    /// properties MQTT 5 does not allow in a PUBLISH, values cut short or out of range, a once-only property twice,
+    /// a Message Expiry Interval, a Subscription Identifier or a Topic Alias (which a message that is kept never
+    /// holds), and more bytes than one MQTT packet can hold. Malformed input is not an exception.
+    /// </returns>
+    public static bool TryDecode(ReadOnlySpan<byte> encoded, out MqttMessageProperties properties)
+    {
+        properties = default;
+        if (encoded.IsEmpty)
+        {
+            return true;
+        }
+
+        if (encoded.Length > VariableByteInteger.MaxValue)
+        {
+            return false;
+        }
+
+        // Copied first and checked in the copy, so that a buffer another thread changes cannot pass the check with
+        // one content and be kept with another.
+        byte[] bytes = encoded.ToArray();
+        if (!PropertyBlock.TryReadWithoutLength(bytes, PropertyContext.Publish, out PropertyBlock block)
+            || block.HoldsNotForwarded)
+        {
+            return false;
+        }
+
+        properties = new MqttMessageProperties(bytes);
+        return true;
     }
 
     /// <summary>
