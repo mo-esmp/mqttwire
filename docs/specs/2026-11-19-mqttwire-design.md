@@ -20,7 +20,8 @@ Amended by [the client writes its answers when it runs out of input](2026-11-24-
 6.7, 6.8, 6.9, 6.13, 6.14) and
 [enhanced authentication](2026-12-13-enhanced-authentication-design.md) (3, 6.2, 6.3, 6.4, 6.6,
 6.7, 6.8, 6.9, 6.11, 6.12, 6.13) and
-[metrics of the server](2026-12-16-metrics-design.md) (3, 6.6, 6.12, 6.13, 6.14).
+[metrics of the server](2026-12-16-metrics-design.md) (3, 6.6, 6.12, 6.13, 6.14) and
+[a store for the router's retained messages](2026-12-15-retained-message-store-design.md) (3, 6.2, 6.10, 6.11, 6.13).
 Updated on 2026-11-27 to the client's public API as built and to the release of `0.1.0-preview.2`.
 Moved to the `mqttwire` repository on 2026-11-20.
 Companion: [GrainWire on MqttWire](2026-11-19-grainwire-on-mqttwire-design.md), the first host.
@@ -83,7 +84,9 @@ Non-goals:
   subscription, to the host, and writes the retain flag, the lifetime and the properties the host
   gives a message. The optional `MqttTopicRouter` keeps
   them for a host that wants it ([their design](2026-12-01-retained-messages-design.md)), with
-  their properties ([the properties' design](2026-12-03-publish-properties-design.md)).
+  their properties ([the properties' design](2026-12-03-publish-properties-design.md)), and saves
+  them to a store the host implements, so that they outlive the process
+  ([the store's design](2026-12-15-retained-message-store-design.md)).
 - Will messages, topic aliases, WebSocket compression.
 - **Re-authentication** (AUTH `0x19` on a live connection). Enhanced authentication at the
   connect is built since, behind an option of the server that is off by default
@@ -208,7 +211,8 @@ mqttwire/
 
 The whole public surface of the server is: one interface the host implements, the connection,
 the server, the options, and the two calls that register and map it; and, beside them, the
-optional `MqttTopicRouter` of 6.10, which the server itself never uses. The shapes below fix what
+optional `MqttTopicRouter` of 6.10, which the server itself never uses, with the store of its
+retained messages, `IMqttRetainedMessageStore` ([its design](2026-12-15-retained-message-store-design.md), 5.1 and 5.2). The shapes below fix what
 exists and what each member means. Exact type and member names are the builder's choice (the
 `MqttWire` prefix avoids clashes with MQTTnet's names in tests that use both).
 
@@ -1461,7 +1465,8 @@ message, by the subscriber's Retain As Published; and No Local, by which a publi
 for it does not get its own message back (`PublishFrom`). What the host does itself: who may
 subscribe, publish and set a retained message; calling `Remove` from `OnClosed`; refusing a
 publish the store has no room for; a rule of its own on who gets a message back (the router's
-`except`); keeping retained messages across a restart, if it wants that; and wildcards, if it
+`except`); keeping retained messages across a restart, if it wants that, by giving the router a
+store and calling its load and its stop ([the store's design](2026-12-15-retained-message-store-design.md)); and wildcards, if it
 wants them, which the router does not match
 ([the retained messages' design](2026-12-01-retained-messages-design.md)).
 
@@ -1495,7 +1500,9 @@ its lock and sends after releasing it.
   keeps no retained message. Still open: the client's side of it, the retain flag of a publish
   and the options of a subscribe. Sending the lifetime that is left of a message on, with the
   other properties of a PUBLISH, is built since
-  ([the properties' design](2026-12-03-publish-properties-design.md)). Stored history for clients that come back is a
+  ([the properties' design](2026-12-03-publish-properties-design.md)). A storage the router
+  writes to is built since, behind an interface the host implements
+  ([the store's design](2026-12-15-retained-message-store-design.md)). Stored history for clients that come back is a
   matter for the application above MqttWire.
 - **Shared subscriptions.** Built since, in the router, for exact topics and opt-in
   ([their design](2026-12-12-shared-subscriptions-design.md)). Still open: sending a QoS 1
@@ -1680,7 +1687,9 @@ connection, and keeps a session as a lost connection does.
    replaces, removes and refuses a message, sends it by the Retain Handling, in the order a
    client can rely on, and no longer than its lifetime; No Local and Retain As Published; and
    both against MQTTnet and MQTT.js. They are in
-   [their design](2026-12-01-retained-messages-design.md), section 9.
+   [their design](2026-12-01-retained-messages-design.md), section 9. Their store's tests, a
+   model of the router against a storage that fails, the bounds of its memory, and a restart
+   against MQTTnet, are in [the store's design](2026-12-15-retained-message-store-design.md), section 8.
    **Shared subscriptions:** the filters the router keeps, its groups as members come and go,
    one member per message by each policy, the overlap of a plain subscription and groups, the
    members' sessions, a refused send that holds nothing, the stress of a group whose members

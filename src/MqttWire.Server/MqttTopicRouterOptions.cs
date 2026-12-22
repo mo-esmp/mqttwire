@@ -23,6 +23,15 @@ public sealed class MqttTopicRouterOptions
     public long MaxRetainedBytes { get; set; } = 16 * 1024 * 1024;
 
     /// <summary>
+    /// Gets or sets the storage the retained messages are loaded from and saved to, so that they outlive the
+    /// process; <see langword="null"/> by default, which keeps them in memory only. With a store, the host calls
+    /// <see cref="MqttTopicRouter.LoadRetainedAsync"/> before it takes connections and
+    /// <see cref="MqttTopicRouter.StopRetainedAsync"/> when it ends; a retained message before the load throws. The
+    /// router never disposes the store.
+    /// </summary>
+    public IMqttRetainedMessageStore? RetainedMessageStore { get; set; }
+
+    /// <summary>
     /// Gets or sets a value indicating whether the router keeps shared subscriptions, <c>$share/{ShareName}/{topic}</c>
     /// (MQTT 5, 4.8.2); <see langword="false"/> by default. When it is <see langword="true"/>,
     /// <see cref="MqttTopicRouter.Subscribe(MqttWireConnection, string, MqttSubscribeOptions)"/> makes the connection

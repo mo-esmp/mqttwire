@@ -7,6 +7,7 @@
   <Folder Name="/samples/">
     <Project Path="samples/GroupChat/GroupChat.Client/GroupChat.Client.csproj" />
     <Project Path="samples/GroupChat/GroupChat.Server/GroupChat.Server.csproj" />
+    <Project Path="samples/RetainedStore/RetainedStore.Server/RetainedStore.Server.csproj" />
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/MqttWire/MqttWire.csproj" />

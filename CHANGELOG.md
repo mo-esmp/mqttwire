@@ -10,6 +10,27 @@ both packages to nuget.org. CI refuses a tag that does not name the newest headi
 tag is pushed, the next change starts a new heading above it. A heading's date, where it has
 one, is the day the release was tagged; nuget.org and the tag also record it.
 
+## 1.0.0
+
+### MqttWire.Server
+
+- **A store for the router's retained messages** (#79): a host implements
+  `IMqttRetainedMessageStore` over its own database or files, with `LoadAsync` and `SaveAsync`,
+  and sets it with `MqttTopicRouterOptions.RetainedMessageStore`. The router reads it at start
+  (`MqttTopicRouter.LoadRetainedAsync`), writes every change of its retained messages to it in
+  the background, in batches of up to 256 topics, off the read path, and saves what is left when
+  the host ends (`StopRetainedAsync`, which returns how many topics were not saved), so that
+  retained messages survive a restart of the server. `OnPublish` never waits for the storage. A
+  storage that fails is tried again after 1 to 30 seconds, and a record it refuses is tried alone
+  while the others are saved; `UnsavedRetainedChanges` counts what waits, for a health check. A
+  load is bounded by the router's limits and checks every record. A crash loses the changes not
+  yet saved. Without a store nothing changes; with one, `Retain` throws
+  `InvalidOperationException` until the load has succeeded. The records are
+  `MqttRetainedRecord` and `MqttRetainedChange`, and `MqttMessageProperties` gains `Encoded` and
+  `TryDecode`, so that a store keeps the properties as one column. See
+  [Keeping retained messages across a restart](docs/router.md#keeping-retained-messages-across-a-restart),
+  and `samples/RetainedStore`, a host with a store on SQLite.
+
 ## 0.1.0-preview.7 (2026-12-19)
 
 ### MqttWire.Server

@@ -12,12 +12,14 @@
     <PackageReference Include="MQTTnet" />
     <PackageReference Include="MQTTnet.Server" />
     <PackageReference Include="MQTTnet.AspNetCore" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="../../src/MqttWire/MqttWire.csproj" />
     <ProjectReference Include="../../src/MqttWire.Server/MqttWire.Server.csproj" />
     <ProjectReference Include="../MqttWire.TestHost/MqttWire.TestHost.csproj" />
+    <ProjectReference Include="../../samples/RetainedStore/RetainedStore.Server/RetainedStore.Server.csproj" />
   </ItemGroup>
 
   <ItemGroup>

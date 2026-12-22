@@ -1222,6 +1222,77 @@ public sealed class ServerAllocationTests
     }
 
     /// <summary>
+    /// Proves that with a store, a retained publish that repeats what the router keeps allocates nothing in an
+    /// optimized build either: an unchanged message is no change for the store, and marks nothing.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task RouterRetain_WithAStore_PublishThatRepeatsWhatIsKept_AllocatesNothing()
+    {
+        // Arrange
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        MqttTopicRouter router = new(new MqttTopicRouterOptions { RetainedMessageStore = new InstantStore() });
+        await router.LoadRetainedAsync().Within("the load");
+        int unchanged = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            unchanged += router.Retain(publish) == MqttRetainResult.Unchanged ? 1 : 0;
+            return MqttPublishResult.Accepted;
+        };
+        MemoryLink link = connection.Link;
+        byte[] retained = Retained(ClientPackets.PublishQoS0);
+        DeliverEach(link, retained);
+
+        // Act
+        long allocated = LeastAllocated(_ => DeliverEach(link, retained, RoundIterations));
+
+        // Assert: every publish but the first, which stored the message, found it unchanged.
+        AssertNothingAllocated(allocated);
+        unchanged.ShouldBe((2 * Iterations) - 1);
+        router.RetainedCount.ShouldBe(1);
+    }
+
+    /// <summary>
+    /// Proves that with a store that completes at once, a retained publish that changes the topic's message
+    /// allocates, in an optimized build, what it does without one: the two routers are measured alike in one test.
+    /// Marking the topic unsaved writes a slot of a table that exists after the warm-up, and asking for the writer
+    /// queues the router's own work item; the writer's work is on another thread.
+    /// </summary>
+    /// <returns>
+    /// A task that completes when the test has run.
+    /// </returns>
+    [Fact]
+    public async Task RouterRetain_WithAStore_PublishThatChangesTheMessage_AllocatesWhatItDoesWithoutOne()
+    {
+        // Arrange
+        MqttTopicRouter withStore = new(new MqttTopicRouterOptions { RetainedMessageStore = new InstantStore() });
+        await withStore.LoadRetainedAsync().Within("the load");
+        (MemoryLink storeLink, Func<int> storeStored) = ConnectRetaining(withStore);
+        (MemoryLink plainLink, Func<int> plainStored) = ConnectRetaining(new MqttTopicRouter());
+        byte[] hi = Retained(ClientPackets.PublishQoS0);
+        byte[] yo = Retained(Hex.Parse("30 08 00 03 61 2F 62 00 79 6F"));
+        DeliverAlternately(storeLink, hi, yo);
+        DeliverAlternately(plainLink, hi, yo);
+
+        // Act
+        long withOne = LeastAllocated(_ => DeliverAlternately(storeLink, hi, yo, RoundIterations));
+        long withoutOne = LeastAllocated(_ => DeliverAlternately(plainLink, hi, yo, RoundIterations));
+
+        // Assert
+        if (s_serverIsOptimized)
+        {
+            withOne.ShouldBe(withoutOne);
+        }
+
+        withOne.ShouldBeGreaterThan(0);
+        storeStored().ShouldBe(2 * Iterations);
+        plainStored().ShouldBe(2 * Iterations);
+        (await withStore.StopRetainedAsync().Within("the stop")).ShouldBe(0);
+    }
+
+    /// <summary>
     /// Proves that a subscribe that is sent the topic's retained message allocates nothing in an optimized build, as
     /// one that is sent none: finding the message and handing it to the connection make neither a string nor an
     /// array.
@@ -2399,5 +2470,60 @@ public sealed class ServerAllocationTests
             _listener?.Dispose();
             _factory?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Connects a client to a server of its own whose host retains every publish in a router.
+    /// </summary>
+    /// <param name="router">
+    /// The router.
+    /// </param>
+    /// <returns>
+    /// The client's link, and what gives the number of publishes the router stored.
+    /// </returns>
+    private static (MemoryLink Link, Func<int> Stored) ConnectRetaining(MqttTopicRouter router)
+    {
+        (ServerHarness harness, TestConnection connection, _) = Connect(connect: null);
+        int stored = 0;
+        harness.Handler.Publish = (_, in publish) =>
+        {
+            stored += router.Retain(publish) == MqttRetainResult.Stored ? 1 : 0;
+            return MqttPublishResult.Accepted;
+        };
+        return (connection.Link, () => stored);
+    }
+
+    /// <summary>
+    /// A store that holds nothing and completes every save at once, so that what a retain allocates with a store is
+    /// the router's alone.
+    /// </summary>
+    private sealed class InstantStore : IMqttRetainedMessageStore
+    {
+        /// <summary>
+        /// Gives no record.
+        /// </summary>
+        /// <param name="cancellationToken">
+        /// Not looked at.
+        /// </param>
+        /// <returns>
+        /// An empty sequence.
+        /// </returns>
+        public IAsyncEnumerable<MqttRetainedRecord> LoadAsync(CancellationToken cancellationToken) =>
+            AsyncEnumerable.Empty<MqttRetainedRecord>();
+
+        /// <summary>
+        /// Saves nothing, at once.
+        /// </summary>
+        /// <param name="changes">
+        /// The changes, not kept.
+        /// </param>
+        /// <param name="cancellationToken">
+        /// Not looked at.
+        /// </param>
+        /// <returns>
+        /// A completed task.
+        /// </returns>
+        public Task SaveAsync(IReadOnlyList<MqttRetainedChange> changes, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
     }
 }
