@@ -292,18 +292,32 @@ public sealed class RetainedStoreWriterTests
     /// back, a new one that fails alone does not make the next new one's round due at once, so 60 seconds see at
     /// most four calls.
     /// </summary>
+    /// <param name="firstTopicAlone">
+    /// Whether the first round has the first topic alone. The writer runs on the thread pool, so it may start before
+    /// the second topic is set, and the calls then come at other seconds than after a round of several.
+    /// </param>
     /// <returns>
     /// A task that completes when the test has run.
     /// </returns>
-    [Fact]
-    public async Task SaveAsync_EveryCallFailsAndANewTopicComesEverySecond_MakesAtMostTwoCallsIn30Seconds()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveAsync_EveryCallFailsAndANewTopicComesEverySecond_MakesAtMostTwoCallsIn30Seconds(
+        bool firstTopicAlone)
     {
         // Arrange: the waits have grown and the ten topics are held back.
         _store.FailNext(int.MaxValue);
         MqttTopicRouter router = await _store.LoadedRouterAsync(_clock);
+        if (firstTopicAlone)
+        {
+            router.Set("t000", 1);
+            await _store.WhenIdleAsync("the round of the first topic");
+        }
+
         SetMany(router, "t", 10, 1);
         await _clock.AdvanceAsync(_store, 600);
         int before = _store.SaveCalls;
+        DateTimeOffset end = _clock.GetUtcNow().AddSeconds(60);
 
         // Act
         for (int second = 0; second < 60; second++)
@@ -312,8 +326,8 @@ public sealed class RetainedStoreWriterTests
             await _clock.AdvanceAsync(_store, 1);
         }
 
-        // Assert
-        (_store.SaveCalls - before).ShouldBeLessThanOrEqualTo(4);
+        // Assert: a call at the very end belongs to the next 60 seconds.
+        _store.SaveTimes.Skip(before).Count(time => time < end).ShouldBeLessThanOrEqualTo(4);
         router.UnsavedRetainedChanges.ShouldBe(70);
     }
 
