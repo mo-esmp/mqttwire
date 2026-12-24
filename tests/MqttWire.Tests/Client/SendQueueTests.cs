@@ -1,4 +1,5 @@
 using MqttWire.Client;
+using static MqttWire.Tests.AllocationRounds;
 
 namespace MqttWire.Tests.Client;
 
@@ -181,13 +182,13 @@ public sealed class SendQueueTests
         int capacity = queue.Capacity;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int round = 0; round < 100; round++)
+        long allocated = LeastAllocated(_ =>
         {
-            Fill(ref queue, ClientLimits.SendQueueRetainedCapacity);
-        }
-
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            for (int i = 0; i < 20; i++)
+            {
+                Fill(ref queue, ClientLimits.SendQueueRetainedCapacity);
+            }
+        });
 
         // Assert
         capacity.ShouldBe(ClientLimits.SendQueueRetainedCapacity);

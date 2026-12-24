@@ -7,6 +7,7 @@ using MqttWire.Server.Internal;
 using MqttWire.Tests.Client;
 using MqttWire.Tests.Codec;
 using MqttWire.Tests.Link;
+using static MqttWire.Tests.AllocationRounds;
 
 namespace MqttWire.Tests.Server;
 
@@ -44,11 +45,6 @@ public sealed class ServerAllocationTests
     /// The number of measured iterations, and of warm-up iterations before them.
     /// </summary>
     private const int Iterations = 1_000;
-
-    /// <summary>
-    /// The number of rounds the measured iterations are split into, each read on its own.
-    /// </summary>
-    private const int MeasuredRounds = 5;
 
     /// <summary>
     /// The iterations of one measured round.
@@ -2253,40 +2249,6 @@ public sealed class ServerAllocationTests
     /// </returns>
     private static byte[][] BuildPubAcks(int count) =>
         [.. Enumerable.Range(1, count).Select(static identifier => ServerPackets.PubAck((ushort)identifier))];
-
-    /// <summary>
-    /// Measures work in <see cref="MeasuredRounds"/> rounds, each the difference of two readings of the allocated bytes
-    /// of the current thread, and gives the smallest reading for every round together.
-    /// </summary>
-    /// <remarks>
-    /// A reading can count bytes that no code of the server or of the test allocated: the thread's allocation context
-    /// can be retired in the middle of the work, outside a collection, and its unused remainder, up to 8 KiB, is then
-    /// counted as allocated. In <see cref="Receive_PublishReadingEveryProperty_AllocatesNothing"/> the jump came once
-    /// in a run of 1,000 deliveries and was the context's remainder to the byte: 8,184 bytes on a fresh context, 64 to
-    /// 80 on one filled up to its end. A cost for each call is in every round and is still seen, multiplied by the
-    /// rounds; an allocation made in only some of the rounds, such as one made once, is not. The growth of a list or a
-    /// table falls in one round and is not seen here either; the heap test of <c>ServerBufferTests</c> is what catches
-    /// accumulation.
-    /// </remarks>
-    /// <param name="round">
-    /// The work of one round, given the round's number from 0; <see cref="RoundIterations"/> iterations.
-    /// </param>
-    /// <returns>
-    /// The smallest reading of a round, times <see cref="MeasuredRounds"/>: what <see cref="Iterations"/> iterations
-    /// allocate.
-    /// </returns>
-    private static long LeastAllocated(Action<int> round)
-    {
-        long least = long.MaxValue;
-        for (int i = 0; i < MeasuredRounds; i++)
-        {
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            round(i);
-            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
-        }
-
-        return least * MeasuredRounds;
-    }
 
     /// <summary>
     /// Runs work that measures itself in <see cref="MeasuredRounds"/> rounds, and gives the smallest of its readings

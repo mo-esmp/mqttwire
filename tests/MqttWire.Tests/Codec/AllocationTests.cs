@@ -1,6 +1,7 @@
 ﻿using System.Buffers;
 using System.Text;
 using MqttWire.Codec;
+using static MqttWire.Tests.AllocationRounds;
 
 namespace MqttWire.Tests.Codec;
 
@@ -230,12 +231,12 @@ public sealed class AllocationTests
         long expected = DecodeEvery(s_serverReads, Reader.Server) + DecodeEvery(s_clientReads, Reader.Client);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        long checksum = DecodeEvery(s_serverReads, Reader.Server) + DecodeEvery(s_clientReads, Reader.Client);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long checksum = 0;
+        long allocated = LeastAllocated(_ =>
+            checksum = DecodeEvery(s_serverReads, Reader.Server) + DecodeEvery(s_clientReads, Reader.Client));
 
         // Assert
-        (after - before).ShouldBe(0);
+        allocated.ShouldBe(0);
         checksum.ShouldBe(expected);
         checksum.ShouldBeLessThan(FailureWeight);
     }
@@ -251,12 +252,12 @@ public sealed class AllocationTests
         long expected = DecodeEvery(s_serverMalformed, Reader.Server) + DecodeEvery(s_clientMalformed, Reader.Client);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        long checksum = DecodeEvery(s_serverMalformed, Reader.Server) + DecodeEvery(s_clientMalformed, Reader.Client);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long checksum = 0;
+        long allocated = LeastAllocated(_ =>
+            checksum = DecodeEvery(s_serverMalformed, Reader.Server) + DecodeEvery(s_clientMalformed, Reader.Client));
 
         // Assert
-        (after - before).ShouldBe(0);
+        allocated.ShouldBe(0);
         checksum.ShouldBe(expected);
         for (int i = 0; i < s_serverMalformed.Length; i++)
         {
@@ -280,12 +281,11 @@ public sealed class AllocationTests
         long expected = EncodeEvery(destination);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        long total = EncodeEvery(destination);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long total = 0;
+        long allocated = LeastAllocated(_ => total = EncodeEvery(destination));
 
         // Assert
-        (after - before).ShouldBe(0);
+        allocated.ShouldBe(0);
         total.ShouldBe(expected);
         total.ShouldBeGreaterThan(0);
     }
@@ -303,12 +303,11 @@ public sealed class AllocationTests
         long expected = EncodePublishWithProperties(destination);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        long total = EncodePublishWithProperties(destination);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long total = 0;
+        long allocated = LeastAllocated(_ => total = EncodePublishWithProperties(destination));
 
         // Assert
-        (after - before).ShouldBe(0);
+        allocated.ShouldBe(0);
         total.ShouldBe(expected);
         total.ShouldBeGreaterThan(0);
     }

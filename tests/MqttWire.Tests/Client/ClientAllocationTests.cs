@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Reflection;
 using MqttWire.Tests.Codec;
 using MqttWire.Tests.Link;
+using static MqttWire.Tests.AllocationRounds;
 
 namespace MqttWire.Tests.Client;
 
@@ -11,7 +12,9 @@ namespace MqttWire.Tests.Client;
 /// QoS 0, 1 and 2 and sending its acknowledgements, a QoS 0 publish, a QoS 1 and a QoS 2 publish whose result nobody
 /// reads (<c>TryPublish</c>) with their acknowledgements, and the keep-alive's PINGREQ and PINGRESP.
 /// Each test runs its work once as a warm-up, so that every buffer and pool has reached its size, then measures
-/// <see cref="Iterations"/> more as the difference of two readings of the allocated bytes of the current thread.
+/// <see cref="Iterations"/> more in <see cref="AllocationRounds.MeasuredRounds"/> rounds, each the difference of two
+/// readings of the allocated bytes of the current thread, and takes the smallest round for all of them
+/// (<see cref="AllocationRounds.LeastAllocated"/>).
 /// All measured work runs on the test thread: the in-memory link runs the read loop inline, and no request
 /// completion is awaited. There is no send lock: a send that finds another write in progress waits in the send
 /// path's queue, which is covered here too, with writes that the link keeps pending until the test ends them
@@ -29,6 +32,11 @@ public sealed class ClientAllocationTests
     /// The number of measured iterations, and of warm-up iterations before them.
     /// </summary>
     private const int Iterations = 1_000;
+
+    /// <summary>
+    /// The iterations of one measured round.
+    /// </summary>
+    private const int RoundIterations = Iterations / MeasuredRounds;
 
     /// <summary>
     /// The payload of the publishes these tests send, "hi".
@@ -84,12 +92,10 @@ public sealed class ClientAllocationTests
         DeliverEach(link, ClientPackets.PublishQoS0);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS0);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS0, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         messages.ShouldBe(2 * Iterations);
         link.TakeWritten().ShouldBeEmpty();
         harness.Client.IsConnected.ShouldBeTrue();
@@ -116,12 +122,10 @@ public sealed class ClientAllocationTests
         DeliverEach(link, packet);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, packet);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, packet, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         seconds.ShouldBe(2 * Iterations * 5);
         harness.Client.IsConnected.ShouldBeTrue();
     }
@@ -152,12 +156,10 @@ public sealed class ClientAllocationTests
         DeliverEach(link, packet);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, packet);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, packet, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         read.ShouldBe(2 * Iterations * 16_391);
         harness.Client.IsConnected.ShouldBeTrue();
     }
@@ -194,12 +196,10 @@ public sealed class ClientAllocationTests
         DeliverEach(link, packet);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, packet);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, packet, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         read.ShouldBe(2 * Iterations * 14);
         harness.Client.IsConnected.ShouldBeTrue();
     }
@@ -222,12 +222,10 @@ public sealed class ClientAllocationTests
         link.TakeWritten();
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, ClientPackets.PublishQoS1);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, ClientPackets.PublishQoS1, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         messages.ShouldBe(2 * Iterations);
         link.TakeWritten().ShouldBe(Repeat(ClientPackets.PubAck1, Iterations));
         harness.Client.IsConnected.ShouldBeTrue();
@@ -260,12 +258,10 @@ public sealed class ClientAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        DeliverEach(link, burst);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => DeliverEach(link, burst, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         messages.ShouldBe(17 * (Iterations + 1));
         link.WriteCount.ShouldBe(writesBefore + (2 * Iterations));
         harness.Client.IsConnected.ShouldBeTrue();
@@ -290,12 +286,10 @@ public sealed class ClientAllocationTests
         link.TakeWritten();
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        ExchangeQoS2(link);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => ExchangeQoS2(link, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         messages.ShouldBe(2 * Iterations);
         link.TakeWritten().ShouldBe(Repeat([.. ClientPackets.PubRec7, .. ClientPackets.PubComp7], Iterations));
         harness.Client.IsConnected.ShouldBeTrue();
@@ -314,26 +308,15 @@ public sealed class ClientAllocationTests
         // Arrange
         ReconnectHarness harness = ReconnectHarness.Create(sessionExpiryInterval: TimeSpan.FromMinutes(5));
         MqttWireClient connection = new(ReconnectHarness.DefaultOptions());
-        bool completed = true;
-        for (int i = 0; i < Iterations; i++)
-        {
-            (bool warmedUp, _) = await harness.Client.ResumeSubscriptionsAsync(connection, CancellationToken.None);
-            completed &= warmedUp;
-        }
+        int completed = ResumeEach(harness.Client, connection);
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < Iterations; i++)
-        {
-            (bool resumed, _) = await harness.Client.ResumeSubscriptionsAsync(connection, CancellationToken.None);
-            completed &= resumed;
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ =>
+            completed += ResumeEach(harness.Client, connection, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
-        completed.ShouldBeTrue();
+        AssertNothingAllocated(allocated);
+        completed.ShouldBe(2 * Iterations);
         await connection.DisposeAsync();
         await harness.Client.DisposeAsync();
     }
@@ -355,12 +338,10 @@ public sealed class ClientAllocationTests
         link.TakeWritten();
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        PublishEach(harness.Client);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => PublishEach(harness.Client, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(Repeat(ClientPackets.PublishQoS0, Iterations));
         harness.Client.IsConnected.ShouldBeTrue();
     }
@@ -382,12 +363,10 @@ public sealed class ClientAllocationTests
         link.TakeWritten();
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        PublishEachWithProperties(harness.Client);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => PublishEachWithProperties(harness.Client, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(Repeat(s_publishWithProperties, Iterations));
         harness.Client.IsConnected.ShouldBeTrue();
     }
@@ -412,13 +391,11 @@ public sealed class ClientAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        taken += PublishAndAcknowledgeEach(client, link, pubAck, null, MqttQoS.AtLeastOnce, 1 + Iterations,
-            withProperties: true);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(round => taken += PublishAndAcknowledgeEach(client, link, pubAck, null,
+            MqttQoS.AtLeastOnce, FirstIdentifierOf(round), RoundIterations, withProperties: true));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         taken.ShouldBe(2 * Iterations);
         link.WriteCount.ShouldBe(writesBefore + Iterations);
         client.RequestsInFlight.ShouldBe(0);
@@ -446,12 +423,10 @@ public sealed class ClientAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        PublishWhilePending(client, link, Iterations);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => PublishWhilePending(client, link, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.WriteCount.ShouldBe(writesBefore + (2 * Iterations));
         link.IsWritePending.ShouldBeFalse();
         link.OverlappingWrites.ShouldBe(0);
@@ -479,12 +454,11 @@ public sealed class ClientAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        taken += PublishAndAcknowledgeEach(client, link, pubAck, null, MqttQoS.AtLeastOnce, 1 + Iterations);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(round => taken += PublishAndAcknowledgeEach(client, link, pubAck, null,
+            MqttQoS.AtLeastOnce, FirstIdentifierOf(round), RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         taken.ShouldBe(2 * Iterations);
         link.WriteCount.ShouldBe(writesBefore + Iterations);
         client.RequestsInFlight.ShouldBe(0);
@@ -513,12 +487,11 @@ public sealed class ClientAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        taken += PublishAndAcknowledgeEach(client, link, pubRec, pubComp, MqttQoS.ExactlyOnce, 1 + Iterations);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(round => taken += PublishAndAcknowledgeEach(client, link, pubRec, pubComp,
+            MqttQoS.ExactlyOnce, FirstIdentifierOf(round), RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         taken.ShouldBe(2 * Iterations);
         link.WriteCount.ShouldBe(writesBefore + (2 * Iterations));
         client.RequestsInFlight.ShouldBe(0);
@@ -548,12 +521,10 @@ public sealed class ClientAllocationTests
         int writesBefore = link.WriteCount;
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        ReceiveWhilePending(client, link);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => ReceiveWhilePending(client, link, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         messages.ShouldBe(2 * Iterations);
         link.WriteCount.ShouldBe(writesBefore + (2 * Iterations));
         link.IsWritePending.ShouldBeFalse();
@@ -578,12 +549,10 @@ public sealed class ClientAllocationTests
         link.TakeWritten();
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        PingEach(harness, link);
-        long after = GC.GetAllocatedBytesForCurrentThread();
+        long allocated = LeastAllocated(_ => PingEach(harness, link, RoundIterations));
 
         // Assert
-        AssertNothingAllocated(after - before);
+        AssertNothingAllocated(allocated);
         link.TakeWritten().ShouldBe(Repeat(ClientPackets.PingReq, Iterations));
         harness.Client.IsConnected.ShouldBeTrue();
     }
@@ -606,7 +575,7 @@ public sealed class ClientAllocationTests
     }
 
     /// <summary>
-    /// Delivers a packet <see cref="Iterations"/> times, each in a read of its own.
+    /// Delivers a packet a number of times, each in a read of its own.
     /// </summary>
     /// <param name="link">
     /// The connected client's link, taken from the harness beforehand: <see cref="ClientHarness.Link"/> copies the
@@ -615,9 +584,12 @@ public sealed class ClientAllocationTests
     /// <param name="packet">
     /// The packet.
     /// </param>
-    private static void DeliverEach(MemoryLink link, byte[] packet)
+    /// <param name="count">
+    /// How many times.
+    /// </param>
+    private static void DeliverEach(MemoryLink link, byte[] packet, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             link.Deliver(packet);
         }
@@ -629,9 +601,12 @@ public sealed class ClientAllocationTests
     /// <param name="link">
     /// The connected client's link, taken from the harness beforehand.
     /// </param>
-    private static void ExchangeQoS2(MemoryLink link)
+    /// <param name="count">
+    /// How many times.
+    /// </param>
+    private static void ExchangeQoS2(MemoryLink link, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             link.Deliver(ClientPackets.PublishQoS2Id7);
             link.Deliver(ClientPackets.PubRel7);
@@ -639,29 +614,35 @@ public sealed class ClientAllocationTests
     }
 
     /// <summary>
-    /// Publishes "hi" to "a/b" at QoS 0 <see cref="Iterations"/> times.
+    /// Publishes "hi" to "a/b" at QoS 0 a number of times.
     /// </summary>
     /// <param name="client">
     /// The connected client.
     /// </param>
-    private static void PublishEach(MqttWireClient client)
+    /// <param name="count">
+    /// How many times.
+    /// </param>
+    private static void PublishEach(MqttWireClient client, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             _ = client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce);
         }
     }
 
     /// <summary>
-    /// Publishes "hi" to "a/b" at QoS 0 with <c>PublishAsync</c> <see cref="Iterations"/> times, each with a
+    /// Publishes "hi" to "a/b" at QoS 0 with <c>PublishAsync</c> a number of times, each with a
     /// lifetime of 60 seconds and every property a client sends.
     /// </summary>
     /// <param name="client">
     /// The connected client.
     /// </param>
-    private static void PublishEachWithProperties(MqttWireClient client)
+    /// <param name="count">
+    /// How many times.
+    /// </param>
+    private static void PublishEachWithProperties(MqttWireClient client, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             _ = client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce, s_lifetime, new MqttPublishProperties
             {
@@ -697,7 +678,50 @@ public sealed class ClientAllocationTests
         }, out _);
 
     /// <summary>
-    /// Publishes "hi" to "a/b" with <c>TryPublish</c> <see cref="Iterations"/> times, each followed by the server's
+    /// Gives the packet identifier the first publish of a measured round gets: the warm-up and the rounds before it
+    /// took the lower ones.
+    /// </summary>
+    /// <param name="round">
+    /// The round's number from 0.
+    /// </param>
+    /// <returns>
+    /// The packet identifier.
+    /// </returns>
+    private static int FirstIdentifierOf(int round) => 1 + Iterations + (round * RoundIterations);
+
+    /// <summary>
+    /// Resumes the subscriptions of a client that has none to confirm, a number of times.
+    /// </summary>
+    /// <param name="client">
+    /// The reconnecting client.
+    /// </param>
+    /// <param name="connection">
+    /// The connection it resumes them on.
+    /// </param>
+    /// <param name="count">
+    /// How many times.
+    /// </param>
+    /// <returns>
+    /// How many of them completed at once with nothing left to confirm.
+    /// </returns>
+    private static int ResumeEach(MqttWireReconnectingClient client, MqttWireClient connection, int count = Iterations)
+    {
+        int completed = 0;
+        for (int i = 0; i < count; i++)
+        {
+            ValueTask<(bool Completed, List<string>? Granted)> resumed =
+                client.ResumeSubscriptionsAsync(connection, CancellationToken.None);
+            if (resumed.IsCompletedSuccessfully && resumed.Result.Completed)
+            {
+                completed++;
+            }
+        }
+
+        return completed;
+    }
+
+    /// <summary>
+    /// Publishes "hi" to "a/b" with <c>TryPublish</c> a number of times, each followed by the server's
     /// acknowledgements for its packet identifier: a PUBACK at QoS 1, a PUBREC and then a PUBCOMP at QoS 2.
     /// </summary>
     /// <param name="client">
@@ -718,6 +742,9 @@ public sealed class ClientAllocationTests
     /// <param name="firstIdentifier">
     /// The packet identifier the first publish will get.
     /// </param>
+    /// <param name="count">
+    /// How many publishes.
+    /// </param>
     /// <param name="withProperties">
     /// Whether each publish carries a lifetime and every property a client sends, as
     /// <see cref="TryPublishWithProperties"/> writes them.
@@ -732,10 +759,11 @@ public sealed class ClientAllocationTests
         byte[]? secondAck,
         MqttQoS qos,
         int firstIdentifier,
+        int count = Iterations,
         bool withProperties = false)
     {
         int taken = 0;
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             if (withProperties ? TryPublishWithProperties(client, qos) : client.TryPublish("a/b", s_hi, qos, out _))
             {
@@ -780,7 +808,7 @@ public sealed class ClientAllocationTests
     }
 
     /// <summary>
-    /// Receives a QoS 1 PUBLISH behind a pending caller's write <see cref="Iterations"/> times: a QoS 0 publish takes
+    /// Receives a QoS 1 PUBLISH behind a pending caller's write a number of times: a QoS 0 publish takes
     /// the path and its write pends, the server's QoS 1 PUBLISH is handled and its PUBACK waits in the queue behind
     /// that write; then both writes are ended in turn.
     /// </summary>
@@ -790,9 +818,12 @@ public sealed class ClientAllocationTests
     /// <param name="link">
     /// The connected client's link, in the mode of <see cref="MemoryLink.PendWrites"/>.
     /// </param>
-    private static void ReceiveWhilePending(MqttWireClient client, MemoryLink link)
+    /// <param name="count">
+    /// How many times.
+    /// </param>
+    private static void ReceiveWhilePending(MqttWireClient client, MemoryLink link, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             _ = client.PublishAsync("a/b", s_hi, MqttQoS.AtMostOnce);
             link.Deliver(ClientPackets.PublishQoS1);
@@ -803,7 +834,7 @@ public sealed class ClientAllocationTests
 
     /// <summary>
     /// Advances the clock by half the 15-second keep-alive, which sends PINGREQ, and answers with PINGRESP,
-    /// <see cref="Iterations"/> times.
+    /// a number of times.
     /// </summary>
     /// <param name="harness">
     /// The connected client's harness, whose fake clock is advanced.
@@ -811,9 +842,12 @@ public sealed class ClientAllocationTests
     /// <param name="link">
     /// The connected client's link, taken from the harness beforehand.
     /// </param>
-    private static void PingEach(ClientHarness harness, MemoryLink link)
+    /// <param name="count">
+    /// How many times.
+    /// </param>
+    private static void PingEach(ClientHarness harness, MemoryLink link, int count = Iterations)
     {
-        for (int i = 0; i < Iterations; i++)
+        for (int i = 0; i < count; i++)
         {
             harness.Time.Advance(TimeSpan.FromSeconds(7.5));
             link.Deliver(ClientPackets.PingResp);
