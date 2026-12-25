@@ -127,3 +127,18 @@ Follow `.editorconfig`; these supplement it:
 * Pull request title: `#<IssueNumber> - <IssueTitle>.` The squash commit on `main` takes it, with the PR number appended. The description links the issue with `Closes #<IssueNumber>`.
 * Answer each review comment in its thread. Resolve the thread when the change is pushed; leave it open when the answer is a disagreement or a deferral to another issue.
 * Tags, GitHub releases and publishing to nuget.org are the owner's call. Ask first. A release is the tag alone: pushing `v0.1.0-preview.4` builds, tests and packs both packages as `0.1.0-preview.4` (the version comes from the tag, through `Directory.Build.props`; every other build is `0.0.0-dev`), and CI's `publish` job pushes them to nuget.org through Trusted Publishing once the build and the interop pass. CI refuses a tag that does not name the newest heading of `CHANGELOG.md`. No commit names the version.
+
+## Code Review Rules
+
+For the review of a pull request. Codex reads them on GitHub, where it reports P0 and P1 findings only.
+
+* Read the linked issue (`Closes #<IssueNumber>`) and evaluate every acceptance criterion; without an issue, use the pull request's description. A missing or partly implemented requirement is P1.
+* The host authorizes, through `IMqttWireHandler`. Trace its answer through the whole connection: `OnConnectAsync`, `OnAdmit`, `OnSubscribe`, `OnPublish`, a takeover and a resumed session. Anything admitted, resumed, handled or delivered without the host's consent is P1; so is a refusal that tells an unauthenticated client which client ids are connected.
+* After taking a lock (`_sendLock`, `_gate`, `_retainGate`, `ConnectionRegistry.Gate`) or an `await`, check again what was read before it: the connection closed, the session was taken over, the queue drained. Acting on the old value is P1.
+* Check that a success is true and usable. `Taken`, `Completed`, `Stored`, a granted SUBACK or Session Present 1 for something already refused or dropped is P1; so is a packet past the peer's Maximum Packet Size or Receive Maximum.
+* Check compatibility for the users of the published packages: public types, defaults of options, the names in `docs/metrics.md`, and the interfaces hosts implement (`IMqttWireHandler`, `IMqttRetainedMessageStore`), where a new member without a default body breaks every host. A break that `CHANGELOG.md` does not list as breaking is P1.
+* Look for tests that pass although the behaviour is wrong: a `ValueTask` nobody awaits, a refused publish nobody notices, a `MemoryLink` that stands in for the faulty layer, a stress test that never reaches the race. It is P1 when no other test covers the requirement.
+* Follow every byte that `OutgoingBudget`, a connection, a session or the router's retained messages count, through close, eviction, resume, expiry and a pool that throws. A count that is released twice or never, or that can overflow, is P1.
+* Follow a QoS 1 or 2 message and a subscription through a lost connection and a resumed session, on both sides (`MqttClientSession`, `ServerSession`). One that is lost, handed over twice or delivered after its expiry is P1.
+* Look for the worst a peer can cause with a stalled write or thousands of small queues. Memory without a limit, or a scan of all connections or messages under a shared lock, is P1.
+* Do not run or trigger tests; review the existing results. They are in the pull request's checks (`ci.yml`: both test projects and the MQTT.js interop, on .NET 10 and 11). Benchmark results are in `docs/bench` and the description. A change to documentation alone starts no run.
