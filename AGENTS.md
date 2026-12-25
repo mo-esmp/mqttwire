@@ -21,6 +21,7 @@ where a message goes. [The design](docs/specs/2026-11-19-mqttwire-design.md) is 
 | `docs/specs`, `docs/plans`, `docs/bench` | Designs and their reviews, implementation plans, measurement reports. |
 | `docs/mqtt-support.md`, `docs/roadmap.md` | The part of MQTT 5 that is implemented, with its limits and deadlines; the releases and the order of work. |
 | `docs/metrics.md` | The server's metrics: the meter, the instruments, their tags with every value, and when each counts. |
+| `skills` | The agent skills for developers who use the packages, one for each package and packed into it: `mqttwire-client` in `MqttWire`, `mqttwire-server` in `MqttWire.Server`. They are not guidelines for work in this repository. |
 | `assets` | The package icon (`icon.svg`, and the `icon.png` packed into both packages). |
 | `.github` | CI (`workflows/ci.yml`, with the `publish` job on `v*` tags), Dependabot and the issue templates. |
 
@@ -118,6 +119,7 @@ Follow `.editorconfig`; these supplement it:
   * `README.md`: whenever usage changes.
   * `docs/getting-started.md`: whenever the setup or the API its code uses changes; run its code against the change.
   * `docs/api-reference.md`: whenever the public API of either package changes.
+  * `skills`: whenever an API, a default or a behaviour a skill names changes; compile its code against the change. A stale skill makes assistants write wrong code. Keep each under 120 lines: add only what an assistant gets wrong or has to search for, and leave the rest to the docs.
 
 ## Branches, Commits & Pull Requests
 

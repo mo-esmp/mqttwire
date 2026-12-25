@@ -13,6 +13,8 @@
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../assets/icon.png" Pack="true" PackagePath="/" />
+    <!-- The agent skill of this package. Its name is its own: dotnet-package-skills skips a name two packages share. -->
+    <None Include="../../skills/mqttwire-server/**" Pack="true" PackagePath="skills/mqttwire-server" />
   </ItemGroup>
 
   <ItemGroup>
