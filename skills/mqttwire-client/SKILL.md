@@ -42,8 +42,9 @@ MqttRequestResult sent = await client.PublishAsync("meters/17/reading", payload,
 - **Outcomes are results, not exceptions.** Check `ack.IsConnected` and `result.IsSuccess`. A refusal by the server is
   `Status == Completed` with a `ReasonCode` of 0x80 or more.
 - **Nothing is queued while offline.** `PublishAsync` answers `NotConnected` at once, also in the reconnecting client.
-  What must not be lost goes into a queue of your own (on disk if it must survive a restart) and leaves it only on
-  `IsSuccess`:
+  What must not be lost goes into a queue of your own (on disk if it must survive a restart), is published at QoS 1
+  or 2, and leaves the queue only on `IsSuccess`. At QoS 0 `IsSuccess` says only that the message was handed over for
+  sending, not that the server has it. At QoS 1 and 2:
 
   | `Status` | Meaning | Do |
   |---|---|---|
