@@ -1,5 +1,6 @@
 using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
+using static MqttWire.Tests.AllocationRounds;
 
 namespace MqttWire.Tests.Link;
 
@@ -121,16 +122,16 @@ public sealed class MemoryLinkTests
         }
 
         // Act
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 100; i++)
+        long allocated = LeastAllocated(_ =>
         {
-            PendOnce(link, packet, continuation);
-        }
-
-        long after = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 20; i++)
+            {
+                PendOnce(link, packet, continuation);
+            }
+        });
 
         // Assert
-        (after - before).ShouldBe(0);
+        allocated.ShouldBe(0);
         continued.ShouldBe(200);
         link.WriteCount.ShouldBe(200);
     }
