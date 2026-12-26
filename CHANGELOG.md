@@ -12,8 +12,15 @@ one, is the day the release was tagged; nuget.org and the tag also record it.
 
 ## 1.0.0
 
+### MqttWire
+
+- **An agent skill in the package**, `skills/mqttwire-client/SKILL.md`: what a coding assistant needs to use the client
+  well. `dotnet-package-skills install` copies it into a repository. See
+  [With a coding assistant](README.md#with-a-coding-assistant).
+
 ### MqttWire.Server
 
+- **An agent skill in the package**, `skills/mqttwire-server/SKILL.md`: the same for the server and the router.
 - **A store for the router's retained messages** (#79): a host implements
   `IMqttRetainedMessageStore` over its own database or files, with `LoadAsync` and `SaveAsync`,
   and sets it with `MqttTopicRouterOptions.RetainedMessageStore`. The router reads it at start

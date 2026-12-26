@@ -126,6 +126,21 @@ in its dependency.
 - [Group chat sample](https://github.com/mo-esmp/mqttwire/tree/main/samples/GroupChat): shared topics through a handler and `MqttTopicRouter`, with a Blazor WebAssembly client
 - [Changelog](https://github.com/mo-esmp/mqttwire/blob/main/CHANGELOG.md) and [roadmap](https://github.com/mo-esmp/mqttwire/blob/main/docs/roadmap.md)
 
+## With a coding assistant
+
+Each package after `0.1.0-preview.7` carries a small [agent skill](https://agentskills.io): what an assistant needs to
+use this version of the package well, and what is easy to get wrong. The tool `dotnet-package-skills` copies the skills
+of the packages a project references into the repository:
+
+```
+dotnet tool install -g dotnet-package-skills --prerelease
+dotnet-package-skills install
+```
+
+It writes to `.agents/skills`; `-d .claude/skills` puts them where Claude Code looks. Run it again after an upgrade.
+You can also copy a folder of [`skills`](https://github.com/mo-esmp/mqttwire/tree/main/skills) by hand. A skill is
+text your assistant follows, so read it first.
+
 ## Limits
 
 - **No routing in the server itself.** It keeps no subscription table, matches no wildcard and
